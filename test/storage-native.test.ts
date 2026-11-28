@@ -121,6 +121,13 @@ const cases: readonly RouteCase[] = [
     response: { ...golden("restore.full"), id: OPERATION },
   },
   {
+    method: "getRestore",
+    verb: "GET",
+    suffix: `/restores/${OPERATION}`,
+    args: [OPERATION],
+    response: { ...golden("restore.restarting"), id: OPERATION },
+  },
+  {
     method: "listFiles",
     verb: "GET",
     suffix: "/files?pathBase64=Yf8%3D&version=save-first",

@@ -398,8 +398,9 @@ export interface JournalEntry {
  * Why a Computer went to sleep: `request`, a caller asked; `idle`, it reached
  * its idle timeout with nothing holding it; `no-execution`, its execution had
  * stopped and nothing was waiting to start it again; `settings`, so that its
- * next start uses new execution settings; `restore`, a restore set earlier
- * execution settings; `node-drain`, the machine it ran on was being drained; `out-of-usage`,
+ * next start uses new execution settings; `restore`, a restore put the
+ * Computer to sleep or set earlier execution settings; `node-drain`, the
+ * machine it ran on was being drained; `out-of-usage`,
  * the Account ran out of usage; `plan-size`, its size is above what the
  * Account's plan includes; or `powered-off`, a program in it shut its machine
  * down, and IDYL saved and released it as on a sleep a caller asks for.
