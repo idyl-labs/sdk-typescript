@@ -33,6 +33,7 @@ const PLATFORM_NAMES = new Set([
   "MessagePort",
   "Number",
   "Promise",
+  "PutToSleep",
   "Readonly",
   "ReadableStream",
   "Record",
