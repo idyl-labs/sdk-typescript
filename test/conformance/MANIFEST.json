@@ -1,5 +1,5 @@
 {
-  "revision": "c23730bab2c7e9eeaf96299b7d5cf0badbaf68da",
+  "revision": "dbf56f84fed79513b430e1ef73a75d9c2750902d",
   "files": {
     "api/testdata/golden/billing-plan-change.applied.json": "da96b96a19647c6b98ccd1a217724bb1a4623efc1cb59dca25d035637b3f4da8",
     "api/testdata/golden/billing-plan-change.create-response.json": "aa1d4e99b24cc892925dbbfb11669689250503e751d890eed33ce02b49747785",
@@ -166,6 +166,7 @@
     "api/testdata/golden/network.metadata.json": "62a0aaaae9f136bbb5197ac73e4401b621df975a83b7cbf3f957a9b7e623f4f5",
     "api/testdata/golden/restore.full.json": "f571b17af01dad2dcae72ebe31fdd36f0d597ea7a99fb8a61341adbf6ce6871e",
     "api/testdata/golden/restore.minimal.json": "d1f243d078c4f9c3702e43857571162b89e3cb0bfd87d4dbdd53e317fbb0de40",
+    "api/testdata/golden/restore.restarting.json": "b65f1b43e868dda75614278b4f04bcf3fca5f1f9ea4ade4b6fad44018d3e54fc",
     "api/testdata/golden/session-trust.bundle-computer-events.json": "3b5cf7192deb62244ae8aebe6be8c058d94fac9500a713c583779f28f7d6fed6",
     "api/testdata/golden/signup-offer.none.json": "15e0ce40c054de1c1be58b74cba79e8edf292b67639b6346a263aa1ed03f5c5b",
     "api/testdata/golden/signup-offer.trial.json": "2398e0df5f7ac4c38a6cdd8e8d2f1c4d76d019d52a15e972b29ca5ad199c205d",

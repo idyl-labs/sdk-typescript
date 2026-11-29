@@ -15,6 +15,7 @@ import { validateForkState, validateVersionOrigin } from "./storage-enums.js";
 import {
   type Shape,
   always,
+  boolean,
   decodeValue,
   integer,
   object,
@@ -227,9 +228,12 @@ export const SAVE_REASON_ACCOUNT_TURN_WAITING = "account-turn-waiting";
  * On a Computer the restore also sets the execution settings to those in
  * force at the selected version's entry. They apply at the Computer's next
  * start, as every settings change does, and the restore entry's
- * `executionSettings` records them. Sessions running on the Computer
- * continue: the restored files reach the running machine as a published
- * upload does, replacing unsaved changes to the same paths.
+ * `executionSettings` records them. A Computer running the same system as
+ * the selected version keeps running: the restored files reach it as a
+ * published upload does, replacing unsaved changes to the same paths. A
+ * Computer running a different system is put to sleep for the restore: it is
+ * saved as it is, its sessions end with reason `PutToSleep`, and the restore
+ * is published once it is asleep.
  *
  * `idempotencyKey` makes an equal retry return the same restore.
  */
@@ -249,13 +253,16 @@ export interface CreateRestoreRequest {
  * then `published` with `version`, or `failed` with `reason`. Publication
  * is independent of the files' later delivery to a running machine and of
  * the restored execution settings, which apply at the Computer's next
- * start.
+ * start. `restart` is true when the restore puts the running Computer to
+ * sleep, from the moment that sleep is recorded; the restore is then
+ * published once the Computer is asleep and saved, or fails with `reason`.
  */
 export interface Restore {
   readonly id: StorageOperationId;
   readonly state: RestoreState;
   readonly version?: Integer;
   readonly reason?: string;
+  readonly restart?: boolean;
 }
 
 /** The canonical wire fields of StorageUsage. */
@@ -358,6 +365,7 @@ export const restoreFields = {
   state: always(string<RestoreState>()),
   version: pointer(integer({ unsigned: false, bits: 64 })),
   reason: omitEmpty(string()),
+  restart: omitEmpty(boolean()),
 };
 /** The canonical wire shape of Restore. */
 export const restoreShape: Shape<Restore> = object<Restore>(restoreFields);

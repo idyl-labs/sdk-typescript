@@ -450,6 +450,8 @@ export interface RestoreResult {
   readonly state: "published" | (string & Record<never, never>);
   /** The version the restore published, which holds the restored files. */
   readonly version: number;
+  /** `restart` is true when the restore puts the running Computer to sleep. */
+  readonly restart?: boolean;
 }
 
 /** What a handle shares with the handles derived from it. */
@@ -1116,8 +1118,12 @@ export class Computer {
    * number or by name, and waits until the restored files are published as
    * a further version. History only moves forward: the restore is an entry
    * of its own and every earlier one is kept. The settings apply at the
-   * next start; commands already running continue, and the next session
-   * sees the restored files.
+   * next start, and the next session sees the restored files. A Computer
+   * running the same system as the selected version keeps running: the
+   * restored files reach it as a published upload does, replacing unsaved
+   * changes to the same paths. A Computer running a different system is put
+   * to sleep for the restore: it is saved as it is, its sessions end with
+   * reason `PutToSleep`, and the restore is published once it is asleep.
    *
    * @param version the number of the version to restore, or its name
    * @throws {@link TypeError} `version` is neither a non-negative integer
@@ -1163,7 +1169,11 @@ export class Computer {
     if (settled.state !== "published" || published === undefined) {
       throw outcomeRefused("restore", settled.state, settled.reason);
     }
-    return Object.freeze({ state: settled.state, version: published });
+    return Object.freeze({
+      state: settled.state,
+      version: published,
+      ...(settled.restart === undefined ? {} : { restart: settled.restart }),
+    });
   }
 
   /**

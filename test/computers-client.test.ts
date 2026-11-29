@@ -1219,7 +1219,7 @@ describe("idyl.computers listing and images", () => {
 });
 
 describe("saved state", () => {
-  function savedState(): FakeNetwork {
+  function savedState(restart = false): FakeNetwork {
     let commitReads = 0;
     return new FakeNetwork((request, body) => {
       const { pathname } = request.url;
@@ -1243,7 +1243,12 @@ describe("saved state", () => {
         return json({ id: OPERATION, state: "pending" }, 202);
       }
       if (pathname === `${byId}/restores/${OPERATION}`) {
-        return json({ id: OPERATION, state: "published", version: 6 });
+        return json({
+          id: OPERATION,
+          state: "published",
+          version: 6,
+          ...(restart ? { restart: true } : {}),
+        });
       }
       if (pathname === `${byId}/versions`) {
         return json({
@@ -1301,6 +1306,26 @@ describe("saved state", () => {
     });
     await expect(computer.restore(-1)).rejects.toThrow(TypeError);
     await expect(computer.restore(" ")).rejects.toThrow(TypeError);
+  });
+
+  // Contract: a restore that put the running Computer to sleep says so in
+  // its result, from the restore record the wait already read, with no
+  // further request.
+  it("reports a restore that put the Computer to sleep", async () => {
+    const network = savedState(true);
+    const computer = await network.client().computers.get("api-dev");
+    const before = network.plane.requests.length;
+    expect(await computer.restore("release")).toEqual({
+      state: "published",
+      version: 6,
+      restart: true,
+    });
+    expect(
+      network.plane.requests
+        .slice(before)
+        .filter((request) => request.url.pathname.startsWith(byId))
+        .map((request) => `${request.method} ${request.url.pathname}`),
+    ).toEqual([`POST ${byId}/restores`, `GET ${byId}/restores/${OPERATION}`]);
   });
 
   // Contract: a save refused for size rejects with its reason as both the

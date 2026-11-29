@@ -14,7 +14,8 @@ import {
 
 /**
  * Names a page may show in inline code without being an export: the
- * language's and the web platform's own, and HTTP header names.
+ * language's and the web platform's own, HTTP header names, and wire values a
+ * comment cites.
  */
 const PLATFORM_NAMES = new Set([
   "AbortError",
@@ -33,6 +34,7 @@ const PLATFORM_NAMES = new Set([
   "MessagePort",
   "Number",
   "Promise",
+  "PutToSleep",
   "Readonly",
   "ReadableStream",
   "Record",
