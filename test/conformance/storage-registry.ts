@@ -109,6 +109,14 @@ const computerOperationRequestsShape = object<ComputerOperationRequests>({
   sleepForce: always(operations.createComputerSleepRequestShape),
 });
 
+interface ComputerRescueRequest {
+  readonly wakeRescue: operations.CreateComputerWakeRequest;
+}
+
+const computerRescueRequestShape = object<ComputerRescueRequest>({
+  wakeRescue: always(operations.createComputerWakeRequestShape),
+});
+
 /** Canonical storage and observation fixture codecs. */
 export const storageRegistry: ReadonlyMap<
   string,
@@ -185,6 +193,17 @@ export const storageRegistry: ReadonlyMap<
         value.sleepForce,
       ])
         decodeValue(sleep.encode(request), sleep, "strict");
+    }),
+  ],
+  [
+    "computer-operation.rescue-request",
+    codec(computerRescueRequestShape, (value) => {
+      // A rescue wake is a submission: it reads back through the strict
+      // decoder exactly as the service sends it, and states rescue.
+      const wake = operations.createComputerWakeRequestShape;
+      const read = decodeValue(wake.encode(value.wakeRescue), wake, "strict");
+      operations.validateCreateComputerWakeRequest(read);
+      if (read.rescue !== true) throw new TypeError("rescue is not stated");
     }),
   ],
   ["file", codec(files.fileEntryShape, validateServedFileEntry)],

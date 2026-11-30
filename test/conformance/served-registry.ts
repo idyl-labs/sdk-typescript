@@ -383,6 +383,14 @@ export const servedRegistry: ReadonlyMap<
     "computer-session.endpoint-create-request-ssh",
     createComputerSessionRequest,
   ],
+  [
+    "computer-session.endpoint-create-request-system-console",
+    createComputerSessionRequest,
+  ],
+  [
+    "computer-session.endpoint-create-request-system-console-full-boot",
+    createComputerSessionRequest,
+  ],
   ["vault-decryption", vaultDecryption],
   ["vault-decryptions", vaultDecryptions],
   ["computer-secret-usage", computerSecretUsage],

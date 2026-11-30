@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   ApiError,
+  ERROR_CODE_COMPUTER_AWAKE,
+  ERROR_CODE_FULL_VM_REQUIRED,
   ERROR_CODE_INSUFFICIENT_CAPACITY,
   ERROR_CODE_SAVE_FAILED,
   SAVE_REASON_PUBLICATION_HELD,
@@ -18,6 +20,7 @@ import {
 import { type JsonObject } from "../src/resource/json.js";
 import {
   FakeControlPlane,
+  errorResponse,
   json,
   namespacePathPrefix,
   subnetHost,
@@ -404,6 +407,65 @@ describe("Computer.wake", () => {
       `GET ${computersPath}/api-dev`,
       `POST ${byId}/wakes`,
     ]);
+  });
+
+  // Contract: a rescue wake sends rescue: true beside its key and client, as the
+  // reference contract's rescue request golden spells it; a wake without
+  // it sends no rescue member at all.
+  it("sends rescue only on a rescue wake", async () => {
+    const rescue = golden("computer-operation.rescue-request")["wakeRescue"];
+    const network = operations(
+      "wakes",
+      golden("computer-wake.rescue-pending"),
+      [golden("computer-wake.rescue-awake")],
+    );
+    const computer = await network.client().computers.get("api-dev");
+    expect(
+      await computer.wake({
+        idempotencyKey: "wake-2",
+        client: "cli",
+        rescue: true,
+      }),
+    ).toEqual({ state: "awake" });
+    const create = network
+      .computerRequests()
+      .find((request) => request.method === "POST");
+    expect(JSON.parse(create?.body ?? "null")).toEqual(rescue);
+
+    const plain = operations("wakes", golden("computer-wake.pending"), [
+      golden("computer-wake.awake"),
+    ]);
+    const normal = await plain.client().computers.get("api-dev");
+    await normal.wake({ idempotencyKey: "wake-1", rescue: false });
+    const body = plain
+      .computerRequests()
+      .find((request) => request.method === "POST")?.body;
+    expect(JSON.parse(body ?? "null")).not.toHaveProperty("rescue");
+  });
+
+  // Contract: a rescue wake's refusals are API errors a caller classifies
+  // by FULL_VM_REQUIRED and COMPUTER_AWAKE, with HTTP 409.
+  it("classifies a refused rescue wake by its code", async () => {
+    for (const code of [
+      ERROR_CODE_FULL_VM_REQUIRED,
+      ERROR_CODE_COMPUTER_AWAKE,
+    ]) {
+      const network = new FakeNetwork((request) => {
+        const { pathname } = request.url;
+        if (pathname === `${computersPath}/api-dev`) {
+          return json({ computer: computerRecord() });
+        }
+        if (pathname === `${byId}/wakes` && request.method === "POST") {
+          return errorResponse(409, code, "refused");
+        }
+        return undefined;
+      });
+      const computer = await network.client().computers.get("api-dev");
+      const error = await rejection(computer.wake({ rescue: true }));
+      expect(error).toBeInstanceOf(ApiError);
+      expect((error as ApiError).status).toBe(409);
+      expect(isApiCode(error, code)).toBe(true);
+    }
   });
 });
 

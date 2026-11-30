@@ -37,7 +37,10 @@ import {
 import { encodeBase64 } from "../src/resource/base64.js";
 import { FrameError } from "../src/computer-connection/frames.js";
 import { ApiError, ComputerNotAwakeError } from "../src/errors.js";
-import { ComputerSessionEndedError } from "../src/index.js";
+import {
+  ComputerEndpointUnavailableError,
+  ComputerSessionEndedError,
+} from "../src/index.js";
 import type { FolderListing } from "../src/computer-connection/files.js";
 import { computerEndpointApi } from "../src/services/computer-endpoint-sessions.js";
 import { runCommand } from "../src/client/exec.js";
@@ -122,8 +125,12 @@ class FakeWorker implements WorkerPort {
    * refusal, or silence, a connection that is never established; after
    * the list, epoch 12.
    */
-  readonly next: ({ epoch: number } | { refuse: string } | { silent: true })[] =
-    [];
+  readonly next: (
+    | { epoch: number }
+    | { refuse: string; code?: number }
+    | { failed: string }
+    | { silent: true }
+  )[] = [];
   /** The frames each stream was sent, as JSON, by stream handle. */
   readonly sent = new Map<number, unknown[]>();
   /** The Computer connection each stream was opened on, by stream handle. */
@@ -148,6 +155,13 @@ class FakeWorker implements WorkerPort {
    * open unanswered.
    */
   answerOpen: unknown = { type: "opened", session: "s-1" };
+  /** Raw bytes the endpoint sends right after its answer to an open. */
+  afterOpened: Uint8Array | undefined;
+  /**
+   * The streams whose open named `system-console`: every byte written on
+   * them after the open is raw, recorded here by stream handle.
+   */
+  readonly raw = new Map<number, Uint8Array[]>();
   /** The lanes opened, in order, and those the edge has ended. */
   readonly lanes: number[] = [];
   readonly #endedLanes = new Set<number>();
@@ -163,6 +177,12 @@ class FakeWorker implements WorkerPort {
   deliver(json: unknown): void {
     if (this.#last === undefined) throw new Error("no stream is open");
     this.#emit({ type: "data", ...this.#last, bytes: frame(json) });
+  }
+
+  /** Sends raw `bytes` on the last stream opened. */
+  deliverRaw(bytes: Uint8Array): void {
+    if (this.#last === undefined) throw new Error("no stream is open");
+    this.#emit({ type: "data", ...this.#last, bytes });
   }
 
   /**
@@ -267,6 +287,15 @@ class FakeWorker implements WorkerPort {
         reply(computer);
         const next = this.next.shift() ?? { epoch: 12 };
         if ("silent" in next) return;
+        if ("failed" in next) {
+          this.#emit({
+            type: "computer-ended",
+            dock: m.dock,
+            computer,
+            reason: next.failed,
+          });
+          return;
+        }
         if ("epoch" in next) {
           this.#emit({
             type: "computer-established",
@@ -280,7 +309,7 @@ class FakeWorker implements WorkerPort {
             dock: m.dock,
             computer,
             reason: next.refuse,
-            refusal: 3,
+            refusal: next.code ?? 3,
           });
         }
         return;
@@ -318,20 +347,35 @@ class FakeWorker implements WorkerPort {
           return;
         }
         reply();
+        const rawSent = this.raw.get(m.stream);
+        if (rawSent !== undefined) {
+          rawSent.push(m.bytes);
+          return;
+        }
         const text = new TextDecoder().decode(m.bytes.subarray(4));
-        const sent = JSON.parse(text) as { type: string; data?: string };
+        const sent = JSON.parse(text) as {
+          type: string;
+          data?: string;
+          mode?: string;
+        };
         const log = this.sent.get(m.stream) ?? [];
         log.push(sent);
         this.sent.set(m.stream, log);
         if (sent.type === "open") {
           this.#last = { dock: m.dock, computer: m.computer, stream: m.stream };
+          if (sent.mode === "system-console") this.raw.set(m.stream, []);
           if (this.answerOpen === undefined) return;
+          const answer = frame(this.answerOpen);
+          const after = this.afterOpened ?? new Uint8Array(0);
+          const bytes = new Uint8Array(answer.length + after.length);
+          bytes.set(answer);
+          bytes.set(after, answer.length);
           this.#emit({
             type: "data",
             dock: m.dock,
             computer: m.computer,
             stream: m.stream,
-            bytes: frame(this.answerOpen),
+            bytes,
           });
         } else if (sent.type === "stdin" && this.echo) {
           this.#emit({
@@ -706,6 +750,7 @@ describe("computer connector", () => {
       trustDomain: "zone-a.zone.example.test",
       account: "550000000001",
       computer: COMPUTER,
+      target: "endpoint",
     });
     const open = worker.requests.find((r) => r.type === "write");
     const text = new TextDecoder().decode(
@@ -2526,5 +2571,251 @@ describe("a stream sent to an Activation the create moved past", () => {
     expect(streamsOf(h, session.requestId)).toHaveLength(1);
     session.close();
     h.connector.close();
+  });
+});
+
+/** Reads `output` until it holds `n` bytes, or ends. */
+async function bytesOf(
+  output: ReadableStream<Uint8Array>,
+  n: number,
+): Promise<Uint8Array> {
+  const reader = output.getReader();
+  const chunks: number[] = [];
+  while (chunks.length < n) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    chunks.push(...value);
+  }
+  reader.releaseLock();
+  return Uint8Array.from(chunks);
+}
+
+describe("System Console", () => {
+  // Contract: openSystemConsole creates a system-console session, with
+  // quietBoot only when asked for, rides a connection of its own to the
+  // console endpoint, opens its stream with raw-after-opened alone and no
+  // terminal, and resolves once opened carries the replay length.
+  it("opens on the console endpoint with its own create and open", async () => {
+    const { connector, worker, creates } = await harness();
+    worker.answerOpen = { type: "opened", session: "s-1", replayBytes: 3 };
+    const console = await connector.openSystemConsole(COMPUTER, {
+      quietBoot: true,
+    });
+    expect(console.id).toBe("s-1");
+    expect(console.replayBytes).toBe(3);
+    expect(creates[0]).toEqual({
+      operation: "shell",
+      attachment: "endpoint",
+      endpoint: { mode: "system-console", quietBoot: true },
+      idempotencyKey: expect.any(String) as string,
+      client: "sdk",
+    });
+    expect(
+      worker.requests.filter((r) => r.type === "open-computer"),
+    ).toMatchObject([{ target: "console", computer: COMPUTER }]);
+    const [stream] = [...worker.sent.keys()];
+    expect(worker.sent.get(stream ?? 0)).toEqual([
+      {
+        type: "open",
+        profile: "workload-session/json-v2",
+        requestID: creates[0]?.idempotencyKey,
+        mode: "system-console",
+        tty: false,
+        features: ["raw-after-opened"],
+      },
+    ]);
+    console.close();
+    connector.close();
+  });
+
+  // Contract: a full start is the default: the create states no quietBoot.
+  it("states no quiet start unless asked", async () => {
+    const { connector, worker, creates } = await harness();
+    worker.answerOpen = { type: "opened", session: "s-1", replayBytes: 0 };
+    const console = await connector.openSystemConsole(COMPUTER);
+    expect(creates[0]?.endpoint).toEqual({ mode: "system-console" });
+    expect(console.replayBytes).toBe(0);
+    console.close();
+    connector.close();
+  });
+
+  // Contract: every byte after opened is raw: bytes that arrive with the
+  // opened frame and after it reach output as they are, never read as
+  // frames, and a write is sent as is, with no stdin framing.
+  it("carries raw bytes both ways after opened", async () => {
+    const { connector, worker } = await harness();
+    worker.answerOpen = { type: "opened", session: "s-1", replayBytes: 4 };
+    worker.afterOpened = Uint8Array.of(0, 0, 0, 9);
+    const console = await connector.openSystemConsole(COMPUTER);
+    worker.deliverRaw(enc.encode("ok\r\n"));
+    expect(await bytesOf(console.output, 8)).toEqual(
+      Uint8Array.from([0, 0, 0, 9, ...enc.encode("ok\r\n")]),
+    );
+    console.write(enc.encode("ls\r"));
+    const [rawSent] = [...worker.raw.values()];
+    await vi.waitFor(() => {
+      expect(rawSent).toEqual([enc.encode("ls\r")]);
+    });
+    console.close();
+    console.write(enc.encode("late"));
+    await vi.waitFor(() => {
+      expect(worker.requests.at(-1)?.type).toBe("finish");
+    });
+    expect(rawSent).toHaveLength(1);
+    connector.close();
+  });
+
+  // Contract: the end of the endpoint's stream closes output; a stream
+  // lost with its connection errors it.
+  it("closes output at the stream's end and errors it when broken", async () => {
+    const h = await harness();
+    h.worker.answerOpen = { type: "opened", session: "s-1", replayBytes: 0 };
+    const ended = await h.connector.openSystemConsole(COMPUTER);
+    h.worker.endStream();
+    expect(await ended.output.getReader().read()).toEqual({
+      done: true,
+      value: undefined,
+    });
+    const broken = await h.connector.openSystemConsole(COMPUTER);
+    h.worker.endStream(true);
+    await expect(broken.output.getReader().read()).rejects.toThrow(
+      "the System Console connection was lost",
+    );
+    h.connector.close();
+  });
+
+  // Contract: an opened that does not carry the replay length, or carries
+  // anything but the session and it, fails the open with a FrameError.
+  it("refuses an opened without exactly its session and replay length", async () => {
+    for (const answer of [
+      { type: "opened", session: "s-1" },
+      { type: "opened", session: "s-1", replayBytes: 1, shell: "/bin/sh" },
+      { type: "opened", session: "s-1", replayBytes: -1 },
+    ]) {
+      const { connector, worker } = await harness();
+      worker.answerOpen = answer;
+      await expect(connector.openSystemConsole(COMPUTER)).rejects.toThrow(
+        FrameError,
+      );
+      connector.close();
+    }
+  });
+
+  // Contract: an error frame before opened rejects the open naming the
+  // endpoint's code, and nothing the endpoint wrote beyond a token.
+  it("rejects with the endpoint's refusal", async () => {
+    const { connector, worker } = await harness();
+    worker.answerOpen = {
+      type: "error",
+      code: "mode-unavailable",
+      message: "secret detail",
+    };
+    const opening = connector.openSystemConsole(COMPUTER);
+    await expect(opening).rejects.toThrow(
+      "the System Console did not open: mode-unavailable",
+    );
+    await expect(opening).rejects.not.toThrow("secret detail");
+    connector.close();
+  });
+
+  // Contract: a System Console never rides a connection to the session
+  // endpoint, nor a terminal one to the console endpoint: each target has
+  // its own connection, and the terminal's open-computer is unchanged.
+  it("keeps the console's connection apart from the session endpoint's", async () => {
+    const { connector, worker } = await harness();
+    const shell = await connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    worker.answerOpen = { type: "opened", session: "s-2", replayBytes: 0 };
+    const console = await connector.openSystemConsole(COMPUTER);
+    worker.answerOpen = { type: "opened", session: "s-3" };
+    const again = await connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    const opens = worker.requests.filter((r) => r.type === "open-computer");
+    expect(opens.map((r) => r.target)).toEqual(["endpoint", "console"]);
+    const streams = [...worker.streamsOn.entries()];
+    expect(streams).toHaveLength(3);
+    expect(streams[0]?.[1]).toBe(streams[2]?.[1]);
+    expect(streams[1]?.[1]).not.toBe(streams[0]?.[1]);
+    shell.close();
+    again.close();
+    console.close();
+    connector.close();
+  });
+
+  // Contract: open refuses mode system-console before anything is sent.
+  it("is refused by open", async () => {
+    const { connector, worker, creates } = await harness();
+    await expect(
+      connector.open(COMPUTER, {
+        mode: "system-console",
+      } as unknown as SessionOpen),
+    ).rejects.toThrow(TypeError);
+    expect(creates).toEqual([]);
+    expect(worker.requests).toEqual([]);
+    connector.close();
+  });
+});
+
+describe("an endpoint that never answered", () => {
+  // Contract: when the host answers that the Computer's endpoint did not
+  // take the connection (endpoint-unavailable), a shell, an exec and a
+  // System Console each reject with ComputerEndpointUnavailableError.
+  it("rejects every open with the typed error", async () => {
+    const opens: ((c: ComputerConnector) => Promise<unknown>)[] = [
+      (c) => c.open(COMPUTER, { mode: "shell", ...TERMINAL }),
+      (c) => c.open(COMPUTER, { mode: "exec", command: ["true"] }),
+      (c) => c.openSystemConsole(COMPUTER),
+    ];
+    for (const open of opens) {
+      const { connector, worker } = await harness();
+      worker.next.push({ refuse: "endpoint-unavailable", code: 4 });
+      const error = await open(connector).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(error).toBeInstanceOf(ComputerEndpointUnavailableError);
+      expect((error as Error).message).toBe(
+        "the Computer's endpoint did not answer",
+      );
+      connector.close();
+    }
+  });
+
+  // Contract: no other cause raises it: another refusal of the host, an
+  // endpoint whose certificate is refused, and a connection that was made
+  // and then lost each end otherwise.
+  it("is raised for no other cause", async () => {
+    for (const next of [
+      { refuse: "node-unavailable", code: 6 },
+      { refuse: "stale-epoch", code: 3 },
+      { failed: "tls: endpoint identity" },
+    ]) {
+      const { connector, worker } = await harness();
+      worker.next.push(next);
+      const error = await connector
+        .open(COMPUTER, { mode: "shell", ...TERMINAL })
+        .then(
+          () => undefined,
+          (e: unknown) => e,
+        );
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(ComputerEndpointUnavailableError);
+      connector.close();
+    }
+    const { connector, worker } = await harness();
+    const session = await connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    const [handle] = [...worker.streamsOn.values()];
+    worker.endLane(worker.lanes[0] ?? 0);
+    expect(handle).toBeDefined();
+    const seen = await first(session.output, 3);
+    expect(seen.at(-1)).toEqual({ type: "broken" });
+    connector.close();
   });
 });

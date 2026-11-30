@@ -31,6 +31,19 @@ export const ERROR_CODE_COMPUTER_NOT_AWAKE = "COMPUTER_NOT_AWAKE";
 export const ERROR_CODE_COMPUTER_TERMINATING = "COMPUTER_TERMINATING";
 
 /**
+ * A System Console session or a rescue wake asked of a Computer that is not
+ * a Full VM (HTTP 409): only a Full VM Computer offers either. The
+ * Computer's other sessions and its ordinary wakes are unaffected.
+ */
+export const ERROR_CODE_FULL_VM_REQUIRED = "FULL_VM_REQUIRED";
+
+/**
+ * A rescue wake asked of a Computer that is awake (HTTP 409). Nothing
+ * changes; the wake can be asked again once the Computer is asleep.
+ */
+export const ERROR_CODE_COMPUTER_AWAKE = "COMPUTER_AWAKE";
+
+/**
  * The Computer's CPU and memory fit no machine that could run it, so it
  * cannot start until an update gives it a size that fits.
  */

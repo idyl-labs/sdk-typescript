@@ -325,9 +325,11 @@ impl WorkerClient {
     }
 
     /// Opens a Computer connection on `lane` to the sandbox
-    /// `host_pod`/`sequence` at Activation `epoch`. The endpoint must prove
-    /// `computer` of `account` under `trust_domain` at an epoch of at least
-    /// `min_epoch`, against `roots`.
+    /// `host_pod`/`sequence` at Activation `epoch`: to its System Console
+    /// endpoint when `console` is set, and to its session endpoint
+    /// otherwise. The endpoint must prove `computer` of `account` under
+    /// `trust_domain` at an epoch of at least `min_epoch`, against `roots`,
+    /// in the form of the endpoint asked for.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = openComputer)]
     pub fn open_computer(
@@ -342,6 +344,7 @@ impl WorkerClient {
         account: String,
         computer: String,
         min_epoch: u64,
+        console: bool,
     ) -> Result<u32, JsError> {
         let config = ComputerConfig {
             server_name: "computer.idyl.invalid".into(),
@@ -352,6 +355,7 @@ impl WorkerClient {
                 account,
                 computer,
                 min_epoch,
+                console,
             },
         };
         self.client

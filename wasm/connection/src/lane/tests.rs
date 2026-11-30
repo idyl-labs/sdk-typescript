@@ -78,7 +78,7 @@ fn the_lane_verb_is_a_delivery_stream() {
 #[test]
 fn the_data_dock_header_is_33_bytes_in_order() {
     let pod = uuid_bytes("0b1e6f0c-7f6e-4a43-9d1c-3a8f5d2e6b71").unwrap();
-    let header = data_dock_stream_header(&pod, 3, 12);
+    let header = data_dock_stream_header(&pod, 3, 12, DataDockTarget::Endpoint);
     assert_eq!(header.len(), 33);
     assert_eq!(header[0], 1);
     assert_eq!(&header[1..17], &pod);
@@ -86,6 +86,24 @@ fn the_data_dock_header_is_33_bytes_in_order() {
     assert_eq!(&header[25..33], &12u64.to_be_bytes());
     assert_eq!(pod[0], 0x0b);
     assert_eq!(pod[15], 0x71);
+}
+
+// A header for the session endpoint is version 1, byte for byte as
+// hyperplane-go encodes it; only a header for the System Console endpoint
+// is version 2, with the target byte 1 after version 1's layout.
+#[test]
+fn the_data_dock_header_matches_the_published_encoding_for_each_target() {
+    let pod = uuid_bytes("11111111-1111-4111-8111-111111111111").unwrap();
+    assert_eq!(
+        data_dock_stream_header(&pod, 12, 3, DataDockTarget::Endpoint),
+        golden("data_dock_header")
+    );
+    let console = data_dock_stream_header(&pod, 12, 3, DataDockTarget::Console);
+    assert_eq!(console, golden("data_dock_header_v2_console"));
+    assert_eq!(console.len(), 34);
+    assert_eq!(console[0], 2);
+    assert_eq!(console[33], 1);
+    assert_eq!(&console[1..33], &golden("data_dock_header")[1..33]);
 }
 
 #[test]

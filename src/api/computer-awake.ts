@@ -36,7 +36,7 @@ import {
  * What a hold on an awake Computer is.
  *
  * - `session`: one or more open sessions: terminals, commands, notebook
- *   cells and SSH connections. An open session holds the Computer while it
+ *   cells, SSH connections and System Consoles. An open session holds the Computer while it
  *   stays open, whether or not anything is typed or running in it; an SSH
  *   connection holds it as a terminal does, for as long as the connection
  *   is open, even with no channel open. A stream that only reads the
@@ -132,6 +132,13 @@ export interface ComputerAwake {
    * it. It is never negative. Present exactly when `sleepsAt` is.
    */
   readonly sleepsIn?: Integer;
+  /**
+   * `true` when the current execution is a rescue run, started by a wake in
+   * rescue mode (`CreateComputerWakeRequest.rescue`): Linux started its
+   * basic system only and gives a root shell on the System Console. The run
+   * ends when the Computer sleeps, and the next wake is a normal start.
+   */
+  readonly rescue?: boolean;
 }
 
 const computerAwakeHoldShape: Shape<ComputerAwakeHold> =
@@ -147,6 +154,7 @@ export const computerAwakeShape: Shape<ComputerAwake> = object<ComputerAwake>({
   holds: always(array(computerAwakeHoldShape)),
   sleepsAt: pointer(timestampShape),
   sleepsIn: pointer(integer({ unsigned: false, bits: 64 })),
+  rescue: omitEmpty(boolean()),
 });
 
 /**
@@ -199,8 +207,10 @@ export function validateComputerAwake(awake: ComputerAwake): void {
 /**
  * What an open session of a Computer is, in the words a person uses for it:
  * `terminal`, an interactive shell on a terminal; `command`, one command;
- * `notebook-cell`, one notebook cell; or `ssh`, one SSH connection, a
- * session of mode `ssh`, shown to people as "SSH connection". An SSH
+ * `notebook-cell`, one notebook cell; `ssh`, one SSH connection, a
+ * session of mode `ssh`, shown to people as "SSH connection"; or
+ * `system-console`, the System Console of a Full VM Computer, a session of
+ * mode `system-console`, shown to people as "System Console". An SSH
  * connection's channels are part of it, not sessions of their own.
  *
  * The union is open: a token the platform reports that this SDK does not
@@ -213,6 +223,7 @@ export type ComputerSessionKind =
   | "command"
   | "notebook-cell"
   | "ssh"
+  | "system-console"
   | (string & Record<never, never>);
 
 /**
@@ -225,6 +236,7 @@ export function validateComputerSessionKind(kind: ComputerSessionKind): void {
     case "command":
     case "notebook-cell":
     case "ssh":
+    case "system-console":
       return;
     case "":
       throw new TypeError("computer session kind is required");

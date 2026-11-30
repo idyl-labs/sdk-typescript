@@ -18,7 +18,9 @@
  *   {@link CommandSaveError}, and one whose session fails before its end
  *   is known with a {@link CommandSessionError}.
  * - A Computer session that ends before it opens is a
- *   {@link ComputerSessionEndedError}, a session trust bundle the client
+ *   {@link ComputerSessionEndedError}, an open whose Computer started but
+ *   whose endpoint never answered a {@link ComputerEndpointUnavailableError},
+ *   a session trust bundle the client
  *   refuses is a {@link SessionTrustError}, and a session frame that cannot
  *   be read is a {@link FrameError}.
  *

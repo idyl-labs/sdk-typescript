@@ -23,16 +23,21 @@ export const MAX_DATA_BYTES = 32 << 10;
  * save that covers an exec, after its exit; `reattach`, a session that
  * survives the loss of its stream; and `raw-after-opened`, raw bytes in
  * both directions from the byte after `opened`, the one feature of an `ssh`
- * stream, which no other mode takes.
+ * stream and of a `system-console` stream, which no other mode takes.
  */
 export type SessionFeature = "save-result" | "reattach" | "raw-after-opened";
 
 /**
  * What a session stream runs. An `ssh` stream carries one SSH connection:
  * its `opened` frame is the last frame in either direction, and from the
- * byte after it both directions carry raw SSH bytes.
+ * byte after it both directions carry raw SSH bytes. A `system-console`
+ * stream carries the System Console of a Full VM Computer, its machine's
+ * own console: its `opened` frame is likewise the last frame, and from the
+ * byte after it the endpoint sends the console's output and the client
+ * what is typed on the console, both raw.
  */
-export type SessionMode = "shell" | "exec" | "reattach" | "files" | "ssh";
+export type SessionMode =
+  "shell" | "exec" | "reattach" | "files" | "ssh" | "system-console";
 
 /**
  * A terminal's size in character cells: `cols` and `rows` are whole
@@ -123,6 +128,14 @@ export type EndpointFrame =
        * carries one, and it always does.
        */
       readonly hostKey?: string;
+      /**
+       * How many of the raw bytes after a `system-console` stream's
+       * `opened` are the output its console holds of the machine's current
+       * start, zero included; the console's live output follows them. Only
+       * a `system-console` stream's `opened` carries one, and it always
+       * does.
+       */
+      readonly replayBytes?: number;
     }
   | { readonly type: "stdout" | "stderr"; readonly data: Uint8Array }
   | { readonly type: "exit"; readonly code?: number; readonly signal?: string }
@@ -286,13 +299,39 @@ export type OpenedFrame = Extract<EndpointFrame, { readonly type: "opened" }>;
 
 /**
  * Judges an `opened` frame as the answer to an open of `mode`: an `ssh`
- * stream's carries its session and host key and nothing else, and every
- * other mode's carries no host key. Throws a `TypeError`.
+ * stream's carries its session and host key and nothing else, a
+ * `system-console` stream's carries its session and replay length and
+ * nothing else, every other mode's carries no host key, and none but a
+ * `system-console` stream's carries a replay length other than zero.
+ * Throws a `TypeError`.
  */
 export function validateOpenedFor(
   opened: OpenedFrame,
   mode: SessionMode,
 ): void {
+  if (mode === "system-console") {
+    if (opened.replayBytes === undefined) {
+      throw new TypeError(
+        "a system-console stream's opened carries its replay length",
+      );
+    }
+    if (
+      opened.shell !== undefined ||
+      opened.cursor !== undefined ||
+      opened.dropped !== undefined ||
+      opened.hostKey !== undefined
+    ) {
+      throw new TypeError(
+        "a system-console stream's opened carries its session and replay length alone",
+      );
+    }
+    return;
+  }
+  if (opened.replayBytes !== undefined && opened.replayBytes !== 0) {
+    throw new TypeError(
+      "only a system-console stream's opened carries a replay length",
+    );
+  }
   if (mode !== "ssh") {
     if (opened.hostKey !== undefined) {
       throw new TypeError("only an ssh stream's opened carries a host key");
@@ -317,7 +356,8 @@ export function validateOpenedFor(
  * Reads one endpoint frame from its JSON text, leniently. A host key an
  * `opened` frame carries must be text, absent or null when there is none,
  * and one `ssh-ed25519` public key line, as `validateComputerSessionHostKey`
- * judges it.
+ * judges it. A replay length is carried when it is a whole number from 0 to
+ * 2^53 - 1, and read as absent otherwise.
  */
 export function readFrame(json: string): EndpointFrame {
   let value: unknown;
@@ -335,6 +375,9 @@ export function readFrame(json: string): EndpointFrame {
     case "opened": {
       const shell = text(f["shell"]);
       const cursor = integer(f["cursor"]);
+      const replay = integer(f["replayBytes"]);
+      const replayBytes =
+        replay === undefined || replay < 0 ? undefined : replay;
       const member = f["hostKey"];
       if (
         member !== undefined &&
@@ -361,6 +404,7 @@ export function readFrame(json: string): EndpointFrame {
         ...(cursor === undefined ? {} : { cursor }),
         ...(f["dropped"] === true ? { dropped: true } : {}),
         ...(hostKey === "" ? {} : { hostKey }),
+        ...(replayBytes === undefined ? {} : { replayBytes }),
       };
     }
     case "stdout":
@@ -414,19 +458,50 @@ export function readFrame(json: string): EndpointFrame {
 /**
  * Splits a session stream's bytes into frames as they arrive. A frame that
  * declares more than {@link MAX_FRAME_BYTES} is refused before it is
- * buffered.
+ * buffered. A reader for a stream that carries raw bytes after `opened`
+ * reads no frame after it: the bytes that follow are left for
+ * {@link FrameReader.takeRaw}.
  */
 export class FrameReader {
   #buffer = new Uint8Array(0);
+  readonly #rawAfterOpened: boolean;
+  #opened = false;
 
-  /** Takes in bytes and returns every complete frame. */
+  /**
+   * @param rawAfterOpened whether the stream carries raw bytes after its
+   *   `opened` frame
+   */
+  constructor(rawAfterOpened = false) {
+    this.#rawAfterOpened = rawAfterOpened;
+  }
+
+  /** Whether a raw stream's `opened` frame has been read. */
+  get raw(): boolean {
+    return this.#opened;
+  }
+
+  /**
+   * The bytes after a raw stream's `opened` frame that arrived with it,
+   * once; empty when there are none.
+   */
+  takeRaw(): Uint8Array {
+    const rest = this.#buffer;
+    this.#buffer = new Uint8Array(0);
+    return rest;
+  }
+
+  /**
+   * Takes in bytes and returns every complete frame; after a raw stream's
+   * `opened`, it keeps the bytes for {@link FrameReader.takeRaw} and returns
+   * none.
+   */
   push(chunk: Uint8Array): EndpointFrame[] {
     const joined = new Uint8Array(this.#buffer.length + chunk.length);
     joined.set(this.#buffer);
     joined.set(chunk, this.#buffer.length);
     const frames: EndpointFrame[] = [];
     let at = 0;
-    for (;;) {
+    while (!this.#opened) {
       if (joined.length - at < 4) break;
       const length = new DataView(
         joined.buffer,
@@ -443,8 +518,13 @@ export class FrameReader {
       } catch (cause) {
         throw new FrameError("session frame is not UTF-8", { cause });
       }
-      frames.push(readFrame(json));
+      const frame = readFrame(json);
+      frames.push(frame);
       at += 4 + length;
+      if (this.#rawAfterOpened && frame.type === "opened") {
+        this.#opened = true;
+        break;
+      }
     }
     this.#buffer = joined.slice(at);
     return frames;

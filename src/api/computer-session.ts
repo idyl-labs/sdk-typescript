@@ -295,8 +295,9 @@ export function validateCreateComputerSessionRequest(
 
 /**
  * Judges a create of attachment `endpoint`: the endpoint arm, no shell for
- * an ssh session, a notebook exactly for a cell or a records stream, and
- * the idempotency key the session's stream names.
+ * an ssh or a system-console session, a quiet start only for a
+ * system-console session, a notebook exactly for a cell or a records
+ * stream, and the idempotency key the session's stream names.
  */
 function validateEndpointAttachment(
   request: CreateComputerSessionRequest,
@@ -311,6 +312,16 @@ function validateEndpointAttachment(
   if (endpoint.mode === "ssh" && request.shell !== undefined) {
     throw new TypeError(
       "an ssh session states no shell: its channels choose what runs",
+    );
+  }
+  if (endpoint.mode === "system-console" && request.shell !== undefined) {
+    throw new TypeError(
+      "a system-console session states no shell: it is the machine's own console",
+    );
+  }
+  if (endpoint.quietBoot === true && endpoint.mode !== "system-console") {
+    throw new TypeError(
+      "endpoint.quietBoot is stated only by a system-console session",
     );
   }
   const notebookMode = endpoint.mode === "cell" || endpoint.mode === "records";
@@ -898,3 +909,20 @@ export const ERROR_CODE_SESSION_ALREADY_ATTACHED = "SESSION_ALREADY_ATTACHED";
  * reports its phase and reason.
  */
 export const ERROR_CODE_SESSION_FINAL = "SESSION_FINAL";
+
+/**
+ * Returned with HTTP 409 when a System Console session (mode
+ * `system-console`) or a rescue wake (`CreateComputerWakeRequest.rescue`)
+ * is asked of a Computer whose isolation class is not Full VM: only a Full
+ * VM Computer offers either. The Computer's other sessions and its ordinary
+ * wakes are unaffected.
+ */
+export const ERROR_CODE_FULL_VM_REQUIRED = "FULL_VM_REQUIRED";
+
+/**
+ * Returned with HTTP 409 when a rescue wake
+ * (`CreateComputerWakeRequest.rescue`) is asked of a Computer that is
+ * awake. The request changes nothing; the caller puts the Computer to sleep
+ * first and then asks again.
+ */
+export const ERROR_CODE_COMPUTER_AWAKE = "COMPUTER_AWAKE";

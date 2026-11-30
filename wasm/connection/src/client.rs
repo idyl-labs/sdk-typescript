@@ -18,7 +18,7 @@ use crate::computer::{
 };
 use crate::dock::LaneCloseCause;
 use crate::edge::{EdgeConfig, EdgeEnded, EdgeEvent, EdgeLink};
-use crate::identity::ClientKey;
+use crate::identity::{ClientKey, ServerIdentity};
 use crate::lane::{self, DataDockReply, LaneAnswer};
 use crate::service::{ServiceConfig, ServiceEnded, ServiceEvent, ServiceLink};
 
@@ -258,8 +258,10 @@ impl Client {
     }
 
     /// Opens a Computer connection on a ready lane, to the sandbox
-    /// `host_pod`/`sequence` at Activation `epoch`. The ClientHello follows
-    /// the stream header at once: the data dock's reply costs no round trip.
+    /// `host_pod`/`sequence` at Activation `epoch`: to its System Console
+    /// endpoint when `config` names that endpoint's identity, and to its
+    /// session endpoint otherwise. The ClientHello follows the stream header
+    /// at once: the data dock's reply costs no round trip.
     pub fn open_computer(
         &mut self,
         lane: u32,
@@ -273,9 +275,13 @@ impl Client {
         };
         let lane_id = *lane_id;
         let pod = lane::uuid_bytes(host_pod).ok_or(ClientError::HostPod)?;
+        let target = match config.identity {
+            ServerIdentity::Computer { console: true, .. } => lane::DataDockTarget::Console,
+            _ => lane::DataDockTarget::Endpoint,
+        };
         let link = ComputerLink::new(config, &self.key).map_err(|_| ClientError::Config)?;
         let sid = self.edge.mux().open().map_err(|_| ClientError::NotDocked)?;
-        let header = lane::data_dock_stream_header(&pod, sequence, epoch);
+        let header = lane::data_dock_stream_header(&pod, sequence, epoch, target);
         let _ = self.edge.mux().write(
             sid,
             &lane::lane_stream_header(lane_id, lane::STREAM_CLASS_E2E_MTLS, &header),

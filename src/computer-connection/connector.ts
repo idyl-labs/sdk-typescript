@@ -236,8 +236,35 @@ export interface SessionOpen {
 
 /** What any session stream the connector opens runs. */
 type StreamOpen = Omit<SessionOpen, "mode"> & {
-  readonly mode: SessionOpen["mode"] | "files";
+  readonly mode: SessionOpen["mode"] | "files" | "system-console";
+  /** A System Console's quiet start, stated on its create alone. */
+  readonly quietBoot?: boolean;
 };
+
+/**
+ * What a System Console's open asks for beside its stream.
+ */
+export interface ComputerSystemConsoleOptions {
+  /**
+   * Asks that a wake the session causes start the machine quietly, as a
+   * wake for a terminal does, so the System Console shows little of a
+   * healthy start before the login. `false` or absent shows the whole
+   * start. It changes nothing on a Computer that is awake.
+   */
+  readonly quietBoot?: boolean;
+}
+
+/**
+ * Which of an Activation's two endpoints a Computer connection reaches: its
+ * session endpoint, inside the Computer, or its System Console endpoint, on
+ * the host that runs the Computer.
+ */
+type ConnectionTarget = "endpoint" | "console";
+
+/** The key of the connector's connection to `target` of `computer`. */
+function connectionKey(computer: string, target: ConnectionTarget): string {
+  return target === "endpoint" ? computer : `${computer} console`;
+}
 
 /** The most arguments an exec's command holds. */
 const MAX_COMMAND_ARGS = 1024;
@@ -255,8 +282,9 @@ const MAX_TERMINAL_DIMENSION = 10_000;
  * does; a shell runs on a terminal, names no command, and names its shell,
  * when it does, by a clean absolute path; and an exec names its command
  * alone, 1 to 1024 arguments of at most 32 KiB together, the first naming
- * its program. An `ssh` stream is refused: it carries raw bytes after
- * `opened` and opens with OpenSSH. Throws a `TypeError`.
+ * its program. A `system-console` stream names nothing else. An `ssh`
+ * stream is refused: it carries raw bytes after `opened` and opens with
+ * OpenSSH. Throws a `TypeError`.
  */
 export function validateSessionOpen(open: StreamOpen): void {
   const mode: string = open.mode;
@@ -310,6 +338,11 @@ export function validateSessionOpen(open: StreamOpen): void {
     case "files":
       if (tty || shell !== "" || command.length > 0) {
         throw new TypeError("a files stream names nothing else");
+      }
+      break;
+    case "system-console":
+      if (tty || shell !== "" || command.length > 0) {
+        throw new TypeError("a system-console stream names nothing else");
       }
       break;
     default:
@@ -367,11 +400,19 @@ function validateCommand(command: readonly string[]): void {
 
 /**
  * The features an open asks for, by mode: an exec asks for its save result
- * after exit. The endpoint refuses a feature its mode does not take: a shell
- * takes no save result, and a files stream takes no feature.
+ * after exit, and a System Console for raw bytes after `opened`, the one
+ * feature it takes. The endpoint refuses a feature its mode does not take:
+ * a shell takes no save result, and a files stream takes no feature.
  */
 function featuresFor(mode: StreamOpen["mode"]): readonly SessionFeature[] {
-  return mode === "exec" ? ["save-result"] : [];
+  switch (mode) {
+    case "exec":
+      return ["save-result"];
+    case "system-console":
+      return ["raw-after-opened"];
+    default:
+      return [];
+  }
 }
 
 /** The open frame of a stream that names `requestID` and runs `open`. */
@@ -503,12 +544,16 @@ export interface ComputerConnector {
    * waits for that answer. Both happen within the 30 s the open waits for
    * the endpoint's first frame. Since the grant is installed on that
    * Activation alone, and admits one stream, a command never runs twice. An open of mode `ssh` or `reattach` rejects with a `TypeError`
-   * before anything is sent, so it neither wakes nor reaches the Computer.
+   * before anything is sent, so it neither wakes nor reaches the Computer,
+   * and so does an open of mode `system-console`, which
+   * {@link ComputerConnector.openSystemConsole} opens.
    *
    * @param computer the Computer's ID
    * @throws TypeError `open` is not one the endpoint takes; nothing is sent
    * @throws {@link ComputerSessionEndedError} the session ended before it
    *   opened
+   * @throws {@link ComputerEndpointUnavailableError} the Computer started
+   *   but its endpoint never answered
    * @throws {@link ApiError} IDYL refuses the session, such as with
    *   `OUT_OF_USAGE`
    * @throws {@link TransportError} a request to IDYL does not complete
@@ -544,6 +589,48 @@ export interface ComputerConnector {
     computer: string,
     handlers: FilesSessionHandlers,
   ): Promise<ComputerFilesSession>;
+  /**
+   * Opens the System Console of the Full VM Computer `computer` (its ID):
+   * the machine's own console, with its boot messages and system output.
+   * Resolves once the endpoint has answered the session's `opened` with its
+   * replay length; from then on the session's `output` carries the
+   * console's raw bytes and `write` types on the console. On a sleeping
+   * Computer the session wakes it, with the whole start shown unless
+   * `options.quietBoot` asks for a quiet one, and it keeps the Computer
+   * awake as an open terminal does.
+   *
+   * The session rides a connection of its own, to the System Console
+   * endpoint of the Computer's Activation, on the host that runs the
+   * Computer, whose certificate must name the Computer and that Activation
+   * with the console segment; a session endpoint's certificate is refused,
+   * and a connection to the session endpoint never carries a System
+   * Console. The session is never reattached, and the console takes no
+   * resize: it is 80 columns by 24 rows. Its encryption ends on the host
+   * that runs the Computer, not inside the Computer.
+   *
+   * @param computer the Computer's ID
+   * @param options what the open asks for beside its stream
+   * @throws {@link ApiError} IDYL refuses the session, with
+   *   `ERROR_CODE_FULL_VM_REQUIRED` for a Computer that is not a Full VM
+   * @throws {@link ComputerSessionEndedError} the session ended before it
+   *   opened
+   * @throws {@link ComputerEndpointUnavailableError} the Computer started
+   *   but its System Console endpoint never answered
+   * @throws {@link FrameError} the endpoint's first frame cannot be read, or
+   *   its `opened` does not carry exactly the session and its replay length
+   * @throws {@link TransportError} a request to IDYL does not complete
+   * @throws {@link SessionTrustError} the connector cannot get ready, as
+   *   {@link ComputerConnector.ready} rejects
+   * @throws DOMException a `TimeoutError` when the endpoint does not answer
+   *   in time, or an `AbortError` when `close` is called first
+   * @throws Error the endpoint refuses the session, or the connection to
+   *   the Computer, or between the client and IDYL, ends before the session
+   *   opens
+   */
+  openSystemConsole(
+    computer: string,
+    options?: ComputerSystemConsoleOptions,
+  ): Promise<ComputerSystemConsoleStream>;
   /**
    * The connector's {@link ListeningState}, as its listeners were last
    * told it; `undefined` while its first attempt to listen is in flight.
@@ -595,6 +682,8 @@ class Connector implements ComputerConnector {
   readonly #pending = new Map<number, Pending>();
   readonly #listeners = new Set<(m: WorkerToPage) => void>();
   readonly #lanes = new Map<string, Promise<number>>();
+  // Keyed by connectionKey: a Computer's session endpoint and its System
+  // Console endpoint each have a connection of their own.
   readonly #connections = new Map<string, Promise<Connection>>();
   readonly #known = new Map<string, ComputerSessionEndpoint>();
   readonly #sessions = new Map<string, Set<string>>();
@@ -733,7 +822,7 @@ class Connector implements ComputerConnector {
     const known = this.#known.get(computer) ?? this.#recall(computer);
     if (known === undefined) return;
     this.#known.set(computer, known);
-    void this.#connection(computer, known).catch(() => undefined);
+    void this.#connection(computer, "endpoint", known).catch(() => undefined);
   }
 
   /**
@@ -741,7 +830,28 @@ class Connector implements ComputerConnector {
    * session's output, exit and save result arrive on its `output`.
    */
   open(computer: string, open: SessionOpen): Promise<ComputerSessionStream> {
+    const mode: string = open.mode;
+    if (mode === "system-console") {
+      return Promise.reject(
+        new TypeError("a system-console session opens with openSystemConsole"),
+      );
+    }
     return this.#open(computer, open);
+  }
+
+  /**
+   * Opens the System Console of `computer`. Resolves once its endpoint has
+   * answered `opened`; its raw bytes then arrive on its `output`.
+   */
+  async openSystemConsole(
+    computer: string,
+    options: ComputerSystemConsoleOptions = {},
+  ): Promise<ComputerSystemConsoleStream> {
+    const session = await this.#open(computer, {
+      mode: "system-console",
+      ...(options.quietBoot === true ? { quietBoot: true } : {}),
+    });
+    return await systemConsole(session);
   }
 
   /**
@@ -762,11 +872,19 @@ class Connector implements ComputerConnector {
     // The stream and the create are judged before anything is sent, so a
     // refused open neither wakes the Computer nor reaches it.
     validateSessionOpen(open);
+    // A System Console rides a connection of its own, to the Activation's
+    // System Console endpoint; every other mode rides the connection to its
+    // session endpoint.
+    const target: ConnectionTarget =
+      open.mode === "system-console" ? "console" : "endpoint";
     const requestID = crypto.randomUUID();
     const request: CreateComputerSessionRequest = {
       operation: "shell",
       attachment: "endpoint",
-      endpoint: { mode: open.mode },
+      endpoint: {
+        mode: open.mode,
+        ...(open.quietBoot === true ? { quietBoot: true } : {}),
+      },
       idempotencyKey: requestID,
       client: this.#o.client ?? "sdk",
     };
@@ -858,6 +976,7 @@ class Connector implements ComputerConnector {
         // remembered one at once.
         connection = await this.#establish(
           computer,
+          target,
           known,
           watched,
           deadline,
@@ -872,6 +991,7 @@ class Connector implements ComputerConnector {
         deadline = Date.now() + OPEN_WAIT_MS;
         connection = await this.#establish(
           computer,
+          target,
           endpoint,
           watched,
           deadline,
@@ -886,6 +1006,7 @@ class Connector implements ComputerConnector {
     try {
       session = await this.#stream(
         computer,
+        target,
         connection,
         requestID,
         open,
@@ -898,6 +1019,7 @@ class Connector implements ComputerConnector {
         if (!connection.closed) throw error;
         connection = await this.#establish(
           computer,
+          target,
           this.#known.get(computer) ?? known,
           watched,
           deadline,
@@ -905,6 +1027,7 @@ class Connector implements ComputerConnector {
         );
         session = await this.#stream(
           computer,
+          target,
           connection,
           requestID,
           open,
@@ -968,6 +1091,7 @@ class Connector implements ComputerConnector {
    */
   async #resend(
     computer: string,
+    target: ConnectionTarget,
     from: Connection,
     endpoint: ComputerSessionEndpoint,
     requestID: string,
@@ -979,9 +1103,15 @@ class Connector implements ComputerConnector {
     let dialed: Promise<Connection> | undefined;
     let established = false;
     try {
-      let connection = await this.#serving(computer, from, endpoint, signal);
+      let connection = await this.#serving(
+        computer,
+        target,
+        from,
+        endpoint,
+        signal,
+      );
       if (connection === undefined) {
-        const opened = this.#connection(computer, endpoint, true);
+        const opened = this.#connection(computer, target, endpoint, true);
         dialed = opened;
         connection = await abortable<Connection>(
           opened.then(async (c) => {
@@ -991,7 +1121,7 @@ class Connector implements ComputerConnector {
           signal,
         );
         established = true;
-        if (!from.closed) this.#drop(computer, Promise.resolve(from));
+        if (!from.closed) this.#drop(computer, target, Promise.resolve(from));
       }
       const path = await this.#openPath(connection);
       if (signal.aborted) {
@@ -1002,7 +1132,8 @@ class Connector implements ComputerConnector {
       path.send(encodeFrame({ type: "open", ...openFrame(requestID, open) }));
       session.adopt(path);
     } catch (error) {
-      if (dialed !== undefined && !established) this.#drop(computer, dialed);
+      if (dialed !== undefined && !established)
+        this.#drop(computer, target, dialed);
       if (!signal.aborted) throw await this.#unopened(computer, created, error);
       void created
         .then((served) => {
@@ -1021,11 +1152,12 @@ class Connector implements ComputerConnector {
    */
   async #serving(
     computer: string,
+    target: ConnectionTarget,
     from: Connection,
     endpoint: ComputerSessionEndpoint,
     signal: AbortSignal,
   ): Promise<Connection | undefined> {
-    const current = this.#connections.get(computer);
+    const current = this.#connections.get(connectionKey(computer, target));
     if (current === undefined) return undefined;
     const connection = await abortable(current, signal).catch(
       (error: unknown) => {
@@ -1054,13 +1186,14 @@ class Connector implements ComputerConnector {
    */
   async #establish(
     computer: string,
+    target: ConnectionTarget,
     at: ComputerSessionEndpoint,
     answered: Promise<ComputerSessionEndpoint>,
     deadline: number,
     fresh = false,
     moved?: (endpoint: ComputerSessionEndpoint) => boolean,
   ): Promise<Connection> {
-    const opened = this.#connection(computer, at, fresh);
+    const opened = this.#connection(computer, target, at, fresh);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<never>((_, reject) => {
       timer = setTimeout(
@@ -1096,7 +1229,8 @@ class Connector implements ComputerConnector {
         refused,
       ]);
     } catch (error) {
-      if (!(error instanceof CreateFailure)) this.#drop(computer, opened);
+      if (!(error instanceof CreateFailure))
+        this.#drop(computer, target, opened);
       throw error;
     } finally {
       clearTimeout(timer);
@@ -1231,9 +1365,14 @@ class Connector implements ComputerConnector {
    * it has a handle, so a connection that was never established is not
    * reused.
    */
-  #drop(computer: string, opened: Promise<Connection>): void {
-    if (this.#connections.get(computer) === opened) {
-      this.#connections.delete(computer);
+  #drop(
+    computer: string,
+    target: ConnectionTarget,
+    opened: Promise<Connection>,
+  ): void {
+    const key = connectionKey(computer, target);
+    if (this.#connections.get(key) === opened) {
+      this.#connections.delete(key);
     }
     void opened.then(
       (connection) => {
@@ -1475,7 +1614,7 @@ class Connector implements ComputerConnector {
     for (const key of [...this.#lanes.keys()]) {
       if (key.startsWith(`${String(m.dock)} `)) this.#lanes.delete(key);
     }
-    for (const [computer, opened] of [...this.#connections]) {
+    for (const [key, opened] of [...this.#connections]) {
       void opened.then(
         (connection) => {
           if (connection.dock !== m.dock) return;
@@ -1483,8 +1622,8 @@ class Connector implements ComputerConnector {
           this.#listeners.delete(connection.listener);
           for (const s of connection.streams.values()) s.ended(true);
           connection.streams.clear();
-          if (this.#connections.get(computer) === opened) {
-            this.#connections.delete(computer);
+          if (this.#connections.get(key) === opened) {
+            this.#connections.delete(key);
           }
         },
         () => undefined,
@@ -1591,10 +1730,12 @@ class Connector implements ComputerConnector {
 
   #connection(
     computer: string,
+    target: ConnectionTarget,
     at: ComputerSessionEndpoint,
     fresh = false,
   ): Promise<Connection> {
-    const current = this.#connections.get(computer);
+    const key = connectionKey(computer, target);
+    const current = this.#connections.get(key);
     if (current !== undefined && !fresh) return current;
     const opened = (async () => {
       const { dock, trust, chain } = await this.#state();
@@ -1613,6 +1754,7 @@ class Connector implements ComputerConnector {
         account: this.#account,
         computer: computer,
         minEpoch: String(at.epoch),
+        target,
       })) as number;
       const streams = new Map<number, SessionStream>();
       const established = this.#event(
@@ -1624,6 +1766,12 @@ class Connector implements ComputerConnector {
             m.type === "dock-ended"),
         since,
       ).then((m) => {
+        if (
+          m.type === "computer-ended" &&
+          m.refusal === DATA_DOCK_ENDPOINT_UNAVAILABLE
+        ) {
+          throw new ComputerEndpointUnavailableError();
+        }
         if (m.type === "computer-ended" || m.type === "dock-ended") {
           throw new Error(`the Computer connection ended: ${m.reason}`);
         }
@@ -1647,8 +1795,8 @@ class Connector implements ComputerConnector {
           this.#listeners.delete(listener);
           for (const s of streams.values()) s.ended(true);
           streams.clear();
-          if (this.#connections.get(computer) === opened) {
-            this.#connections.delete(computer);
+          if (this.#connections.get(key) === opened) {
+            this.#connections.delete(key);
           }
         }
       };
@@ -1665,10 +1813,9 @@ class Connector implements ComputerConnector {
       this.#listeners.add(listener);
       return connection;
     })();
-    this.#connections.set(computer, opened);
+    this.#connections.set(key, opened);
     opened.catch(() => {
-      if (this.#connections.get(computer) === opened)
-        this.#connections.delete(computer);
+      if (this.#connections.get(key) === opened) this.#connections.delete(key);
     });
     return opened;
   }
@@ -1680,6 +1827,7 @@ class Connector implements ComputerConnector {
    */
   async #stream(
     computer: string,
+    target: ConnectionTarget,
     connection: Connection,
     requestID: string,
     open: StreamOpen,
@@ -1703,6 +1851,7 @@ class Connector implements ComputerConnector {
     session.movable(connection.epoch, (endpoint, signal) =>
       this.#resend(
         computer,
+        target,
         connection,
         endpoint,
         requestID,
@@ -1916,6 +2065,33 @@ export class ComputerSessionEndedError extends Error {
   }
 }
 
+/**
+ * The data dock's refusal of a stream whose endpoint did not answer within
+ * the host's wait, though the host reached the Computer
+ * (`endpoint-unavailable`).
+ */
+const DATA_DOCK_ENDPOINT_UNAVAILABLE = 4;
+
+/**
+ * An open whose Computer started but whose endpoint never answered: the
+ * host that runs the Computer reached it and answered that the endpoint
+ * did not take the connection within its wait, as when the Computer's
+ * machine runs and nothing in it serves the endpoint, so no shell, command
+ * or System Console can open there. It is raised only for that answer,
+ * before the connection is made: never for a connection that was made and
+ * then lost, nor for an endpoint whose certificate is refused. A session in
+ * a final phase by then ends the open with a
+ * {@link ComputerSessionEndedError} instead. The System Console of a Full
+ * VM Computer shows why its system did not come up.
+ */
+export class ComputerEndpointUnavailableError extends Error {
+  /** Builds the error; its message is a fixed sentence. */
+  constructor() {
+    super("the Computer's endpoint did not answer");
+    this.name = "ComputerEndpointUnavailableError";
+  }
+}
+
 /** The final phases a session ends in. */
 type EndedPhase = "ended" | "failed" | "cancelled";
 
@@ -2005,7 +2181,10 @@ class SessionStream implements ComputerSessionStream {
   #path: StreamPath;
   readonly #forget: () => void;
   readonly #abandon: (id: string) => void;
-  readonly #reader = new FrameReader();
+  readonly #reader: FrameReader;
+  // A raw stream's `opened` has been read: every byte after it is raw, read
+  // as stdout and written as is.
+  #raw = false;
   #controller!: ReadableStreamDefaultController<SessionOutput>;
   // The output is closed or errored.
   #done = false;
@@ -2060,6 +2239,7 @@ class SessionStream implements ComputerSessionStream {
   ) {
     this.requestId = requestId;
     this.#mode = mode;
+    this.#reader = new FrameReader(mode === "system-console");
     this.#path = path;
     this.#forget = forget;
     this.#abandon = abandon;
@@ -2079,8 +2259,12 @@ class SessionStream implements ComputerSessionStream {
     return this.#id;
   }
 
-  /** Sends input. */
+  /** Sends input: as stdin frames, or as is on a raw stream after `opened`. */
   write(data: Uint8Array): void {
+    if (this.#raw) {
+      if (data.length > 0) this.#send(data.slice());
+      return;
+    }
     for (const frame of stdinFrames(data)) this.#send(frame);
   }
 
@@ -2353,13 +2537,29 @@ class SessionStream implements ComputerSessionStream {
     this.#controller.error(error);
   }
 
-  /** @internal Bytes of the stream arrived. */
+  /**
+   * @internal Bytes of the stream arrived. On a raw stream, every byte after
+   * `opened` reaches the output as stdout, as it arrived.
+   */
   receive(bytes: Uint8Array): void {
     if (this.#done || this.#gaveUp) return;
+    if (this.#raw) {
+      if (bytes.length > 0) {
+        this.#controller.enqueue({ type: "stdout", data: bytes });
+      }
+      return;
+    }
     try {
       for (const frame of this.#reader.push(bytes)) {
         this.#first(frame);
         this.#controller.enqueue(frame);
+      }
+      if (this.#reader.raw) {
+        this.#raw = true;
+        const rest = this.#reader.takeRaw();
+        if (rest.length > 0) {
+          this.#controller.enqueue({ type: "stdout", data: rest });
+        }
       }
     } catch (error) {
       if (error instanceof FrameError) {
@@ -2395,4 +2595,98 @@ class SessionStream implements ComputerSessionStream {
     if (broken) this.#controller.enqueue({ type: "broken" });
     this.#controller.close();
   }
+}
+
+/**
+ * One System Console session of a Full VM Computer, from the moment its
+ * endpoint answered `opened`: the raw bytes of the machine's own console.
+ * `output` carries the console's output and `write` types on the console,
+ * with no framing.
+ *
+ * The first `replayBytes` bytes of `output` are the output the console holds
+ * of the machine's current start; the console's live output follows them,
+ * so a caller can tell the kept output from live output. Every session
+ * of a machine sees the same console, and each may type on it. The console
+ * is 80 columns by 24 rows and takes no resize.
+ *
+ * The session ends when either side closes it: `output` closes once the
+ * endpoint has ended the stream, and errors when the connection carrying it
+ * is lost. A System Console session is never reattached.
+ */
+export interface ComputerSystemConsoleStream {
+  /** The session's ID, as the endpoint answered it. */
+  readonly id: string;
+  /**
+   * How many of the first bytes of `output` are the console's kept output
+   * of the machine's current start, as the endpoint's `opened` stated it.
+   * The bytes after them are live output.
+   */
+  readonly replayBytes: number;
+  /**
+   * The console's raw output, in order. It closes when the endpoint ends
+   * the stream, and errors when the connection carrying it is lost.
+   */
+  readonly output: ReadableStream<Uint8Array>;
+  /**
+   * Types raw bytes on the console, in order. Bytes written after `close`
+   * are dropped.
+   *
+   * @param data the bytes to type
+   */
+  write(data: Uint8Array): void;
+  /**
+   * Ends the session: its stream alone is finished, never the connection
+   * that carries it, and the session's renewals stop. The Computer
+   * keeps running. Calling it again does nothing.
+   */
+  close(): void;
+}
+
+/**
+ * The System Console `session` opens: resolves once its endpoint answered
+ * `opened`, which {@link SessionStream} has judged to carry the session and
+ * its replay length alone. An error frame before `opened`, or a stream that
+ * ends before it, rejects with an `Error`, naming the endpoint's code when
+ * it is one token; the session is then closed.
+ */
+async function systemConsole(
+  session: ComputerSessionStream,
+): Promise<ComputerSystemConsoleStream> {
+  const reader = session.output.getReader();
+  const first = await reader.read().catch((error: unknown) => {
+    session.close();
+    throw error;
+  });
+  if (first.done || first.value.type !== "opened") {
+    session.close();
+    const code = first.value?.type === "error" ? first.value.code : "";
+    throw new Error(
+      `the System Console did not open${/^[a-z][a-z0-9_-]{0,63}$/u.test(code) ? `: ${code}` : ""}`,
+    );
+  }
+  reader.releaseLock();
+  let closed = false;
+  return Object.freeze({
+    id: first.value.session,
+    replayBytes: first.value.replayBytes ?? 0,
+    output: session.output.pipeThrough(
+      new TransformStream<SessionOutput, Uint8Array>({
+        transform(frame, controller) {
+          if (frame.type === "stdout") controller.enqueue(frame.data);
+          else if (frame.type === "broken")
+            controller.error(
+              new Error("the System Console connection was lost"),
+            );
+        },
+      }),
+    ),
+    write(data: Uint8Array): void {
+      if (!closed) session.write(data);
+    },
+    close(): void {
+      if (closed) return;
+      closed = true;
+      session.close();
+    },
+  });
 }

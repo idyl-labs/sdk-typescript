@@ -73,9 +73,12 @@ export {
 export type { CommandSave, ExecOptions, ExecResult } from "./client/exec.js";
 export type { TerminalOptions } from "./client/terminal.js";
 export {
+  ComputerEndpointUnavailableError,
   ComputerSessionEndedError,
   type ComputerConnector,
   type ComputerSessionStream,
+  type ComputerSystemConsoleOptions,
+  type ComputerSystemConsoleStream,
   type PlacementMemory,
   type SessionOpen,
   type SessionOutput,

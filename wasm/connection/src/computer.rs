@@ -27,7 +27,7 @@ use rustls::{ClientConfig, ClientConnection};
 
 use crate::identity::{
     ClientIdentity, ClientKey, EndpointPrincipal, IdentityVerifier, ServerIdentity,
-    parse_endpoint_uri,
+    parse_computer_endpoint_uri,
 };
 
 /// The receive window of each session stream, as the endpoint sets it.
@@ -183,15 +183,19 @@ pub struct ComputerLink {
     established: bool,
     ended: bool,
     events: VecDeque<ComputerEvent>,
+    /// The endpoint is the Computer's System Console endpoint, whose
+    /// identity carries the console segment.
+    console: bool,
 }
 
 impl ComputerLink {
     /// Starts the connection. The ClientHello is in the first
     /// [`ComputerLink::take_output`].
     pub fn new(config: ComputerConfig, key: &ClientKey) -> Result<ComputerLink, ComputerEnded> {
-        if !matches!(config.identity, ServerIdentity::Computer { .. }) {
+        let ServerIdentity::Computer { console, .. } = &config.identity else {
             return Err(ComputerEnded::Config("endpoint identity"));
-        }
+        };
+        let console = *console;
         let verifier = IdentityVerifier::new(&config.roots, config.identity)
             .map_err(|_| ComputerEnded::Config("endpoint trust anchors"))?;
         let certified = key
@@ -229,6 +233,7 @@ impl ComputerLink {
             established: false,
             ended: false,
             events: VecDeque::new(),
+            console,
         })
     }
 
@@ -488,7 +493,7 @@ impl ComputerLink {
         if uris.next().is_some() {
             return None;
         }
-        parse_endpoint_uri(uri)
+        parse_computer_endpoint_uri(uri, self.console)
     }
 
     fn end(&mut self, why: ComputerEnded) {

@@ -43,14 +43,32 @@ export interface CreateComputerWakeRequest {
    * authorizes anything.
    */
   readonly client?: ComputerSessionClient;
+  /**
+   * Wakes the Computer in rescue mode: Linux starts its basic system only,
+   * shows its whole start on the System Console and gives a root shell
+   * there, whatever is broken in the Computer's normal start. A rescue run
+   * never reuses the execution before it. A reboot from inside it starts
+   * in rescue mode again, and it ends when the Computer sleeps: the
+   * following wake is a normal start. It applies to a Full VM Computer that is asleep: a
+   * rescue wake of any other Computer is refused with
+   * `ERROR_CODE_FULL_VM_REQUIRED`, and one of a Computer that is awake with
+   * `ERROR_CODE_COMPUTER_AWAKE`. The wake (`ComputerWake.rescue`), the
+   * Computer's awake state (`ComputerAwake.rescue`) and the journal's wake
+   * entry (`JournalEntryWake.rescue`) record it. `false` or absent wakes the
+   * Computer for a normal start.
+   */
+  readonly rescue?: boolean;
 }
 
 /**
  * A request to wake a Computer: start its execution with no session open.
  * A wake of an asleep Computer is `pending` until its execution has started
- * and is then `awake`; a wake of an awake Computer is `awake` at once.
+ * and is then `awake`; a wake of an awake Computer is `awake` at once,
+ * except a rescue wake, which is refused with `ERROR_CODE_COMPUTER_AWAKE`.
  * Either way the Computer then stays awake for its idle timeout, counted
  * from the wake, and goes to sleep as it does after its last session.
+ * `rescue` is `true` on a wake asked for in rescue mode
+ * (`CreateComputerWakeRequest.rescue`).
  *
  * A `failed` wake carries `reason`, spelled as the error code that fails a
  * session for the same cause: `WAKE_TIMEOUT`, `PROFILE_FITS_NO_HOST`,
@@ -76,6 +94,7 @@ export interface ComputerWake {
   readonly state: ComputerWakeState;
   readonly reason?: string;
   readonly waitingFor?: string;
+  readonly rescue?: boolean;
 }
 
 /**
@@ -207,6 +226,7 @@ export function validateComputerSleepState(value: ComputerSleepState): void {
 export const createComputerWakeRequestFields = {
   idempotencyKey: omitEmpty(string()),
   client: omitEmpty(string<ComputerSessionClient>()),
+  rescue: omitEmpty(boolean()),
 };
 /** The canonical wire shape of CreateComputerWakeRequest. */
 export const createComputerWakeRequestShape: Shape<CreateComputerWakeRequest> =
@@ -225,6 +245,7 @@ export const computerWakeFields = {
   state: always(string<ComputerWakeState>()),
   reason: omitEmpty(string()),
   waitingFor: omitEmpty(string()),
+  rescue: omitEmpty(boolean()),
 };
 /** The canonical wire shape of ComputerWake. */
 export const computerWakeShape: Shape<ComputerWake> =

@@ -154,19 +154,25 @@ export interface HistoryEntry {
    * `plan-size` or `powered-off`, when a program in the Computer shut its
    * machine down; `idleTimeout` is the timeout in force on an idle sleep;
    * `discardedUnsavedChanges` is true when the sleep was asked to discard
-   * unsaved changes and released the Computer without saving them.
+   * unsaved changes and released the Computer without saving them;
+   * `forced` is true when the Computer's programs were stopped without a
+   * shutdown, as a machine that loses its power; absent means they were
+   * not.
    */
   readonly sleep?: {
     readonly reason?: string;
     readonly idleTimeout?: string;
     readonly discardedUnsavedChanges: boolean;
+    readonly forced?: boolean;
   };
   /**
    * What started a `wake` entry's Computer: `session` is the kind of session,
-   * `terminal`, `command` or `ssh`, or a kind this package does not name.
-   * Absent on a wake request.
+   * `terminal`, `command`, `ssh` or `system-console`, or a kind this package
+   * does not name, and is empty on a rescue wake; `rescue` is true when a
+   * wake request started the Computer in rescue mode, and absent otherwise.
+   * Absent on any other wake request.
    */
-  readonly wake?: { readonly session: string };
+  readonly wake?: { readonly session: string; readonly rescue?: boolean };
   /**
    * Why a `restart` entry's execution started again: `reason` is `node-lost`,
    * `failed`, when the Computer's machine or container failed, or `replaced`.
@@ -212,6 +218,13 @@ export interface Awake {
    * passed.
    */
   readonly sleepsIn?: number;
+  /**
+   * Whether the current run is a rescue run, started by a wake in rescue
+   * mode: Linux started its basic system only and gives a root shell on the
+   * System Console. It ends when the Computer sleeps. Absent means the run
+   * is not a rescue run.
+   */
+  readonly rescue?: boolean;
 }
 
 /**
@@ -222,8 +235,9 @@ export interface OpenSession {
   /** The session's ID. */
   readonly id: string;
   /**
-   * `terminal`, `command`, `ssh` (an SSH connection), or a kind this
-   * package does not name.
+   * `terminal`, `command`, `ssh` (an SSH connection), `system-console` (the
+   * System Console of a Full VM Computer), or a kind this package does not
+   * name.
    */
   readonly kind: string;
   /** The kind of client that opened it, or `unknown`. It is informative. */
@@ -426,13 +440,17 @@ export function historyEntryOf(entry: JournalEntry): HistoryEntry {
             ...present("idleTimeout", entry.sleep.idleTimeout),
             discardedUnsavedChanges:
               entry.sleep.discardedUnsavedChanges === true,
+            ...(entry.sleep.forced === true ? { forced: true } : {}),
           }),
     ),
     ...present(
       "wake",
       entry.wake === undefined
         ? undefined
-        : Object.freeze({ session: entry.wake.session }),
+        : Object.freeze({
+            session: entry.wake.session,
+            ...(entry.wake.rescue === true ? { rescue: true } : {}),
+          }),
     ),
     ...present(
       "restart",
@@ -455,6 +473,7 @@ export function awakeOf(awake: ComputerAwake): Awake {
     ),
     ...present("sleepsAt", awake.sleepsAt),
     ...present("sleepsIn", optionalNumber(awake.sleepsIn)),
+    ...(awake.rescue === true ? { rescue: true } : {}),
   });
 }
 

@@ -1,0 +1,10 @@
+{
+  "since": "2026-01-02T04:05:06Z",
+  "holds": [
+    {
+      "kind": "session",
+      "count": 1
+    }
+  ],
+  "rescue": true
+}

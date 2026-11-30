@@ -85,6 +85,42 @@ fn endpoint_uris_outside_the_grammar_are_refused() {
     }
 }
 
+// A System Console endpoint's identity is the session endpoint's with the
+// console segment: exactly eleven segments, parsed to the same principal.
+#[test]
+fn console_endpoint_uris_parse_by_the_published_grammar() {
+    let session = parse_endpoint_uri(&endpoint_uri("42")).expect("parses");
+    assert_eq!(
+        parse_console_endpoint_uri(&format!("{}/console", endpoint_uri("42"))),
+        Some(session)
+    );
+}
+
+// Each parser refuses the other's form, and the console segment does not
+// make a refused form acceptable.
+#[test]
+fn console_endpoint_uris_outside_the_grammar_are_refused() {
+    let good = endpoint_uri("1");
+    let console = format!("{good}/console");
+    assert_eq!(parse_endpoint_uri(&console), None);
+    assert_eq!(parse_console_endpoint_uri(&good), None);
+    for uri in [
+        format!("{good}/console/"),
+        format!("{good}/console/console"),
+        format!("{good}/Console"),
+        format!("{good}/consoles"),
+        format!("{good}//console"),
+        format!("{good}/console?q"),
+        format!("{good}/console#f"),
+        format!("{}/console", endpoint_uri("0")),
+        format!("{}/console", good.replace("/computer/", "/pod/")),
+        good.replace("/activation/1", "/activation/console/1"),
+    ] {
+        assert_eq!(parse_console_endpoint_uri(&uri), None, "{uri}");
+        assert_eq!(parse_endpoint_uri(&uri), None, "{uri}");
+    }
+}
+
 struct Ca {
     cert: rcgen::Certificate,
     key: rcgen::KeyPair,
@@ -332,6 +368,49 @@ fn computer_identity(min_epoch: u64) -> ServerIdentity {
         account: ACCOUNT.into(),
         computer: COMPUTER.into(),
         min_epoch,
+        console: false,
+    }
+}
+
+fn console_identity(min_epoch: u64) -> ServerIdentity {
+    ServerIdentity::Computer {
+        trust_domain: TRUST_DOMAIN.into(),
+        account: ACCOUNT.into(),
+        computer: COMPUTER.into(),
+        min_epoch,
+        console: true,
+    }
+}
+
+// A System Console endpoint's certificate is accepted only by a client that
+// asks for the System Console, and a session endpoint's only by one that
+// asks for the session endpoint: neither stands in for the other.
+#[test]
+fn each_endpoint_form_is_accepted_only_for_its_own_endpoint() {
+    let server_ca = ca();
+    let session = endpoint_uri("7");
+    let console = format!("{session}/console");
+    for (uri, identity, accepted) in [
+        (&session, computer_identity(7), true),
+        (&console, console_identity(7), true),
+        (&console, computer_identity(7), false),
+        (&session, console_identity(7), false),
+    ] {
+        let (client_ca, key, client_leaf) = client_side();
+        let endpoint = leaf(
+            &server_ca,
+            &[uri],
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        );
+        let outcome = handshake(
+            &server_ca,
+            endpoint,
+            identity,
+            &client_ca,
+            &key,
+            client_leaf,
+        );
+        assert_eq!(outcome.is_ok(), accepted, "{uri}");
     }
 }
 

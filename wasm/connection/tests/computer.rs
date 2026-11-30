@@ -267,6 +267,7 @@ fn fixture(endpoint_epoch: u64, min_epoch: u64) -> Fixture {
                 account: ACCOUNT.into(),
                 computer: COMPUTER.into(),
                 min_epoch,
+                console: false,
             },
         },
         &key,
