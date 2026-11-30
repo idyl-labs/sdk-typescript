@@ -4,12 +4,15 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { decodeComputer, encodeComputer } from "../src/api/computer.js";
 import {
+  decodeComputerAwake,
   decodeListComputerSessionsResponse,
   validateComputerAwake,
+  validateComputerSessionKind,
   validateComputerSessionSummary,
   type ComputerAwake,
   type ComputerSessionSummary,
 } from "../src/api/computer-awake.js";
+import { awakeOf, historyEntryOf } from "../src/client/records.js";
 import {
   decodeJournalEntry,
   validateJournalEntry,
@@ -308,5 +311,92 @@ describe("a Micropod's egress rules", () => {
         },
       });
     }).not.toThrow();
+  });
+});
+
+/** A served-object golden of the reference contract, as text. */
+function goldenText(name: string): string {
+  return readFileSync(
+    new URL(
+      `./conformance/fixtures/api/testdata/golden/${name}.json`,
+      import.meta.url,
+    ),
+    "utf8",
+  );
+}
+
+describe("the System Console and the rescue wake in what a Computer reports", () => {
+  // Contract: system-console is a session kind this SDK names, wherever a
+  // kind is read: a Computer's sessions and a wake entry.
+  it("names the system-console session kind", () => {
+    expect(() => {
+      validateComputerSessionKind("system-console");
+    }).not.toThrow();
+    const page = decodeListComputerSessionsResponse(
+      goldenText("computer-sessions.list-system-console"),
+    );
+    expect(page.items[0]?.kind).toBe("system-console");
+    for (const item of page.items) validateComputerSessionSummary(item);
+    expect(() => {
+      validateJournalEntry(
+        entry({ kind: "wake", wake: { session: "system-console" } }),
+      );
+    }).not.toThrow();
+  });
+
+  // Contract: an awake state of a rescue run says so, and the public view
+  // carries it; any other run's view has no rescue member.
+  it("reads a rescue run from the awake state", () => {
+    const rescue = decodeComputerAwake(goldenText("computer-awake.rescue"));
+    expect(rescue.rescue).toBe(true);
+    validateComputerAwake(rescue);
+    expect(awakeOf(rescue).rescue).toBe(true);
+    expect(awakeOf(counting)).not.toHaveProperty("rescue");
+  });
+
+  // Contract: a rescue wake entry carries rescue and no session kind, and
+  // is valid; one that names a session, or a wake entry with neither, is
+  // refused. The public view states the session as empty and rescue true.
+  it("reads and judges a rescue wake entry", () => {
+    const read = decodeJournalEntry(goldenText("computer-journal.wake-rescue"));
+    expect(read.wake).toEqual({ session: "", rescue: true });
+    validateJournalEntry(read);
+    expect(historyEntryOf(read).wake).toEqual({ session: "", rescue: true });
+    expect(() => {
+      validateJournalEntry(
+        entry({ kind: "wake", wake: { session: "terminal", rescue: true } }),
+      );
+    }).toThrow(
+      "wake: a rescue wake is caused by a wake request, not a session",
+    );
+    expect(() => {
+      validateJournalEntry(entry({ kind: "wake", wake: {} }));
+    }).toThrow("wake: computer session kind is required");
+    expect(
+      historyEntryOf(entry({ kind: "wake", wake: { session: "terminal" } }))
+        .wake,
+    ).toEqual({ session: "terminal" });
+  });
+
+  // Contract: a sleep entry's forced member reads as the reference contract
+  // writes it, and the public view carries it beside the discard, present
+  // only when true, as the wire omits it when false.
+  it("reads a forced sleep entry", () => {
+    const forced = entry({
+      kind: "sleep",
+      sleep: { reason: "request", forced: true },
+    });
+    validateJournalEntry(forced);
+    expect(historyEntryOf(forced).sleep).toEqual({
+      reason: "request",
+      discardedUnsavedChanges: false,
+      forced: true,
+    });
+    expect(
+      historyEntryOf(entry({ kind: "sleep", sleep: { reason: "idle" } })).sleep,
+    ).toEqual({
+      reason: "idle",
+      discardedUnsavedChanges: false,
+    });
   });
 });

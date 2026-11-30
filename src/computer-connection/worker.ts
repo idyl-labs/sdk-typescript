@@ -318,6 +318,7 @@ export function serveComputerConnections(scope: WorkerScope): void {
           request.account,
           request.computer,
           BigInt(request.minEpoch),
+          request.target === "console",
         );
         dock.streams.set(computer, new Set());
         turn(request.dock, dock);

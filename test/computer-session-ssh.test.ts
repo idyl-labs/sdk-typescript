@@ -180,3 +180,45 @@ describe("ssh session values", () => {
     }).toThrow(TypeError);
   });
 });
+
+describe("system-console sessions", () => {
+  const request = (
+    endpoint: CreateComputerSessionRequest["endpoint"],
+    shell?: string,
+  ): CreateComputerSessionRequest => ({
+    operation: "shell",
+    attachment: "endpoint",
+    ...(endpoint === undefined ? {} : { endpoint }),
+    ...(shell === undefined ? {} : { shell: { executable: shell } }),
+    idempotencyKey: "01954e20-7540-7ec4-93ec-14f783e6ab70",
+  });
+
+  // Contract: system-console is a mode and a session kind this SDK names;
+  // its create states no shell, and only its create states quietBoot.
+  it("judges a system-console create", () => {
+    expect(() => {
+      validateComputerSessionMode("system-console");
+      validateComputerSessionKind("system-console");
+      validateCreateComputerSessionRequest(
+        request({ mode: "system-console", quietBoot: true }),
+      );
+      validateCreateComputerSessionRequest(request({ mode: "system-console" }));
+    }).not.toThrow();
+    expect(() => {
+      validateCreateComputerSessionRequest(
+        request({ mode: "system-console" }, "/bin/bash"),
+      );
+    }).toThrow(
+      "a system-console session states no shell: it is the machine's own console",
+    );
+    for (const mode of ["shell", "exec", "ssh", "files"] as const) {
+      expect(() => {
+        validateCreateComputerSessionRequest(
+          request({ mode, quietBoot: true }),
+        );
+      }).toThrow(
+        "endpoint.quietBoot is stated only by a system-console session",
+      );
+    }
+  });
+});

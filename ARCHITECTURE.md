@@ -288,8 +288,15 @@ WebSocket, and runs the compiled connection, `wasm/`: one TLS 1.3
 connection per Computer, verified against the trust's endpoint roots, each
 session a yamux stream of its own. A Computer endpoint's certificate must
 name an Activation epoch at least the one the client knows, so a session
-never reaches an earlier Activation. The Worker knows nothing of sessions:
-a stream is a byte pipe the page frames.
+never reaches an earlier Activation. A System Console rides a connection
+of its own, to the Activation's System Console endpoint, on the host that
+runs the Computer: its
+lane stream's data dock header is version 2 with the console's target
+byte, where a connection to the session endpoint sends version 1's 33
+bytes unchanged, and its certificate must name the Activation with one
+more path segment, `console`. Each connection accepts only its own
+endpoint's form, so neither endpoint stands in for the other. The Worker
+knows nothing of sessions: a stream is a byte pipe the page frames.
 
 `ready` does everything a session needs before it: it starts the Worker,
 obtains the certificate and the trust, and docks, so opening a session
@@ -350,7 +357,15 @@ answer the open's mode: one carrying a host key on a stream that is not
 renewed. The connector never
 opens an `ssh` session, whose stream carries raw SSH bytes after `opened`
 rather than frames and opens with OpenSSH, and never reattaches a
-session: an open of either mode is refused before anything is sent. Every minute the connector renews each
+session: an open of either mode is refused before anything is sent.
+`openSystemConsole` opens a `system-console` session, with `quietBoot` on
+its create only when asked for; its stream asks for `raw-after-opened`
+alone, and its `opened` must carry its session and its replay length and
+nothing else. From the byte after `opened` the stream is raw both ways:
+the first `replayBytes` bytes are the console's kept output of the
+machine's current start, then live output, and what the page writes is
+typed on the console as it is. `open` refuses that mode before anything is
+sent. Every minute the connector renews each
 session it holds, until the session's stream is closed: one POST with no
 body to that session's own renew route, the renewals of one Computer sent
 together on one placement resolution, off the path of any session's open.
@@ -369,7 +384,8 @@ routes the connector creates through: create, read, cancel and renew, each
 on one placement resolution. A create's answer must carry a canonical
 session ID and Computer ID, and a read or a renewal that names another
 session is refused. A session create is judged before it is sent: the shell
-operation, the endpoint attachment and its arm, no shell for an `ssh`
+operation, the endpoint attachment and its arm, no shell for an `ssh` or
+a `system-console` session, `quietBoot` only for a `system-console`
 session, and the idempotency key its stream names.
 
 ## Change events

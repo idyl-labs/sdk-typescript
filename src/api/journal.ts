@@ -86,8 +86,10 @@ export const MAX_JOURNAL_PAGE_SIZE = 200;
  *   renamed it. It owns no version: the Computer's files and identity are
  *   unchanged.
  * - `wake`: an entry that records the Computer woken on request from sleep.
- *   Its `creator` is who woke it. It owns no version and carries no detail.
- *   A wake that found the Computer awake records nothing.
+ *   Its `creator` is who woke it. It owns no version, and its `wake` says
+ *   what kind of session started the Computer, when one did, and whether a
+ *   wake request started it in rescue mode. A wake that found the Computer
+ *   awake records nothing.
  * - `sleep`: an entry that records the Computer put to sleep on request:
  *   its execution released after its files were saved and its sessions
  *   ended. Its `creator` is who put it to sleep. It owns no version; the
@@ -385,9 +387,9 @@ export interface JournalEntry {
    */
   readonly sleep?: JournalEntrySleep;
   /**
-   * What kind of session started the Computer. It is present only when `kind`
-   * is `wake`, and absent on a wake request and on a start IDYL made on its
-   * own.
+   * What kind of session started the Computer, or that a wake request
+   * started it in rescue mode. It is present only when `kind` is `wake`, and
+   * absent on any other wake request and on a start IDYL made on its own.
    */
   readonly wake?: JournalEntryWake;
   /** Why the execution started again, present exactly when `kind` is `restart`. */
@@ -473,10 +475,19 @@ export function validateJournalRestartReason(
   }
 }
 
-/** The detail of a `wake` entry a session caused. */
+/** The detail of a `wake` entry a session caused, or of a wake in rescue mode. */
 export interface JournalEntryWake {
-  /** The kind of session that started the Computer. */
+  /**
+   * The kind of session that started the Computer. Empty, and absent from
+   * the wire, on a rescue wake, which a wake request causes and no session
+   * does.
+   */
   readonly session: ComputerSessionKind;
+  /**
+   * `true` when the wake started the Computer in rescue mode
+   * (`CreateComputerWakeRequest.rescue`).
+   */
+  readonly rescue?: boolean;
 }
 
 /** The detail of a `restart` entry. */
@@ -522,7 +533,14 @@ const journalEntrySleepShape: Shape<JournalEntrySleep> =
 
 const journalEntryWakeShape: Shape<JournalEntryWake> = object<JournalEntryWake>(
   {
-    session: always(string<ComputerSessionKind>()),
+    // An omitempty string the type always holds: read as empty when absent,
+    // and left out when empty.
+    session: {
+      shape: string<ComputerSessionKind>(),
+      presence: "value",
+      omit: "empty",
+    },
+    rescue: omitEmpty(boolean()),
   },
 );
 
@@ -554,6 +572,14 @@ function validateReasons(entry: JournalEntry): void {
   const { wake, sleep, restart } = entry;
   if (wake !== undefined) {
     prefixed("wake", () => {
+      if (wake.rescue === true) {
+        if (wake.session !== "") {
+          throw new TypeError(
+            "a rescue wake is caused by a wake request, not a session",
+          );
+        }
+        return;
+      }
       validateComputerSessionKind(wake.session);
     });
   }

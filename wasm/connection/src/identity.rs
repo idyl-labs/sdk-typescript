@@ -9,7 +9,8 @@
 //! - [`ServerIdentity`]: what a server certificate must prove. The edge is
 //!   named by its exact SPIFFE ID; a Computer's endpoint by the Computer, the
 //!   Account and the least Activation epoch the client accepts, under the
-//!   Zone's trust domain.
+//!   Zone's trust domain, in the form of its session endpoint or of its
+//!   System Console endpoint, neither accepted for the other.
 //!
 //! Server certificate chains are verified with rustls-webpki against the
 //! trust anchors the caller supplies (never a platform trust store), for the
@@ -149,12 +150,15 @@ pub enum ServerIdentity {
     Exact(String),
     /// A Computer endpoint certificate (one URI SAN of the endpoint grammar)
     /// under `trust_domain` that names `account` and `computer`, with an
-    /// Activation epoch of at least `min_epoch`.
+    /// Activation epoch of at least `min_epoch`: the System Console
+    /// endpoint's form when `console` is set, and the session endpoint's
+    /// otherwise.
     Computer {
         trust_domain: String,
         account: String,
         computer: String,
         min_epoch: u64,
+        console: bool,
     },
 }
 
@@ -213,6 +217,35 @@ pub fn parse_endpoint_uri(uri: &str) -> Option<EndpointPrincipal> {
         computer: computer.to_string(),
         epoch,
     })
+}
+
+/// The segment that follows the epoch in a System Console endpoint's
+/// identity.
+const CONSOLE_SEGMENT: &str = "/console";
+
+/// Parses a Computer System Console endpoint identity URI: the session
+/// endpoint's identity with one more segment, the literal `console`, so
+/// exactly eleven path segments:
+///
+/// ```text
+/// spiffe://{zone}.zone.{network}/subnet/{subnet}/account/{account}/namespace/{namespaceID}/computer/{computerID}/activation/{epoch}/console
+/// ```
+///
+/// It refuses a session endpoint's identity, and every form
+/// [`parse_endpoint_uri`] refuses with the console segment after it.
+/// [`parse_endpoint_uri`] refuses every identity this accepts.
+pub fn parse_console_endpoint_uri(uri: &str) -> Option<EndpointPrincipal> {
+    parse_endpoint_uri(uri.strip_suffix(CONSOLE_SEGMENT)?)
+}
+
+/// Parses the identity of the endpoint `console` names: the System Console
+/// endpoint's when it is set, the session endpoint's otherwise.
+pub fn parse_computer_endpoint_uri(uri: &str, console: bool) -> Option<EndpointPrincipal> {
+    if console {
+        parse_console_endpoint_uri(uri)
+    } else {
+        parse_endpoint_uri(uri)
+    }
 }
 
 fn is_trust_domain(s: &str) -> bool {
@@ -279,7 +312,8 @@ pub fn check_identity(
             account,
             computer,
             min_epoch,
-        } => parse_endpoint_uri(&uri).is_some_and(|p| {
+            console,
+        } => parse_computer_endpoint_uri(&uri, *console).is_some_and(|p| {
             &p.trust_domain == trust_domain
                 && &p.account == account
                 && &p.computer == computer

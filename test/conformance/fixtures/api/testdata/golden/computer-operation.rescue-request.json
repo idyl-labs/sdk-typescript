@@ -1,0 +1,7 @@
+{
+  "wakeRescue": {
+    "idempotencyKey": "wake-2",
+    "client": "cli",
+    "rescue": true
+  }
+}

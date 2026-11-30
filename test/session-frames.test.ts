@@ -430,3 +430,116 @@ function frameBytes(json: string): Uint8Array {
   out.set(body, 4);
   return out;
 }
+
+describe("System Console frames", () => {
+  // Contract: a System Console's open is byte for byte the published
+  // encoding: mode system-console, no terminal, raw-after-opened alone.
+  it("encode the open as published", () => {
+    expect(
+      frameJson({
+        type: "open",
+        requestID: "req-9",
+        mode: "system-console",
+        tty: false,
+        features: ["raw-after-opened"],
+      }),
+    ).toBe(g("open-system-console"));
+  });
+
+  // Contract: opened carries replayBytes, zero included, as the published
+  // frames spell it; a value that is not a whole number from zero up reads
+  // as absent.
+  it("read the replay length of opened", () => {
+    expect(readFrame(g("opened-system-console"))).toEqual({
+      type: "opened",
+      session: "session-1",
+      replayBytes: 18432,
+    });
+    expect(readFrame(g("opened-system-console-empty"))).toEqual({
+      type: "opened",
+      session: "session-1",
+      replayBytes: 0,
+    });
+    for (const member of ["-1", "1.5", '"7"', "null", "9007199254740992"]) {
+      expect(
+        readFrame(`{"type":"opened","session":"s","replayBytes":${member}}`),
+      ).toEqual({ type: "opened", session: "s" });
+    }
+  });
+
+  // Contract: a system-console stream's opened carries its session and
+  // replay length and nothing else; no other mode's opened carries a replay
+  // length other than zero.
+  it("carry a replay length exactly for a system-console stream", () => {
+    for (const name of [
+      "opened-system-console",
+      "opened-system-console-empty",
+    ]) {
+      const opened = readFrame(g(name));
+      if (opened.type !== "opened") throw new Error(`${name} is not opened`);
+      expect(() => {
+        validateOpenedFor(opened, "system-console");
+      }).not.toThrow();
+    }
+    const console = readFrame(g("opened-system-console"));
+    if (console.type !== "opened") throw new Error("not opened");
+    for (const mode of ["shell", "exec", "reattach", "files"] as const) {
+      expect(() => {
+        validateOpenedFor(console, mode);
+      }).toThrow(
+        new TypeError(
+          "only a system-console stream's opened carries a replay length",
+        ),
+      );
+    }
+    const empty = readFrame(g("opened-system-console-empty"));
+    if (empty.type !== "opened") throw new Error("not opened");
+    expect(() => {
+      validateOpenedFor(empty, "shell");
+    }).not.toThrow();
+    const plain = readFrame(g("opened"));
+    if (plain.type !== "opened") throw new Error("not opened");
+    expect(() => {
+      validateOpenedFor(plain, "system-console");
+    }).toThrow(
+      new TypeError(
+        "a system-console stream's opened carries its replay length",
+      ),
+    );
+    for (const extra of [
+      { shell: "/bin/bash" },
+      { cursor: 0 },
+      { dropped: true },
+      { hostKey: "ssh-ed25519 AAAA" },
+    ]) {
+      expect(() => {
+        validateOpenedFor({ ...console, ...extra }, "system-console");
+      }).toThrow(
+        new TypeError(
+          "a system-console stream's opened carries its session and replay length alone",
+        ),
+      );
+    }
+  });
+
+  // Contract: a reader for a raw stream returns no frame after opened: the
+  // bytes after it, framed or not, are left raw, whole and in order.
+  it("leave the bytes after a raw stream's opened unread", () => {
+    const opened = encodeFrame({ type: "end" });
+    const head = new TextEncoder().encode(g("opened-system-console"));
+    const framed = new Uint8Array(4 + head.length);
+    new DataView(framed.buffer).setUint32(0, head.length);
+    framed.set(head, 4);
+    const after = Uint8Array.from([...opened, 0xff, 0x00]);
+    const reader = new FrameReader(true);
+    const chunk = Uint8Array.from([...framed, ...after]);
+    expect(reader.push(chunk.subarray(0, 3))).toEqual([]);
+    expect(reader.raw).toBe(false);
+    expect(reader.push(chunk.subarray(3))).toEqual([
+      { type: "opened", session: "session-1", replayBytes: 18432 },
+    ]);
+    expect(reader.raw).toBe(true);
+    expect(reader.takeRaw()).toEqual(after);
+    expect(reader.takeRaw()).toEqual(new Uint8Array(0));
+  });
+});

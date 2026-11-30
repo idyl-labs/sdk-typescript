@@ -362,6 +362,15 @@ export interface WakeOptions extends CallOptions {
    */
   readonly client?: "sdk" | "console" | "cli";
   /**
+   * Wakes the Computer in rescue mode: Linux starts its basic system only,
+   * shows its whole start on the System Console and gives a root shell
+   * there, whatever is broken in the Computer's normal start. The rescue run
+   * ends when the Computer sleeps, and the next wake is a normal start. Only
+   * a Full VM Computer that is asleep takes it. `false` or absent wakes the
+   * Computer for a normal start.
+   */
+  readonly rescue?: boolean;
+  /**
    * Called when the wake starts waiting for a cause that can clear by itself,
    * with the code it fails with if the cause holds, such as
    * `ERROR_CODE_INSUFFICIENT_CAPACITY`, and with `undefined` when it stops
@@ -682,14 +691,19 @@ export class Computer {
    * waits until it is awake. A Computer that is already awake is awake at
    * once. Either way it then stays awake for its idle timeout, counted from
    * the wake, and goes to sleep as it does after its last command. Commands
-   * wake a Computer on their own; a wake starts it ahead of them.
+   * wake a Computer on their own; a wake starts it ahead of them. A wake
+   * with `rescue` starts the Computer in rescue mode instead, and is refused
+   * for a Computer that is awake.
    *
    * @throws {@link TypeError} `timeoutMs` is not a non-negative number,
    * before any request is sent
    * @throws {@link ApiError} IDYL refuses the wake, or the wake fails:
    * status 409 whose `code` and `detail` are the reason, the code that would
    * fail a command for the same cause, such as
-   * `ERROR_CODE_INSUFFICIENT_CAPACITY` or `ERROR_CODE_WAKE_TIMEOUT`
+   * `ERROR_CODE_INSUFFICIENT_CAPACITY` or `ERROR_CODE_WAKE_TIMEOUT`; a
+   * rescue wake is refused with `ERROR_CODE_FULL_VM_REQUIRED` for a Computer
+   * that is not a Full VM, and with `ERROR_CODE_COMPUTER_AWAKE` for one that
+   * is awake
    * @throws {@link TransportError} a request does not complete
    * @throws DOMException a `TimeoutError`: the Computer is not awake
    * within `timeoutMs`; the wake goes on
@@ -705,6 +719,7 @@ export class Computer {
           ? {}
           : { idempotencyKey: options.idempotencyKey }),
         client: clientOf(options.client),
+        ...(options.rescue === true ? { rescue: true } : {}),
       },
       signalOf(options),
     );

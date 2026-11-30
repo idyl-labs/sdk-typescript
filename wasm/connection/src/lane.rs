@@ -12,9 +12,10 @@
 //!   `wire.AppendLaneHeader`): `0x03`, the lane id as a minimal unsigned
 //!   varint, the stream class, a big-endian `u16` length and that many
 //!   header bytes. The bytes after it are a transparent pipe to the target.
-//! - For a data dock the header bytes are `data-dock-stream/1`: which
-//!   sandbox and Activation the stream is for. The data dock answers with
-//!   one reply before any byte from the endpoint.
+//! - For a data dock the header bytes are the data dock header: which
+//!   sandbox and Activation the stream is for, and, in its version 2, which
+//!   of the sandbox's endpoints. The data dock answers with one reply
+//!   before any byte from the endpoint.
 //! - A client service lane (profile `client-service-lanes/1`) reaches one
 //!   Zone service by its exact SPIFFE ID. The client asks for it only when
 //!   the edge's welcome names the profile, and opens one stream on it,
@@ -181,19 +182,48 @@ pub fn lane_stream_header(lane_id: u64, stream_class: u8, header: &[u8]) -> Vec<
     out
 }
 
-/// The version of `data-dock-stream/1`.
+/// The version of the data dock header that names the session endpoint
+/// alone (`datadock.HeaderVersion`).
 pub const DATA_DOCK_STREAM_VERSION: u8 = 1;
+/// The version of the data dock header that names its target endpoint
+/// (`datadock.HeaderVersionV2`).
+pub const DATA_DOCK_STREAM_VERSION_V2: u8 = 2;
 
-/// The `data-dock-stream/1` header: which sandbox, on the lane's machine, and
-/// which Activation of it the stream is for. Exactly 33 bytes: the version,
-/// the host ID as 16 bytes, then the sequence and the epoch as
-/// big-endian `u64`s.
-pub fn data_dock_stream_header(host_pod: &[u8; 16], sequence: u64, epoch: u64) -> [u8; 33] {
-    let mut out = [0u8; 33];
-    out[0] = DATA_DOCK_STREAM_VERSION;
-    out[1..17].copy_from_slice(host_pod);
-    out[17..25].copy_from_slice(&sequence.to_be_bytes());
-    out[25..33].copy_from_slice(&epoch.to_be_bytes());
+/// Which of a Micropod's two endpoints a data dock stream is for
+/// (`datadock.Target`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataDockTarget {
+    /// The Computer's session endpoint, inside the Computer.
+    Endpoint,
+    /// The Computer's System Console endpoint, on the host that runs it.
+    Console,
+}
+
+/// The data dock header: which sandbox, on the lane's machine, and which
+/// Activation of it the stream is for, and which of its endpoints. For the
+/// session endpoint it is version 1, exactly 33 bytes: the version, the
+/// host ID as 16 bytes, then the sequence and the epoch as big-endian
+/// `u64`s. For the System Console endpoint it is version 2, 34 bytes:
+/// version 1's layout with the version byte 2, then the target byte 1. A
+/// header for the session endpoint is therefore the same 33 bytes whatever
+/// the client also opens.
+pub fn data_dock_stream_header(
+    host_pod: &[u8; 16],
+    sequence: u64,
+    epoch: u64,
+    target: DataDockTarget,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(34);
+    out.push(match target {
+        DataDockTarget::Endpoint => DATA_DOCK_STREAM_VERSION,
+        DataDockTarget::Console => DATA_DOCK_STREAM_VERSION_V2,
+    });
+    out.extend_from_slice(host_pod);
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    if target == DataDockTarget::Console {
+        out.push(1);
+    }
     out
 }
 

@@ -4,6 +4,7 @@ import type { Integer } from "../resource/json.js";
 import type { Shape } from "../internal/strictdecode.js";
 import {
   always,
+  boolean,
   integer,
   object,
   omitEmpty,
@@ -26,7 +27,13 @@ import {
  * raw SSH bytes after its `opened` frame, and its SSH server, in the
  * Computer, starts the shells, commands and file transfers the connection's
  * channels ask for; an open SSH connection keeps the Computer awake as an
- * open terminal does, and it cannot be reattached. The union is open;
+ * open terminal does, and it cannot be reattached. A `system-console`
+ * session is the System Console of a Full VM Computer: the machine's own
+ * console, which shows what Linux writes to it from power-on, then a shell
+ * there, whether or not anything inside the machine runs. Its bytes follow
+ * its `opened` frame raw; it wakes a sleeping Computer and keeps it awake as
+ * an open terminal does, cannot be reattached, and takes no terminal size:
+ * the console is 80 columns by 24 rows. The union is open;
  * {@link validateComputerSessionMode} judges membership.
  */
 export type ComputerSessionMode =
@@ -37,6 +44,7 @@ export type ComputerSessionMode =
   | "records"
   | "files"
   | "ssh"
+  | "system-console"
   | (string & Record<never, never>);
 
 /** Judges that the mode is one this SDK names. Throws a `TypeError`. */
@@ -49,6 +57,7 @@ export function validateComputerSessionMode(mode: ComputerSessionMode): void {
     case "records":
     case "files":
     case "ssh":
+    case "system-console":
       return;
     case "":
       throw new TypeError("mode is required");
@@ -59,19 +68,29 @@ export function validateComputerSessionMode(mode: ComputerSessionMode): void {
 
 /**
  * The endpoint arm of a Computer session create: the mode the grant admits,
- * and for a reattach the session it resumes. The command never travels
- * here; the client sends it in the session stream.
+ * for a reattach the session it resumes, and for a System Console whether
+ * its wake starts quietly. The command never travels here; the client sends
+ * it in the session stream.
  */
 export interface ComputerSessionEndpointRequest {
   readonly mode: ComputerSessionMode;
   /** The session a reattach resumes; only a reattach names one. */
   readonly session?: ComputerSessionId;
+  /**
+   * Asks that a wake this session causes start the machine quietly, as a
+   * wake for a terminal does, so the System Console shows little of a
+   * healthy start before the login. `false` or absent shows the whole
+   * start. It changes nothing on a Computer that is awake. Only a session
+   * of mode `system-console` states it.
+   */
+  readonly quietBoot?: boolean;
 }
 
 export const computerSessionEndpointRequestShape: Shape<ComputerSessionEndpointRequest> =
   object<ComputerSessionEndpointRequest>({
     mode: always(string<ComputerSessionMode>()),
     session: omitEmpty(string<ComputerSessionId>()),
+    quietBoot: omitEmpty(boolean()),
   });
 
 /**

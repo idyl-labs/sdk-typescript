@@ -19,10 +19,13 @@ open-records	{"type":"open","profile":"workload-session/json-v2","requestID":"re
 open-shell	{"type":"open","profile":"workload-session/json-v2","requestID":"req-1","mode":"shell","shell":"/bin/bash","tty":true,"size":{"cols":120,"rows":40},"term":"xterm-256color","locale":"en_US.UTF-8"}
 open-shell-automatic	{"type":"open","profile":"workload-session/json-v2","requestID":"req-1","mode":"shell","tty":true,"size":{"cols":80,"rows":24},"term":"xterm"}
 open-ssh	{"type":"open","profile":"workload-session/json-v2","requestID":"req-8","mode":"ssh","tty":false,"features":["raw-after-opened"]}
+open-system-console	{"type":"open","profile":"workload-session/json-v2","requestID":"req-9","mode":"system-console","tty":false,"features":["raw-after-opened"]}
 opened	{"type":"opened","session":"session-1"}
 opened-reattach	{"type":"opened","session":"session-1","cursor":0,"dropped":true}
 opened-shell	{"type":"opened","session":"session-1","shell":"/bin/bash"}
 opened-ssh	{"type":"opened","session":"session-1","hostKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBfLefsrQSDysexl5BmNbgiyjoE/6wHkpACDm4XhgIDO"}
+opened-system-console	{"type":"opened","session":"session-1","replayBytes":18432}
+opened-system-console-empty	{"type":"opened","session":"session-1","replayBytes":0}
 record	{"type":"record","cell":"01954e20-7540-7ec4-93ec-14f783e6ab61","order":4,"meta":{"command":"make test","exitCode":0}}
 record-output	{"type":"record_output","cell":"01954e20-7540-7ec4-93ec-14f783e6ab61","stream":"stdout","data":"b2sK"}
 records-end	{"type":"records_end","count":1}

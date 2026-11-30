@@ -725,6 +725,7 @@ fn computer_config(
             account: ACCOUNT.into(),
             computer: COMPUTER.into(),
             min_epoch,
+            console: false,
         },
     }
 }

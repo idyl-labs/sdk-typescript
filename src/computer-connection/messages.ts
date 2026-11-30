@@ -44,6 +44,12 @@ export type PageToWorker =
       readonly account: string;
       readonly computer: string;
       readonly minEpoch: string;
+      /**
+       * Which of the Computer's endpoints the connection reaches: its
+       * session endpoint, or its System Console endpoint, whose
+       * certificate names the Activation with the console segment.
+       */
+      readonly target: "endpoint" | "console";
     }
   | {
       readonly type: "open-service-lane";
