@@ -28,7 +28,7 @@ rustls-pki-types = { workspace = true, features = ["web"] }
 # Independent implementations the hybrid group is checked against, and test
 # certificates.
 ml-kem = { version = "=0.3.3", features = ["hazmat"] }
-x25519-dalek = { version = "=2.0.1", features = ["static_secrets"] }
+x25519-dalek = { version = "=3.0.0", features = ["static_secrets"] }
 rcgen = { version = "=0.13.2", default-features = false, features = ["ring"] }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
 
