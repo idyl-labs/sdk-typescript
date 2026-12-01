@@ -1,10 +1,10 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
 /*
- * What the SDK knows about the runtime it is loaded in. It answers one
- * question, whether the runtime is a browser document, from the global
- * object alone, and it is the only place that question is asked. One
- * behaviour follows from the answer: who owns the `User-Agent` header.
+ * What the SDK knows about the runtime it is loaded in, from the global
+ * object alone. It answers two questions, and it is the only place either
+ * is asked: whether the runtime is a browser document, which decides who
+ * owns the `User-Agent` header, and whether its `fetch` takes a cache mode.
  */
 
 /** The globals a browser document defines and every other runtime lacks. */
@@ -36,6 +36,19 @@ export function isBrowserDocument(scope: object = globalThis): boolean {
  */
 export function browserOwnsUserAgent(scope: object = globalThis): boolean {
   return isBrowserDocument(scope);
+}
+
+/**
+ * Reports whether `scope`, the global object by default, has a `fetch` that
+ * takes a cache mode: its `Request` carries a `cache` member. A browser
+ * page, a browser worker and Node.js do. A Workers-class runtime may not,
+ * and one that does not can refuse a request that states a cache mode.
+ */
+export function supportsCacheMode(scope: object = globalThis): boolean {
+  const { Request: request } = scope as { readonly Request?: unknown };
+  if (typeof request !== "function") return false;
+  const prototype: unknown = request.prototype;
+  return isObject(prototype) && "cache" in prototype;
 }
 
 function isObject(value: unknown): value is object {

@@ -1,6 +1,6 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ApiError, TransportError } from "../src/index.js";
 import { errorResponse, json } from "./fakes/control-plane.js";
 import { accountId, subnetSlug } from "./fakes/fetch-queue.js";
@@ -268,6 +268,60 @@ describe("idyl.secrets", () => {
       `GET ${secretsPath}/git`,
       `DELETE ${secretsPath}/git`,
     ]);
+  });
+
+  // Contract: every Secret request bypasses the HTTP cache, so a browser
+  // never adds an `If-None-Match` its proof does not cover. The requests
+  // that find where Secrets are served leave caching to the runtime.
+  it("bypasses the HTTP cache", async () => {
+    const network = new FakeNetwork((request) => {
+      if (request.url.pathname === secretsPath) {
+        return json({ items: [servedSecret()], totalCount: 1 });
+      }
+      return request.url.pathname === `${secretsPath}/git`
+        ? json(servedSecret())
+        : undefined;
+    });
+    const { secrets } = network.client();
+    await secrets.get("git");
+    await secrets.get("git");
+    await secrets.listPage();
+    const modes = network.computerRequests().map(({ init }) => init.cache);
+    expect(modes).toEqual(["no-store", "no-store", "no-store"]);
+    const placement = network.plane.requests.filter(
+      (request) => !network.computerRequests().includes(request),
+    );
+    expect(placement.length).toBeGreaterThan(0);
+    for (const { init } of placement) expect(init).not.toHaveProperty("cache");
+  });
+
+  // Contract: where `fetch` takes no cache mode, a Secret request states
+  // none, since such a runtime can refuse a request that does.
+  it("states no cache mode where fetch takes none", async () => {
+    const network = new FakeNetwork((request) =>
+      request.url.pathname === `${secretsPath}/git`
+        ? json(servedSecret())
+        : undefined,
+    );
+    const { secrets } = network.client();
+    // The fake `fetch` tests its input against `Request`, so the stand-in is
+    // a class, with no `cache` member.
+    vi.stubGlobal(
+      "Request",
+      class {
+        url(): string {
+          return "https://example.com";
+        }
+      },
+    );
+    try {
+      await secrets.get("git");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const requests = network.computerRequests();
+    expect(requests).toHaveLength(1);
+    for (const { init } of requests) expect(init).not.toHaveProperty("cache");
   });
 
   // Contract: a served Secret of another Subnet or name is never handed back.

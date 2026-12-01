@@ -233,6 +233,25 @@ describe("a refused proof", () => {
     expect(queue.requests).toHaveLength(3);
   });
 
+  // Contract: a request that bypasses the HTTP cache bypasses it on the
+  // retry too, and a request that does not ask to states no cache mode, so
+  // a response that may be cached still is.
+  it("bypasses the cache again when asked, and never otherwise", async () => {
+    const queue = new FetchQueue();
+    queue.respond(() => refusedProof());
+    queue.respondJson({});
+    queue.respondJson({});
+    const { transport: shared } = transport(queue);
+    await shared.json("GET", apiEndpoint, "/v1/g", { bypassCache: true });
+    await shared.json("GET", apiEndpoint, "/v1/h");
+    expect(queue.requests.map((request) => request.init.cache)).toEqual([
+      "no-store",
+      "no-store",
+      undefined,
+    ]);
+    expect(only(queue.requests, 2).init).not.toHaveProperty("cache");
+  });
+
   // Contract: an anonymous request carries no proof and is never retried.
   it("is never retried for an anonymous request", async () => {
     const queue = new FetchQueue();

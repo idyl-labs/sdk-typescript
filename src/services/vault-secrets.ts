@@ -189,6 +189,7 @@ export function vaultSecretsService(
         ...(headers === undefined ? {} : { headers }),
         maxRequestBodyBytes: MAX_VAULT_MANAGEMENT_REQUEST_BODY_BYTES,
         safeErrorCode: isVaultErrorCode,
+        bypassCache: true,
         ...signalOption(request.signal),
       },
     );
