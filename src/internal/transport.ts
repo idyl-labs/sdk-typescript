@@ -23,7 +23,7 @@ import { tokenProblem } from "../credential.js";
 import { type ApiError, apiError, TransportError } from "../errors.js";
 import type { JsonObject, JsonValue } from "../resource/json.js";
 import { abortable, managedSignal } from "./abort.js";
-import { browserOwnsUserAgent } from "./browser.js";
+import { browserOwnsUserAgent, supportsCacheMode } from "./browser.js";
 import {
   contentDigest,
   hash,
@@ -123,6 +123,15 @@ export interface RequestOptions {
    * `undefined` relays every message.
    */
   readonly safeErrorCode?: (code: string) => boolean;
+  /**
+   * `true` keeps the request and its response out of the runtime's HTTP
+   * cache, where `fetch` takes a cache mode. It is for a route that serves
+   * an `ETag` on a response the cache may store: to revalidate a stored
+   * response, a browser adds `If-None-Match` after the proof is signed, so
+   * the proof does not cover it and the platform refuses the request.
+   * `undefined` leaves caching to the runtime.
+   */
+  readonly bypassCache?: boolean;
 }
 
 /**
@@ -562,6 +571,9 @@ export class Transport {
         headers,
         signal: managed.signal,
         ...(body === undefined ? {} : { body }),
+        ...(options.bypassCache === true && supportsCacheMode()
+          ? { cache: "no-store" as const }
+          : {}),
       };
       const failure = `${method} request failed`;
       let response = await this.#attempt(

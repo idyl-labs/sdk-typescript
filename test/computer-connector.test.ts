@@ -1935,7 +1935,11 @@ describe("session trust floor", () => {
     const network = async (
       bundleZone: string,
       discoveryZone: string,
-    ): Promise<{ readonly ready: unknown; readonly worker: FakeWorker }> => {
+    ): Promise<{
+      readonly ready: unknown;
+      readonly worker: FakeWorker;
+      readonly trusts: number;
+    }> => {
       const trust = await signedTrust(3, bundleZone);
       const plane = new FakeNetwork(
         (request) => {
@@ -1967,9 +1971,17 @@ describe("session trust floor", () => {
         () => "ok",
         (error: unknown) => error,
       );
-      return { ready, worker };
+      // Session trust is served to be cached: its request leaves caching to
+      // the runtime.
+      const trusts = plane
+        .computerRequests()
+        .filter((request) => request.url.pathname === "/v1/session-trust");
+      for (const { init } of trusts) expect(init).not.toHaveProperty("cache");
+      return { ready, worker, trusts: trusts.length };
     };
-    expect((await network("zone-a", "zone-a")).ready).toBe("ok");
+    const same = await network("zone-a", "zone-a");
+    expect(same.ready).toBe("ok");
+    expect(same.trusts).toBeGreaterThan(0);
     const other = await network("zone-b", "zone-a");
     expect(other.ready).toMatchObject({
       name: "SessionTrustError",
