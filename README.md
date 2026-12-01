@@ -166,6 +166,17 @@ terminal.close();
 connector.close();
 ```
 
+`connectInThisThread` reads and compiles the connection's WebAssembly, which
+the package exports as `@idyl-sh/sdk/computer-connection.wasm`. A program that
+already holds that file compiled, as a `WebAssembly.Module`, passes it as
+`module`, and nothing is read or compiled:
+
+```js
+const { worker, module } = await connectInThisThread({
+  module: connectionModule,
+});
+```
+
 A browser page runs terminals and commands through a connector whose
 connection lives in a dedicated Worker, which only the page can start. The
 Worker's module, `connection-worker.js`, stands alone:

@@ -16,6 +16,16 @@ export interface ThreadConnection {
   readonly module: WebAssembly.Module;
 }
 
+/** How {@link connectInThisThread} obtains the module. */
+export interface ConnectInThisThreadOptions {
+  /**
+   * `computer-connection.wasm` from the same version of this package,
+   * compiled. It is returned as it is, and nothing is fetched, read or
+   * compiled. `undefined` obtains and compiles the module beside this file.
+   */
+  readonly module?: WebAssembly.Module;
+}
+
 /** The part of a Node.js-compatible `process` this module reads. */
 interface HostProcess {
   getBuiltinModule?(
@@ -23,24 +33,31 @@ interface HostProcess {
   ): { readFileSync(path: URL): Uint8Array<ArrayBuffer> } | undefined;
 }
 
-/** The compiled connection, once per thread. */
+/** The connection compiled from the file beside this one, once per thread. */
 let compiled: Promise<WebAssembly.Module> | undefined;
 
 /**
- * Serves a Computer connection in this thread and compiles the module beside
- * this file. Each call serves a connection of its own, with a key of its own,
- * which lives as long as the thread. On a runtime that cannot read the
- * module beside this file, build a connector from a port and a module of
- * your own.
+ * Serves a Computer connection in this thread and returns its port with the
+ * module to build a connector from: `options.module` when given, or else the
+ * module beside this file, compiled once per thread. Each call serves a
+ * connection of its own, with a key of its own, which lives as long as the
+ * thread. On a runtime that cannot read or compile the module beside this
+ * file, pass `options.module`.
  *
- * @throws TypeError the runtime cannot read the module beside this file
+ * @throws TypeError `options.module` is absent and the runtime cannot read
+ * the module beside this file
  */
-export async function connectInThisThread(): Promise<ThreadConnection> {
-  compiled ??= compileConnection().catch((error: unknown) => {
-    compiled = undefined;
-    throw error;
-  });
-  const module = await compiled;
+export async function connectInThisThread(
+  options: ConnectInThisThreadOptions = {},
+): Promise<ThreadConnection> {
+  let module = options.module;
+  if (module === undefined) {
+    compiled ??= compileConnection().catch((error: unknown) => {
+      compiled = undefined;
+      throw error;
+    });
+    module = await compiled;
+  }
   const { page, connection } = messagePorts();
   serveComputerConnections(connection);
   return { worker: page, module };
