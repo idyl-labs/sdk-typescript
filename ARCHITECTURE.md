@@ -364,7 +364,12 @@ alone, and its `opened` must carry its session and its replay length and
 nothing else. From the byte after `opened` the stream is raw both ways:
 the first `replayBytes` bytes are the console's kept output of the
 machine's current start, then live output, and what the page writes is
-typed on the console as it is. `open` refuses that mode before anything is
+typed on the console as it is. `openDesktop` opens a `desktop` session on
+the connection that carries the Computer's terminals; its stream asks for
+`raw-after-opened` alone, its `opened` must carry its session and nothing
+else, and from the byte after `opened` both directions carry the Remote
+Framebuffer protocol as it is. The endpoint's `no_desktop` is a
+`ComputerNoDesktopError`. `open` refuses both modes before anything is
 sent. Every minute the connector renews each
 session it holds, until the session's stream is closed: one POST with no
 body to that session's own renew route, the renewals of one Computer sent
@@ -384,8 +389,8 @@ routes the connector creates through: create, read, cancel and renew, each
 on one placement resolution. A create's answer must carry a canonical
 session ID and Computer ID, and a read or a renewal that names another
 session is refused. A session create is judged before it is sent: the shell
-operation, the endpoint attachment and its arm, no shell for an `ssh` or
-a `system-console` session, `quietBoot` only for a `system-console`
+operation, the endpoint attachment and its arm, no shell for an `ssh`, a
+`system-console` or a `desktop` session, `quietBoot` only for a `system-console`
 session, and the idempotency key its stream names.
 
 ## Change events

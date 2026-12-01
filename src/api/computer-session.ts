@@ -295,7 +295,7 @@ export function validateCreateComputerSessionRequest(
 
 /**
  * Judges a create of attachment `endpoint`: the endpoint arm, no shell for
- * an ssh or a system-console session, a quiet start only for a
+ * an ssh, a system-console or a desktop session, a quiet start only for a
  * system-console session, a notebook exactly for a cell or a records
  * stream, and the idempotency key the session's stream names.
  */
@@ -317,6 +317,11 @@ function validateEndpointAttachment(
   if (endpoint.mode === "system-console" && request.shell !== undefined) {
     throw new TypeError(
       "a system-console session states no shell: it is the machine's own console",
+    );
+  }
+  if (endpoint.mode === "desktop" && request.shell !== undefined) {
+    throw new TypeError(
+      "a desktop session states no shell: it is the Computer's graphical desktop",
     );
   }
   if (endpoint.quietBoot === true && endpoint.mode !== "system-console") {

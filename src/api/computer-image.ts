@@ -65,6 +65,12 @@ export interface ComputerImage {
    * `secure-container`, and none is written.
    */
   readonly isolation?: ComputerIsolationClass;
+  /**
+   * Whether the entry's current image holds a graphical desktop, which a
+   * session of mode `desktop` opens. `undefined` is `false`, and `false` is
+   * not written.
+   */
+  readonly desktop?: boolean;
 }
 
 const computerImageShape: Shape<ComputerImage> = object<ComputerImage>({
@@ -82,6 +88,7 @@ const computerImageShape: Shape<ComputerImage> = object<ComputerImage>({
   patch: always(string()),
   default: always(boolean()),
   isolation: omitEmpty(string<ComputerIsolationClass>()),
+  desktop: omitEmpty(boolean()),
 });
 
 /**

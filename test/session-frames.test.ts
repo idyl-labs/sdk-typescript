@@ -543,3 +543,47 @@ describe("System Console frames", () => {
     expect(reader.takeRaw()).toEqual(new Uint8Array(0));
   });
 });
+
+describe("desktop frames", () => {
+  // Contract: a desktop's open is byte for byte the published encoding:
+  // mode desktop, no terminal, raw-after-opened alone; and a Computer with
+  // no desktop answers the published error.
+  it("are the published ones", () => {
+    expect(
+      frameJson({
+        type: "open",
+        requestID: "req-10",
+        mode: "desktop",
+        tty: false,
+        features: ["raw-after-opened"],
+      }),
+    ).toBe(g("open-desktop"));
+    expect(readFrame(g("error-no-desktop"))).toEqual({
+      type: "error",
+      code: "no_desktop",
+      message: "no-desktop",
+    });
+  });
+
+  // Contract: a desktop stream's opened carries its session and nothing
+  // else, not even a replay length of zero.
+  it("carry the session alone in opened", () => {
+    const judged = (name: string) => () => {
+      const opened = readFrame(g(name));
+      if (opened.type !== "opened") throw new Error(`${name} is not opened`);
+      validateOpenedFor(opened, "desktop");
+    };
+    expect(judged("opened")).not.toThrow();
+    for (const name of [
+      "opened-shell",
+      "opened-reattach",
+      "opened-ssh",
+      "opened-system-console",
+      "opened-system-console-empty",
+    ]) {
+      expect(judged(name)).toThrow(
+        new TypeError("a desktop stream's opened carries its session alone"),
+      );
+    }
+  });
+});

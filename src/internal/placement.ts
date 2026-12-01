@@ -17,7 +17,6 @@
  * A resolved place is kept for the life of the client, per Account. A
  * failed read is never kept: the next operation reads again.
  */
-import { decodeNetwork, validateNetwork } from "../api/network.js";
 import { TransportError } from "../errors.js";
 import { parseSubnetSlug } from "../resource/id.js";
 import type { AccountId, SubnetSlug } from "../resource/id.js";
@@ -114,9 +113,9 @@ async function readComputerSubnet(state: ServiceState): Promise<SubnetSlug> {
     NETWORK_METADATA,
   );
   try {
-    const metadata = decodeNetwork(served);
-    validateNetwork(metadata);
-    return parseSubnetSlug(metadata.computerSubnet);
+    // The place alone is read and judged, so no other member of the
+    // metadata can keep a client from a Computer.
+    return parseSubnetSlug(stringField(asRecord(served), "computerSubnet"));
   } catch (cause) {
     throw new TransportError(
       "invalid_response",

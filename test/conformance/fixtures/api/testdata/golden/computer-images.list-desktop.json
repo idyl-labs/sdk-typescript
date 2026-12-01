@@ -1,0 +1,19 @@
+{
+  "items": [
+    {
+      "name": "ubuntu-24.04-machine",
+      "displayName": "Ubuntu 24.04 LTS",
+      "os": {
+        "name": "ubuntu",
+        "version": "24.04"
+      },
+      "gpu": false,
+      "image": "registry.example.com/ubuntu-machine@sha256:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+      "patch": "2026.12.01",
+      "default": false,
+      "isolation": "vm",
+      "desktop": true
+    }
+  ],
+  "totalCount": 1
+}

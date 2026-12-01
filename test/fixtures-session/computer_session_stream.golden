@@ -2,6 +2,7 @@ close-input	{"type":"close_input"}
 end	{"type":"end"}
 error	{"type":"error","code":"not_granted","message":"no grant was installed for the request"}
 error-bare	{"type":"error","code":"busy"}
+error-no-desktop	{"type":"error","code":"no_desktop","message":"no-desktop"}
 exit-code	{"type":"exit","code":0}
 exit-failed	{"type":"exit","code":1}
 exit-signal	{"type":"exit","signal":"SIGKILL"}
@@ -10,6 +11,7 @@ listing-more	{"type":"listing","path":"src","entries":[{"name":"a.txt","type":"f
 listing-problem	{"type":"listing","path":"gone","entries":[],"more":false,"problem":"not_found"}
 listing-truncated	{"type":"listing","path":"big","entries":[{"name":"f00000","type":"file","size":0,"mode":420,"modified":1761650000000}],"more":false,"truncated":true}
 open-cell	{"type":"open","profile":"workload-session/json-v2","requestID":"req-3","mode":"cell","script":"make test","tty":false}
+open-desktop	{"type":"open","profile":"workload-session/json-v2","requestID":"req-10","mode":"desktop","tty":false,"features":["raw-after-opened"]}
 open-exec	{"type":"open","profile":"workload-session/json-v2","requestID":"req-2","mode":"exec","command":["ls","-la","/workspace"],"tty":false}
 open-exec-features	{"type":"open","profile":"workload-session/json-v2","requestID":"req-4","mode":"exec","command":["make","test"],"tty":false,"features":["save-result","reattach"]}
 open-exec-tty	{"type":"open","profile":"workload-session/json-v2","requestID":"req-2","mode":"exec","command":["top"],"tty":true,"size":{"cols":80,"rows":24},"term":"xterm"}

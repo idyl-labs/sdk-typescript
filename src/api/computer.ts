@@ -301,6 +301,15 @@ export interface ComputerExecutionSettingsStatus {
    */
   readonly shells?: readonly ImageShell[];
   /**
+   * Whether the image the computer last started on holds a graphical
+   * desktop. Each start replaces the value, which is absent before the
+   * computer first starts and for an image the catalog no longer holds.
+   * Software on the computer may have changed since, so a desktop reported
+   * here is offered, not promised. `undefined` is `false`, and `false` is
+   * not written.
+   */
+  readonly desktop?: boolean;
+  /**
    * The largest size the Computer's Subnet can run now on the tiers its
    * settings may run on: the largest size whose CPU and memory, with the
    * runtime's own allowance, fit a ready host of those tiers in the Subnet.
@@ -321,6 +330,7 @@ const computerExecutionSettingsStatusShape: Shape<ComputerExecutionSettingsStatu
     effective: always(computerEffectiveExecutionSettingsShape),
     image: pointer(computerExecutionSettingsImageStatusShape),
     shells: omitEmpty(array(imageShellShape)),
+    desktop: omitEmpty(boolean()),
     largestSize: omitEmpty(string()),
   });
 

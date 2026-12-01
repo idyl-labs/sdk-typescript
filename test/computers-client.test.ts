@@ -641,6 +641,35 @@ describe("default shells", () => {
 
 describe("Computer handles", () => {
   // Contract: the snapshot is the product's view of the served Computer.
+  // Contract: a snapshot says whether the image a Computer last started on
+  // holds a desktop, and says it does not where the platform says nothing.
+  it.each([
+    ["absent", undefined, false],
+    ["false", false, false],
+    ["true", true, true],
+  ])("reads a desktop that is %s", async (_name, desktop, expected) => {
+    const network = new FakeNetwork((request) =>
+      request.url.pathname === `${computersPath}/api-dev`
+        ? json({
+            computer: computerRecord({
+              executionSettings: {
+                revision: 1,
+                pending: false,
+                effective: {
+                  image: { idyl: "ubuntu-26.04-machine" },
+                  cpu: "1",
+                  memory: "2Gi",
+                },
+                ...(desktop === undefined ? {} : { desktop }),
+              },
+            }),
+          })
+        : undefined,
+    );
+    const computer = await network.client().computers.get("api-dev");
+    expect(computer.snapshot.desktop).toBe(expected);
+  });
+
   it("reads a snapshot", async () => {
     const network = new FakeNetwork((request) =>
       request.url.pathname === `${computersPath}/api-dev`
@@ -686,6 +715,7 @@ describe("Computer handles", () => {
         env: { A: "1" },
       },
       settingsPending: true,
+      desktop: false,
       idleTimeout: "300s",
       autoSave: true,
       saveQuiet: "10s",
@@ -1155,6 +1185,7 @@ describe("idyl.computers listing and images", () => {
         displayName: "Ubuntu 24.04 LTS",
         os: { name: "ubuntu", version: "24.04" },
         gpu: false,
+        desktop: false,
         patch: "2026.01.02",
         default: true,
         isolation: "secure-container",
@@ -1184,6 +1215,7 @@ describe("idyl.computers listing and images", () => {
                       patch: "2026.11.01",
                       default: true,
                       isolation: "vm",
+                      desktop: true,
                     },
                   ]
                 : [],
@@ -1203,6 +1235,7 @@ describe("idyl.computers listing and images", () => {
         displayName: "Ubuntu 26.04 LTS machine",
         os: { name: "ubuntu", version: "26.04" },
         gpu: false,
+        desktop: true,
         patch: "2026.11.01",
         default: true,
         isolation: "vm",

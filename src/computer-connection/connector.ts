@@ -236,7 +236,7 @@ export interface SessionOpen {
 
 /** What any session stream the connector opens runs. */
 type StreamOpen = Omit<SessionOpen, "mode"> & {
-  readonly mode: SessionOpen["mode"] | "files" | "system-console";
+  readonly mode: SessionOpen["mode"] | "files" | "system-console" | "desktop";
   /** A System Console's quiet start, stated on its create alone. */
   readonly quietBoot?: boolean;
 };
@@ -282,8 +282,8 @@ const MAX_TERMINAL_DIMENSION = 10_000;
  * does; a shell runs on a terminal, names no command, and names its shell,
  * when it does, by a clean absolute path; and an exec names its command
  * alone, 1 to 1024 arguments of at most 32 KiB together, the first naming
- * its program. A `system-console` stream names nothing else. An `ssh`
- * stream is refused: it carries raw bytes after `opened` and opens with
+ * its program. A `system-console` stream and a `desktop` stream name nothing
+ * else. An `ssh` stream is refused: it carries raw bytes after `opened` and opens with
  * OpenSSH. Throws a `TypeError`.
  */
 export function validateSessionOpen(open: StreamOpen): void {
@@ -345,6 +345,11 @@ export function validateSessionOpen(open: StreamOpen): void {
         throw new TypeError("a system-console stream names nothing else");
       }
       break;
+    case "desktop":
+      if (tty || shell !== "" || command.length > 0) {
+        throw new TypeError("a desktop stream names nothing else");
+      }
+      break;
     default:
       throw new TypeError("unsupported mode");
   }
@@ -400,8 +405,8 @@ function validateCommand(command: readonly string[]): void {
 
 /**
  * The features an open asks for, by mode: an exec asks for its save result
- * after exit, and a System Console for raw bytes after `opened`, the one
- * feature it takes. The endpoint refuses a feature its mode does not take:
+ * after exit, and a System Console and a desktop each for raw bytes after
+ * `opened`, the one feature they take. The endpoint refuses a feature its mode does not take:
  * a shell takes no save result, and a files stream takes no feature.
  */
 function featuresFor(mode: StreamOpen["mode"]): readonly SessionFeature[] {
@@ -409,6 +414,7 @@ function featuresFor(mode: StreamOpen["mode"]): readonly SessionFeature[] {
     case "exec":
       return ["save-result"];
     case "system-console":
+    case "desktop":
       return ["raw-after-opened"];
     default:
       return [];
@@ -545,8 +551,9 @@ export interface ComputerConnector {
    * the endpoint's first frame. Since the grant is installed on that
    * Activation alone, and admits one stream, a command never runs twice. An open of mode `ssh` or `reattach` rejects with a `TypeError`
    * before anything is sent, so it neither wakes nor reaches the Computer,
-   * and so does an open of mode `system-console`, which
-   * {@link ComputerConnector.openSystemConsole} opens.
+   * and so do an open of mode `system-console`, which
+   * {@link ComputerConnector.openSystemConsole} opens, and one of mode
+   * `desktop`, which {@link ComputerConnector.openDesktop} opens.
    *
    * @param computer the Computer's ID
    * @throws TypeError `open` is not one the endpoint takes; nothing is sent
@@ -631,6 +638,43 @@ export interface ComputerConnector {
     computer: string,
     options?: ComputerSystemConsoleOptions,
   ): Promise<ComputerSystemConsoleStream>;
+  /**
+   * Opens the graphical desktop of the Full VM Computer `computer` (its
+   * ID). Resolves once the desktop has answered; from then on the session's
+   * `output` carries what the desktop sends and `write` sends to the
+   * desktop, both the Remote Framebuffer protocol, version 3.8 (RFC 6143),
+   * as raw bytes. The desktop speaks first, and its security type is None:
+   * the session's grant is the authority. A caller asks for a screen size
+   * within that protocol. On a sleeping Computer the session wakes the
+   * Computer, and it keeps the Computer awake as an open terminal does.
+   *
+   * The first session starts the desktop, and every session shows the same
+   * one. The desktop outlives its sessions and ends when the Computer
+   * sleeps. A session is never reattached: a caller that lost one opens
+   * another and finds the same desktop. The session rides the connection
+   * that carries the Computer's terminals, encrypted to the endpoint inside
+   * the Computer.
+   *
+   * @param computer the Computer's ID
+   * @throws {@link ComputerNoDesktopError} the Computer has no desktop
+   * @throws {@link ApiError} IDYL refuses the session, with
+   *   `ERROR_CODE_FULL_VM_REQUIRED` for a Computer that is not a Full VM
+   * @throws {@link ComputerSessionEndedError} the session ended before it
+   *   opened
+   * @throws {@link ComputerEndpointUnavailableError} the Computer started
+   *   but its endpoint never answered
+   * @throws {@link FrameError} the endpoint's first frame cannot be read, or
+   *   its `opened` carries more than the session
+   * @throws {@link TransportError} a request to IDYL does not complete
+   * @throws {@link SessionTrustError} the connector cannot get ready, as
+   *   {@link ComputerConnector.ready} rejects
+   * @throws DOMException a `TimeoutError` when the endpoint does not answer
+   *   in time, or an `AbortError` when `close` is called first
+   * @throws Error the desktop did not start, the endpoint refuses the
+   *   session, or the connection to the Computer, or between the client and
+   *   IDYL, ends before the session opens
+   */
+  openDesktop(computer: string): Promise<ComputerDesktopStream>;
   /**
    * The connector's {@link ListeningState}, as its listeners were last
    * told it; `undefined` while its first attempt to listen is in flight.
@@ -836,6 +880,11 @@ class Connector implements ComputerConnector {
         new TypeError("a system-console session opens with openSystemConsole"),
       );
     }
+    if (mode === "desktop") {
+      return Promise.reject(
+        new TypeError("a desktop session opens with openDesktop"),
+      );
+    }
     return this.#open(computer, open);
   }
 
@@ -852,6 +901,14 @@ class Connector implements ComputerConnector {
       ...(options.quietBoot === true ? { quietBoot: true } : {}),
     });
     return await systemConsole(session);
+  }
+
+  /**
+   * Opens the desktop of `computer`. Resolves once its endpoint has
+   * answered `opened`; its raw bytes then arrive on its `output`.
+   */
+  async openDesktop(computer: string): Promise<ComputerDesktopStream> {
+    return await desktop(await this.#open(computer, { mode: "desktop" }));
   }
 
   /**
@@ -2092,6 +2149,22 @@ export class ComputerEndpointUnavailableError extends Error {
   }
 }
 
+/**
+ * An open of a desktop on a Computer that has none: its image holds no
+ * desktop, or the desktop's X server was removed from the Computer. The
+ * same open cannot succeed until the Computer changes. It is never raised
+ * for a desktop that is there and does not start. It is a class of its own
+ * so that a client can tell a Computer with no desktop from every other
+ * refusal without reading a message.
+ */
+export class ComputerNoDesktopError extends Error {
+  /** Builds the error; its message is a fixed sentence. */
+  constructor() {
+    super("the Computer has no desktop");
+    this.name = "ComputerNoDesktopError";
+  }
+}
+
 /** The final phases a session ends in. */
 type EndedPhase = "ended" | "failed" | "cancelled";
 
@@ -2239,7 +2312,9 @@ class SessionStream implements ComputerSessionStream {
   ) {
     this.requestId = requestId;
     this.#mode = mode;
-    this.#reader = new FrameReader(mode === "system-console");
+    this.#reader = new FrameReader(
+      mode === "system-console" || mode === "desktop",
+    );
     this.#path = path;
     this.#forget = forget;
     this.#abandon = abandon;
@@ -2643,15 +2718,58 @@ export interface ComputerSystemConsoleStream {
 }
 
 /**
- * The System Console `session` opens: resolves once its endpoint answered
- * `opened`, which {@link SessionStream} has judged to carry the session and
- * its replay length alone. An error frame before `opened`, or a stream that
- * ends before it, rejects with an `Error`, naming the endpoint's code when
- * it is one token; the session is then closed.
+ * One session of a Computer's graphical desktop, from the moment the
+ * desktop answered: the raw bytes of the Remote Framebuffer protocol,
+ * version 3.8. `output` carries what the desktop sends, its greeting first,
+ * and `write` sends to the desktop, with no framing.
+ *
+ * Every session of a Computer shows the same desktop. The session ends when
+ * either side closes the stream, and the desktop runs on: `output` closes
+ * once the endpoint has ended the stream, and errors when the connection
+ * carrying the session is lost. A desktop session is never reattached.
  */
-async function systemConsole(
+export interface ComputerDesktopStream {
+  /** The session's ID, as the endpoint answered it. */
+  readonly id: string;
+  /**
+   * What the desktop sends, in order. It closes when the endpoint ends the
+   * stream, and errors when the connection carrying it is lost.
+   */
+  readonly output: ReadableStream<Uint8Array>;
+  /**
+   * Sends raw bytes to the desktop, in order. Bytes written after `close`
+   * are dropped.
+   *
+   * @param data the bytes to send
+   */
+  write(data: Uint8Array): void;
+  /**
+   * Ends the session: its stream alone is finished, never the connection
+   * that carries it, and the session's renewals stop. The desktop and the
+   * programs on it keep running. Calling it again does nothing.
+   */
+  close(): void;
+}
+
+/** A raw stream the endpoint answered: its `opened`, and its bytes. */
+interface RawSession {
+  readonly opened: Extract<SessionOutput, { readonly type: "opened" }>;
+  readonly stream: ComputerDesktopStream;
+}
+
+/**
+ * The raw stream `session` opens, named `what` in its errors: resolves once
+ * its endpoint answered `opened`, which {@link SessionStream} has judged to
+ * carry what its mode's carries. An error frame before `opened`, or a
+ * stream that ends before it, closes the session and rejects with
+ * `refused`'s error for the endpoint's code, or else with an `Error` naming
+ * the code when it is one token.
+ */
+async function rawSession(
   session: ComputerSessionStream,
-): Promise<ComputerSystemConsoleStream> {
+  what: string,
+  refused: (code: string) => Error | undefined = () => undefined,
+): Promise<RawSession> {
   const reader = session.output.getReader();
   const first = await reader.read().catch((error: unknown) => {
     session.close();
@@ -2660,23 +2778,23 @@ async function systemConsole(
   if (first.done || first.value.type !== "opened") {
     session.close();
     const code = first.value?.type === "error" ? first.value.code : "";
-    throw new Error(
-      `the System Console did not open${/^[a-z][a-z0-9_-]{0,63}$/u.test(code) ? `: ${code}` : ""}`,
+    throw (
+      refused(code) ??
+      new Error(
+        `${what} did not open${/^[a-z][a-z0-9_-]{0,63}$/u.test(code) ? `: ${code}` : ""}`,
+      )
     );
   }
   reader.releaseLock();
   let closed = false;
-  return Object.freeze({
+  const stream: ComputerDesktopStream = {
     id: first.value.session,
-    replayBytes: first.value.replayBytes ?? 0,
     output: session.output.pipeThrough(
       new TransformStream<SessionOutput, Uint8Array>({
         transform(frame, controller) {
           if (frame.type === "stdout") controller.enqueue(frame.data);
           else if (frame.type === "broken")
-            controller.error(
-              new Error("the System Console connection was lost"),
-            );
+            controller.error(new Error(`${what} connection was lost`));
         },
       }),
     ),
@@ -2688,5 +2806,27 @@ async function systemConsole(
       closed = true;
       session.close();
     },
-  });
+  };
+  return { opened: first.value, stream };
+}
+
+/** The System Console `session` opens. */
+async function systemConsole(
+  session: ComputerSessionStream,
+): Promise<ComputerSystemConsoleStream> {
+  const { opened, stream } = await rawSession(session, "the System Console");
+  return Object.freeze({ ...stream, replayBytes: opened.replayBytes ?? 0 });
+}
+
+/**
+ * The desktop `session` opens. The endpoint's `no_desktop` rejects with a
+ * {@link ComputerNoDesktopError}.
+ */
+async function desktop(
+  session: ComputerSessionStream,
+): Promise<ComputerDesktopStream> {
+  const { stream } = await rawSession(session, "the desktop", (code) =>
+    code === "no_desktop" ? new ComputerNoDesktopError() : undefined,
+  );
+  return Object.freeze(stream);
 }

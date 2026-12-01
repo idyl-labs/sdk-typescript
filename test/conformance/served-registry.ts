@@ -391,6 +391,10 @@ export const servedRegistry: ReadonlyMap<
     "computer-session.endpoint-create-request-system-console-full-boot",
     createComputerSessionRequest,
   ],
+  [
+    "computer-session.endpoint-create-request-desktop",
+    createComputerSessionRequest,
+  ],
   ["vault-decryption", vaultDecryption],
   ["vault-decryptions", vaultDecryptions],
   ["computer-secret-usage", computerSecretUsage],

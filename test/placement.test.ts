@@ -284,6 +284,23 @@ describe("computer placement", () => {
     expect(reads(apiHost)).toHaveLength(0);
   });
 
+  // Contract: a client reaches its Computers whatever console the metadata
+  // names, as it reads the place alone.
+  it.each([
+    ["an origin", "https://console.example.com"],
+    ["an origin with its default port", "https://console.example.com:443"],
+    ["one it cannot read", "not an origin"],
+    ["no text at all", 5],
+  ])("reads the place beside a console that is %s", async (_name, console) => {
+    const { client, reads } = networkPlane({
+      metadata: () => json({ computerSubnet: subnetSlug, console }),
+    });
+    await client()
+      .account.computers.get("payments")
+      .catch(() => undefined);
+    expect(reads(subnetHost).length).toBeGreaterThan(0);
+  });
+
   // Contract: an advertised API host that is not a bare hostname is
   // refused without naming the place.
   it("refuses an advertised host that is not a bare hostname", async () => {

@@ -39,6 +39,7 @@ import { FrameError } from "../src/computer-connection/frames.js";
 import { ApiError, ComputerNotAwakeError } from "../src/errors.js";
 import {
   ComputerEndpointUnavailableError,
+  ComputerNoDesktopError,
   ComputerSessionEndedError,
 } from "../src/index.js";
 import type { FolderListing } from "../src/computer-connection/files.js";
@@ -158,7 +159,7 @@ class FakeWorker implements WorkerPort {
   /** Raw bytes the endpoint sends right after its answer to an open. */
   afterOpened: Uint8Array | undefined;
   /**
-   * The streams whose open named `system-console`: every byte written on
+   * The streams whose open named `system-console` or `desktop`: every byte written on
    * them after the open is raw, recorded here by stream handle.
    */
   readonly raw = new Map<number, Uint8Array[]>();
@@ -363,7 +364,9 @@ class FakeWorker implements WorkerPort {
         this.sent.set(m.stream, log);
         if (sent.type === "open") {
           this.#last = { dock: m.dock, computer: m.computer, stream: m.stream };
-          if (sent.mode === "system-console") this.raw.set(m.stream, []);
+          if (sent.mode === "system-console" || sent.mode === "desktop") {
+            this.raw.set(m.stream, []);
+          }
           if (this.answerOpen === undefined) return;
           const answer = frame(this.answerOpen);
           const after = this.afterOpened ?? new Uint8Array(0);
@@ -2828,6 +2831,126 @@ describe("an endpoint that never answered", () => {
     expect(handle).toBeDefined();
     const seen = await first(session.output, 3);
     expect(seen.at(-1)).toEqual({ type: "broken" });
+    connector.close();
+  });
+});
+
+describe("desktop", () => {
+  // Contract: openDesktop creates a desktop session that states its mode
+  // alone, rides the connection that carries the Computer's terminals,
+  // opens its stream with raw-after-opened alone and no terminal, and
+  // resolves once opened carries the session.
+  it("opens on the session endpoint with its own create and open", async () => {
+    const { connector, worker, creates } = await harness();
+    worker.answerOpen = { type: "opened", session: "s-1" };
+    const desktop = await connector.openDesktop(COMPUTER);
+    expect(desktop.id).toBe("s-1");
+    expect(Object.keys(desktop).sort()).toEqual([
+      "close",
+      "id",
+      "output",
+      "write",
+    ]);
+    expect(creates[0]).toEqual({
+      operation: "shell",
+      attachment: "endpoint",
+      endpoint: { mode: "desktop" },
+      idempotencyKey: expect.any(String) as string,
+      client: "sdk",
+    });
+    expect(
+      worker.requests.filter((r) => r.type === "open-computer"),
+    ).toMatchObject([{ target: "endpoint", computer: COMPUTER }]);
+    const [stream] = [...worker.sent.keys()];
+    expect(worker.sent.get(stream ?? 0)).toEqual([
+      {
+        type: "open",
+        profile: "workload-session/json-v2",
+        requestID: creates[0]?.idempotencyKey,
+        mode: "desktop",
+        tty: false,
+        features: ["raw-after-opened"],
+      },
+    ]);
+    desktop.close();
+    connector.close();
+  });
+
+  // Contract: the desktop's greeting, which can arrive with opened, reaches
+  // output as it is, and a write is sent as is, with no stdin framing.
+  // Nothing written after close is sent.
+  it("carries raw bytes both ways after opened", async () => {
+    const { connector, worker } = await harness();
+    worker.answerOpen = { type: "opened", session: "s-1" };
+    const greeting = enc.encode("RFB 003.008\n");
+    worker.afterOpened = greeting;
+    const desktop = await connector.openDesktop(COMPUTER);
+    worker.deliverRaw(Uint8Array.of(1, 1));
+    expect(await bytesOf(desktop.output, 14)).toEqual(
+      Uint8Array.from([...greeting, 1, 1]),
+    );
+    desktop.write(greeting);
+    const [rawSent] = [...worker.raw.values()];
+    await vi.waitFor(() => {
+      expect(rawSent).toEqual([greeting]);
+    });
+    desktop.close();
+    desktop.write(enc.encode("late"));
+    await vi.waitFor(() => {
+      expect(worker.requests.at(-1)?.type).toBe("finish");
+    });
+    expect(rawSent).toEqual([greeting]);
+    connector.close();
+  });
+
+  // Contract: a Computer with no desktop rejects the open with a
+  // ComputerNoDesktopError, and a desktop that did not start with another
+  // Error that names the endpoint's code and never its message.
+  it("tells a Computer with no desktop from one that did not start", async () => {
+    for (const [code, none] of [
+      ["no_desktop", true],
+      ["start_failed", false],
+    ] as const) {
+      const { connector, worker } = await harness();
+      worker.answerOpen = { type: "error", code, message: "from the endpoint" };
+      const error = await connector
+        .openDesktop(COMPUTER)
+        .catch((reason: unknown) => reason);
+      expect(error).toBeInstanceOf(Error);
+      expect(error instanceof ComputerNoDesktopError).toBe(none);
+      expect((error as Error).message).toBe(
+        none
+          ? "the Computer has no desktop"
+          : "the desktop did not open: start_failed",
+      );
+      connector.close();
+    }
+  });
+
+  // Contract: a desktop's opened carries its session alone, and any other
+  // member fails the open.
+  it("refuses an opened that carries more than the session", async () => {
+    for (const extra of [
+      { replayBytes: 0 },
+      { shell: "/bin/sh" },
+      { cursor: 0 },
+    ]) {
+      const { connector, worker } = await harness();
+      worker.answerOpen = { type: "opened", session: "s-1", ...extra };
+      await expect(connector.openDesktop(COMPUTER)).rejects.toThrow();
+      connector.close();
+    }
+  });
+
+  // Contract: open refuses the mode before anything is sent.
+  it("opens only with openDesktop", async () => {
+    const { connector, creates } = await harness();
+    await expect(
+      connector.open(COMPUTER, { mode: "desktop" as "shell" }),
+    ).rejects.toThrow(
+      new TypeError("a desktop session opens with openDesktop"),
+    );
+    expect(creates).toEqual([]);
     connector.close();
   });
 });
