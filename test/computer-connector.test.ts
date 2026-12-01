@@ -88,8 +88,8 @@ async function signedTrust(
     }),
   );
   const message = new Uint8Array([
-    ...enc.encode(`${SESSION_TRUST_TYPE}\n`),
-    ...payload,
+    ...enc.encode(`idyl-trust-digest/1\n${SESSION_TRUST_TYPE}\n`),
+    ...new Uint8Array(await crypto.subtle.digest("SHA-256", payload)),
   ]);
   const signature = new Uint8Array(
     await crypto.subtle.sign({ name: "Ed25519" }, pair.privateKey, message),
