@@ -653,7 +653,8 @@ export interface ComputerConnector {
    * sleeps. A session is never reattached: a caller that lost one opens
    * another and finds the same desktop. The session rides the connection
    * that carries the Computer's terminals, encrypted to the endpoint inside
-   * the Computer.
+   * the Computer. The stream opens only once the session is created, so a
+   * session that IDYL refuses never reaches the Computer.
    *
    * @param computer the Computer's ID
    * @throws {@link ComputerNoDesktopError} the Computer has no desktop
@@ -963,7 +964,13 @@ class Connector implements ComputerConnector {
         throw new Error("the dock ended before the session was requested");
       }
     }
-    const remembered = this.#known.get(computer) ?? this.#recall(computer);
+    // A desktop's stream opens only once its session is created, so a
+    // desktop that IDYL refuses never reaches the endpoint. It waits for the
+    // create as an open with no remembered placement does.
+    const remembered =
+      open.mode === "desktop"
+        ? undefined
+        : (this.#known.get(computer) ?? this.#recall(computer));
     const created = this.#o.api.createSession(computer, request);
     try {
       // Every stream waits for admission. A remembered placement lets the

@@ -2876,6 +2876,65 @@ describe("desktop", () => {
     connector.close();
   });
 
+  // Contract: a desktop's stream opens only once its session is created,
+  // where the client last saw the Computer too. A terminal's, the control,
+  // opens there while its create is pending.
+  it("opens nothing until its session is created", async () => {
+    for (const mode of ["shell", "desktop"] as const) {
+      const h = await harness({
+        known: { epoch: 12, sequence: 3 },
+        holdCreate: true,
+      });
+      const { connector, worker } = h;
+      if (mode === "desktop") {
+        worker.answerOpen = { type: "opened", session: "s-1" };
+      }
+      await connector.ready();
+      const opening =
+        mode === "desktop"
+          ? connector.openDesktop(COMPUTER)
+          : connector.open(COMPUTER, { mode, ...TERMINAL });
+      const reached = () =>
+        worker.requests.some((r) => r.type === "open-computer");
+      if (mode === "shell") {
+        await vi.waitFor(() => {
+          expect(worker.sent.size).toBe(1);
+        });
+      } else {
+        await vi.waitFor(() => {
+          expect(h.release).toBeDefined();
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(reached()).toBe(false);
+        expect(worker.sent.size).toBe(0);
+      }
+      h.release?.();
+      (await opening).close();
+      expect(reached()).toBe(true);
+      expect(worker.sent.size).toBe(1);
+      connector.close();
+    }
+  });
+
+  // Contract: a desktop that IDYL refuses rejects with the refusal and
+  // never reaches the Computer, where the client last saw the Computer too.
+  it("never reaches the Computer when its session is refused", async () => {
+    const refused = new ApiError({
+      status: 409,
+      message: "",
+      code: "ERROR_CODE_FULL_VM_REQUIRED",
+    });
+    const { connector, worker } = await harness({
+      known: { epoch: 12, sequence: 3 },
+      refuseCreate: refused,
+    });
+    await connector.ready();
+    expect(await refusal(connector.openDesktop(COMPUTER))).toBe(refused);
+    expect(worker.requests.some((r) => r.type === "open-computer")).toBe(false);
+    expect(worker.sent.size).toBe(0);
+    connector.close();
+  });
+
   // Contract: the desktop's greeting, which can arrive with opened, reaches
   // output as it is, and a write is sent as is, with no stdin framing.
   // Nothing written after close is sent.
