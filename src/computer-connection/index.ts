@@ -41,4 +41,7 @@
 export { serveComputerConnections } from "./worker.js";
 export type { WorkerScope } from "./worker.js";
 export { connectInThisThread } from "./in-thread.js";
-export type { ThreadConnection } from "./in-thread.js";
+export type {
+  ConnectInThisThreadOptions,
+  ThreadConnection,
+} from "./in-thread.js";
