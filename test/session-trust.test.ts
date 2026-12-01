@@ -1,5 +1,6 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   SESSION_TRUST_TYPE,
@@ -17,9 +18,23 @@ import { encodeBase64 } from "../src/resource/base64.js";
 const enc = new TextEncoder();
 const NOW = Date.parse("2026-01-02T03:00:00Z");
 
+/**
+ * The message a trust document's signature covers: the digest tag, a
+ * newline, the type, a newline, and the raw SHA-256 of the payload.
+ */
+function digestMessage(type: string, payload: Uint8Array): Uint8Array {
+  return new Uint8Array([
+    ...enc.encode(`idyl-trust-digest/1\n${type}\n`),
+    ...createHash("sha256").update(payload).digest(),
+  ]);
+}
+
 interface Signer {
   readonly key: TrustKey;
+  /** Signs the message a document of `type` with `payload` is verified over. */
   readonly sign: (type: string, payload: Uint8Array) => Promise<string>;
+  /** Signs `message` as given. */
+  readonly signBytes: (message: Uint8Array) => Promise<string>;
 }
 
 async function signer(keyId: string): Promise<Signer> {
@@ -30,20 +45,20 @@ async function signer(keyId: string): Promise<Signer> {
   const raw = new Uint8Array(
     await crypto.subtle.exportKey("raw", pair.publicKey),
   );
+  const signBytes = async (message: Uint8Array): Promise<string> =>
+    encodeBase64(
+      new Uint8Array(
+        await crypto.subtle.sign(
+          { name: "Ed25519" },
+          pair.privateKey,
+          new Uint8Array(message),
+        ),
+      ),
+    );
   return {
     key: { keyId, publicKey: raw },
-    sign: async (type, payload) => {
-      const message = new Uint8Array([...enc.encode(`${type}\n`), ...payload]);
-      return encodeBase64(
-        new Uint8Array(
-          await crypto.subtle.sign(
-            { name: "Ed25519" },
-            pair.privateKey,
-            message,
-          ),
-        ),
-      );
-    },
+    sign: (type, payload) => signBytes(digestMessage(type, payload)),
+    signBytes,
   };
 }
 
@@ -357,5 +372,122 @@ describe("session trust", () => {
         policy,
       ),
     ).rejects.toThrow(SessionTrustError);
+  });
+});
+
+describe("session trust signed message", () => {
+  const policy = (key: TrustKey) => ({
+    network: "example.test",
+    keys: [key],
+    minVersion: 0,
+    nowMs: NOW,
+  });
+
+  /** A bundle document over `payload`, signed with `signature`. */
+  const signedBundle = (
+    payload: Uint8Array,
+    signature: string,
+  ): SessionTrustResponse => ({
+    bundle: {
+      payload: encodeBase64(payload),
+      signatures: [{ keyId: "k1", signature }],
+    },
+  });
+
+  // Contract: a signature covers the digest tag, the type and the SHA-256
+  // of the payload, and a bundle signed over that message verifies.
+  it("verifies a bundle signed over the digest of its payload", async () => {
+    const pinned = await signer("k1");
+    const payload = enc.encode(JSON.stringify(bundle()));
+    const signature = await pinned.signBytes(
+      digestMessage(SESSION_TRUST_TYPE, payload),
+    );
+    await expect(
+      verifySessionTrust(signedBundle(payload, signature), policy(pinned.key)),
+    ).resolves.toMatchObject({ zone: "zone-a", version: 7 });
+  });
+
+  // Contract: a signature over the type, a newline and the payload bytes
+  // themselves, rather than their digest, is not a signature of the bundle.
+  it("refuses a signature over the payload bytes instead of their digest", async () => {
+    const pinned = await signer("k1");
+    const payload = enc.encode(JSON.stringify(bundle()));
+    const signature = await pinned.signBytes(
+      new Uint8Array([...enc.encode(`${SESSION_TRUST_TYPE}\n`), ...payload]),
+    );
+    await expect(
+      verifySessionTrust(signedBundle(payload, signature), policy(pinned.key)),
+    ).rejects.toThrow("session trust is not signed by a trusted Network key");
+  });
+
+  // Contract: the digest covers every payload byte as received, so one
+  // byte changed after signing refuses the bundle.
+  it("refuses a bundle with one payload byte changed after signing", async () => {
+    const pinned = await signer("k1");
+    const payload = enc.encode(JSON.stringify(bundle()));
+    const signature = await pinned.sign(SESSION_TRUST_TYPE, payload);
+    const changed = new Uint8Array(payload);
+    const at =
+      new TextDecoder().decode(payload).indexOf('"version":7') +
+      '"version":'.length;
+    changed[at] = enc.encode("8")[0] ?? 0;
+    await expect(
+      verifySessionTrust(signedBundle(changed, signature), policy(pinned.key)),
+    ).rejects.toThrow("session trust is not signed by a trusted Network key");
+  });
+
+  // Contract: the type is part of the signed message, so a signature made
+  // for a trust key statement does not verify the same bytes presented as
+  // a session trust bundle.
+  it("refuses a trust key statement signature presented as a bundle", async () => {
+    const pinned = await signer("k1");
+    const payload = enc.encode(JSON.stringify(bundle()));
+    const signature = await pinned.sign(TRUST_KEY_TYPE, payload);
+    await expect(
+      verifySessionTrust(signedBundle(payload, signature), policy(pinned.key)),
+    ).rejects.toThrow("session trust is not signed by a trusted Network key");
+  });
+
+  // Contract: the signed message has one size whatever the payload lists:
+  // a bundle with two Pod generations, three data-edge roots and an event
+  // service is verified over a 73-byte message.
+  it("verifies a bundle with several roots over a 73-byte message", async () => {
+    const pinned = await signer("k1");
+    const pem = (byte: number) =>
+      `-----BEGIN CERTIFICATE-----\n${encodeBase64(Uint8Array.of(0x30, byte))}\n-----END CERTIFICATE-----\n`;
+    const fabric = bundle()["dataFabric"] as Record<string, unknown>;
+    const payload = enc.encode(
+      JSON.stringify(
+        bundle({
+          pod: {
+            zone: "zone-a",
+            generations: [
+              { certificateDer: encodeBase64(Uint8Array.of(0x30, 9)) },
+              { certificateDer: encodeBase64(Uint8Array.of(0x30, 10)) },
+            ],
+          },
+          dataFabric: { ...fabric, serverRoots: pem(1) + pem(2) + pem(3) },
+          computerEvents: {
+            serverId: "spiffe://zone-a.zone.example.test/service/computer",
+            serverRoots: PEM,
+          },
+        }),
+      ),
+    );
+    const message = digestMessage(SESSION_TRUST_TYPE, payload);
+    expect(message.length).toBe(73);
+    const trust = await verifySessionTrust(
+      signedBundle(payload, await pinned.signBytes(message)),
+      policy(pinned.key),
+    );
+    expect(trust.podRoots).toHaveLength(2);
+    expect(trust.dataFabric.serverRoots).toEqual([
+      Uint8Array.of(0x30, 1),
+      Uint8Array.of(0x30, 2),
+      Uint8Array.of(0x30, 3),
+    ]);
+    expect(trust.computerEvents?.serverId).toBe(
+      "spiffe://zone-a.zone.example.test/service/computer",
+    );
   });
 });

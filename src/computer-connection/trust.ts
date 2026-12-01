@@ -118,15 +118,25 @@ function owned(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-/** The bytes a signature covers: the type, a newline, the payload. */
-function signedMessage(
+/** The tag that opens every signed message of a trust document. */
+const TRUST_DIGEST_TAG = "idyl-trust-digest/1";
+
+/**
+ * The bytes a signature covers: the digest tag, a newline, the document's
+ * type, a newline, and the raw 32-byte SHA-256 of the payload exactly as
+ * received. The signed message has one size for a payload of any size.
+ */
+async function signedMessage(
   type: string,
   payload: Uint8Array,
-): Uint8Array<ArrayBuffer> {
-  const prefix = encoder.encode(`${type}\n`);
-  const out = new Uint8Array(prefix.length + payload.length);
+): Promise<Uint8Array<ArrayBuffer>> {
+  const prefix = encoder.encode(`${TRUST_DIGEST_TAG}\n${type}\n`);
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", owned(payload)),
+  );
+  const out = new Uint8Array(prefix.length + digest.length);
   out.set(prefix);
-  out.set(payload, prefix.length);
+  out.set(digest, prefix.length);
   return out;
 }
 
@@ -136,7 +146,7 @@ async function verifiedBy(
   keys: ReadonlyMap<string, Uint8Array>,
 ): Promise<Uint8Array | undefined> {
   const payload = decodeBase64(document.payload);
-  const message = signedMessage(type, payload);
+  const message = await signedMessage(type, payload);
   for (const signature of document.signatures) {
     const publicKey = keys.get(signature.keyId);
     if (publicKey === undefined) continue;
