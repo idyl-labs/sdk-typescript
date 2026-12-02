@@ -7,6 +7,7 @@ import {
   always,
   decodeValue,
   object,
+  omitEmpty,
   string,
   type Shape,
 } from "../internal/strictdecode.js";
@@ -21,13 +22,20 @@ import {
  * Accounts, and no Account chooses it. Whether an Account may use it, and
  * the host of its API, come from the Account's own discovery, which the
  * metadata does not repeat.
+ *
+ * `console` is the web origin of the network's console, such as
+ * `https://console.example.com`, with no path. A client builds the address
+ * of a page of the console on it. The origin carries no access: the console
+ * signs the person in. It is absent where the network names no console.
  */
 export interface Network {
   readonly computerSubnet: string;
+  readonly console?: string;
 }
 
 const networkShape: Shape<Network> = object<Network>({
   computerSubnet: always(string()),
+  console: omitEmpty(string()),
 });
 
 /**
@@ -49,7 +57,8 @@ export function encodeNetwork(network: Network): JsonObject {
 
 /**
  * Judges that the metadata names the place for Computers by a canonical
- * twelve-digit address. Throws a `TypeError`.
+ * twelve-digit address, and that a console it names is an https origin.
+ * Throws a `TypeError`.
  */
 export function validateNetwork(network: Network): void {
   if (network.computerSubnet === "") {
@@ -62,5 +71,19 @@ export function validateNetwork(network: Network): void {
       "network metadata names an invalid place for computers",
       { cause },
     );
+  }
+  const console = network.console ?? "";
+  if (console !== "" && !isHttpsOrigin(console)) {
+    throw new TypeError("network metadata names an invalid console");
+  }
+}
+
+/** Whether `value` is an https origin in its one spelling, with no path. */
+function isHttpsOrigin(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && parsed.origin === value;
+  } catch {
+    return false;
   }
 }

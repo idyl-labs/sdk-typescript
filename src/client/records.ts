@@ -167,8 +167,8 @@ export interface HistoryEntry {
   };
   /**
    * What started a `wake` entry's Computer: `session` is the kind of session,
-   * `terminal`, `command`, `ssh` or `system-console`, or a kind this package
-   * does not name, and is empty on a rescue wake; `rescue` is true when a
+   * `terminal`, `command`, `ssh`, `system-console` or `desktop`, or a kind
+   * this package does not name, and is empty on a rescue wake; `rescue` is true when a
    * wake request started the Computer in rescue mode, and absent otherwise.
    * Absent on any other wake request.
    */
@@ -236,8 +236,8 @@ export interface OpenSession {
   readonly id: string;
   /**
    * `terminal`, `command`, `ssh` (an SSH connection), `system-console` (the
-   * System Console of a Full VM Computer), or a kind this package does not
-   * name.
+   * System Console of a Full VM Computer), `desktop` (a viewer of its
+   * graphical desktop), or a kind this package does not name.
    */
   readonly kind: string;
   /** The kind of client that opened it, or `unknown`. It is informative. */

@@ -208,9 +208,11 @@ export function validateComputerAwake(awake: ComputerAwake): void {
  * What an open session of a Computer is, in the words a person uses for it:
  * `terminal`, an interactive shell on a terminal; `command`, one command;
  * `notebook-cell`, one notebook cell; `ssh`, one SSH connection, a
- * session of mode `ssh`, shown to people as "SSH connection"; or
+ * session of mode `ssh`, shown to people as "SSH connection";
  * `system-console`, the System Console of a Full VM Computer, a session of
- * mode `system-console`, shown to people as "System Console". An SSH
+ * mode `system-console`, shown to people as "System Console"; or `desktop`,
+ * one viewer of a Computer's graphical desktop, a session of mode
+ * `desktop`, shown to people as "Desktop". An SSH
  * connection's channels are part of it, not sessions of their own.
  *
  * The union is open: a token the platform reports that this SDK does not
@@ -224,6 +226,7 @@ export type ComputerSessionKind =
   | "notebook-cell"
   | "ssh"
   | "system-console"
+  | "desktop"
   | (string & Record<never, never>);
 
 /**
@@ -237,6 +240,7 @@ export function validateComputerSessionKind(kind: ComputerSessionKind): void {
     case "notebook-cell":
     case "ssh":
     case "system-console":
+    case "desktop":
       return;
     case "":
       throw new TypeError("computer session kind is required");

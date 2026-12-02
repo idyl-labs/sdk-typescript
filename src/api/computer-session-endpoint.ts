@@ -33,7 +33,13 @@ import {
  * there, whether or not anything inside the machine runs. Its bytes follow
  * its `opened` frame raw; it wakes a sleeping Computer and keeps it awake as
  * an open terminal does, cannot be reattached, and takes no terminal size:
- * the console is 80 columns by 24 rows. The union is open;
+ * the console is 80 columns by 24 rows. A `desktop` session is the
+ * graphical desktop of a Full VM Computer whose image holds one. Its bytes
+ * follow its `opened` frame raw and are the Remote Framebuffer protocol.
+ * The first session starts the desktop, and every session shows the same
+ * one, which outlives them until the Computer sleeps. It wakes a sleeping
+ * Computer and keeps it awake as an open terminal does, and it cannot be
+ * reattached. The union is open;
  * {@link validateComputerSessionMode} judges membership.
  */
 export type ComputerSessionMode =
@@ -45,6 +51,7 @@ export type ComputerSessionMode =
   | "files"
   | "ssh"
   | "system-console"
+  | "desktop"
   | (string & Record<never, never>);
 
 /** Judges that the mode is one this SDK names. Throws a `TypeError`. */
@@ -58,6 +65,7 @@ export function validateComputerSessionMode(mode: ComputerSessionMode): void {
     case "files":
     case "ssh":
     case "system-console":
+    case "desktop":
       return;
     case "":
       throw new TypeError("mode is required");

@@ -152,6 +152,13 @@ export interface ComputerInfo {
    */
   readonly shells?: readonly ImageShell[];
   /**
+   * Whether the image it last started on holds a graphical desktop, which
+   * {@link ComputerConnector.openDesktop} opens. `false` before it first
+   * starts. Its software may have changed since, so a desktop reported here
+   * is offered, not promised.
+   */
+  readonly desktop: boolean;
+  /**
    * The largest size it can run at when it was read: the largest size that fits
    * a machine of its tiers ready for the Computer. A create or a change at a larger size is
    * refused with `COMPUTER_DOES_NOT_FIT`; every size up to it is accepted.
@@ -1362,6 +1369,7 @@ export function computerInfoOf(record: ComputerRecord): ComputerInfo {
             ),
           ),
         }),
+    desktop: executionSettings?.desktop === true,
     ...(executionSettings?.largestSize === undefined ||
     executionSettings.largestSize === ""
       ? {}
@@ -1428,6 +1436,8 @@ export interface ComputerImage {
   readonly os: { readonly name: string; readonly version: string };
   /** Whether the image carries GPU support. */
   readonly gpu: boolean;
+  /** Whether its current patch holds a graphical desktop. */
+  readonly desktop: boolean;
   /** Its current patch level. */
   readonly patch: string;
   /**
@@ -1859,6 +1869,7 @@ export function computers(
               version: image.os.version,
             }),
             gpu: image.gpu,
+            desktop: image.desktop === true,
             patch: image.patch,
             default: image.default,
             isolation: image.isolation ?? "secure-container",
