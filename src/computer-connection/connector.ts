@@ -232,6 +232,43 @@ export interface SessionOpen {
   readonly term?: string;
   /** The terminal's locale, such as `C.UTF-8`; only a terminal session states one. */
   readonly locale?: string;
+  /**
+   * Holds the session until the Computer's machine has finished starting
+   * its services, and starts its process only then. For a Full VM Computer
+   * that is the end of its machine's start, which a unit that failed does
+   * not hold up; a secure container starts no services, so it is ready at
+   * once and the option adds no wait. `false` or absent starts the session
+   * as soon as the Computer can run it, whatever its services are doing.
+   *
+   * The Computer's session agent holds each session for at most 20 s
+   * before it asks the machine to start it, and answers
+   * `machine_not_ready` when the machine is still not ready; nothing has
+   * run then. The open cancels that session and opens a new one, with the
+   * same open and a new request ID, with no pause between them, since the
+   * agent's hold is the wait. No attempt starts more than 120 s after the
+   * first began, and the open's `signal` bounds the whole wait; the open
+   * sets no time limit of its own on the endpoint's answer. It opens again
+   * only after `machine_not_ready`, and only when the agent held the
+   * attempt at least 1 s. When it stops, the open resolves with the last
+   * attempt's stream, whose `output` carries that `machine_not_ready` error
+   * frame. Any other answer, a refused create included, ends the open as it
+   * ends an open that does not wait. An agent older than the option rejects
+   * the open with {@link ComputerWaitUntilReadyUnsupportedError}, and the
+   * open is never sent again without the wait.
+   */
+  readonly waitUntilReady?: boolean;
+}
+
+/** What an open asks for beside its stream. */
+export interface SessionOpenOptions {
+  /**
+   * Ends the open when it aborts before the open resolves: the open
+   * rejects with the signal's reason, and a session that opens afterwards
+   * is closed. It bounds the whole wait of an open with `waitUntilReady`:
+   * no session is created after it aborts. `undefined` lets the open run
+   * to its end.
+   */
+  readonly signal?: AbortSignal;
 }
 
 /** What any session stream the connector opens runs. */
@@ -284,7 +321,8 @@ const MAX_TERMINAL_DIMENSION = 10_000;
  * alone, 1 to 1024 arguments of at most 32 KiB together, the first naming
  * its program. A `system-console` stream and a `desktop` stream name nothing
  * else. An `ssh` stream is refused: it carries raw bytes after `opened` and opens with
- * OpenSSH. Throws a `TypeError`.
+ * OpenSSH. Only an exec or a shell takes `waitUntilReady`. Throws a
+ * `TypeError`.
  */
 export function validateSessionOpen(open: StreamOpen): void {
   const mode: string = open.mode;
@@ -292,6 +330,15 @@ export function validateSessionOpen(open: StreamOpen): void {
     throw new TypeError(
       "an ssh session carries raw bytes after opened and opens with OpenSSH",
     );
+  }
+  const wait: unknown = open.waitUntilReady;
+  if (wait !== undefined) {
+    if (typeof wait !== "boolean") {
+      throw new TypeError("waitUntilReady must be a boolean");
+    }
+    if (wait && mode !== "exec" && mode !== "shell") {
+      throw new TypeError("only an exec or a shell takes waitUntilReady");
+    }
   }
   const tty = open.tty ?? false;
   const command = open.command ?? [];
@@ -421,13 +468,41 @@ function featuresFor(mode: StreamOpen["mode"]): readonly SessionFeature[] {
   }
 }
 
+/**
+ * The features `open` asks for: its mode's, then `wait-until-ready` when
+ * it waits for the Computer's machine to be ready.
+ */
+function openFeatures(open: StreamOpen): readonly SessionFeature[] {
+  const features = featuresFor(open.mode);
+  return open.waitUntilReady === true
+    ? [...features, "wait-until-ready"]
+    : features;
+}
+
+/**
+ * The longest an open with `waitUntilReady` keeps opening sessions while
+ * the endpoint answers `machine_not_ready`, in milliseconds: no attempt
+ * starts later than this after the first began. The endpoint holds one
+ * session for at most 20 s, as the Zone ends a session that has not
+ * started within its attach window, so a longer wait takes several
+ * sessions. A machine whose start is held by one failing unit finishes
+ * starting within its service manager's own limit for a unit, about 90 s.
+ */
+const WAIT_UNTIL_READY_BOUND_MS = 120_000;
+/**
+ * The shortest hold, in milliseconds, after which a `machine_not_ready`
+ * answer is followed by another session. An endpoint that answers sooner
+ * does not hold the session, and opening again would only loop.
+ */
+const WAIT_UNTIL_READY_MIN_HOLD_MS = 1_000;
+
 /** The open frame of a stream that names `requestID` and runs `open`. */
 function openFrame(requestID: string, open: StreamOpen): OpenFrame {
   return {
     requestID,
     mode: open.mode,
     tty: open.tty ?? false,
-    features: featuresFor(open.mode),
+    features: openFeatures(open),
     ...(open.shell === undefined ? {} : { shell: open.shell }),
     ...(open.command === undefined ? {} : { command: open.command }),
     ...(open.size === undefined ? {} : { size: open.size }),
@@ -555,8 +630,18 @@ export interface ComputerConnector {
    * {@link ComputerConnector.openSystemConsole} opens, and one of mode
    * `desktop`, which {@link ComputerConnector.openDesktop} opens.
    *
+   * An open with `waitUntilReady` resolves only once the endpoint has
+   * answered its stream, and has no 30 s limit on that answer: it waits
+   * until the Computer's machine is ready, as
+   * {@link SessionOpen.waitUntilReady} describes, within `options.signal`.
+   *
    * @param computer the Computer's ID
+   * @param open what the session runs
+   * @param options what the open asks for beside its stream
    * @throws TypeError `open` is not one the endpoint takes; nothing is sent
+   * @throws {@link ComputerWaitUntilReadyUnsupportedError} the open asked
+   *   to wait until the Computer's machine is ready, and the Computer's
+   *   session agent is older than that option; nothing ran
    * @throws {@link ComputerSessionEndedError} the session ended before it
    *   opened
    * @throws {@link ComputerEndpointUnavailableError} the Computer started
@@ -570,9 +655,14 @@ export interface ComputerConnector {
    *   session to the Computer by its ready-by time, or an `AbortError` when
    *   `close` is called first
    * @throws Error the connection to the Computer, or between the client and
-   *   IDYL, ends before the stream opens
+   *   IDYL, ends before the stream opens, or `options.signal`'s reason when
+   *   it aborts before the open resolves
    */
-  open(computer: string, open: SessionOpen): Promise<ComputerSessionStream>;
+  open(
+    computer: string,
+    open: SessionOpen,
+    options?: SessionOpenOptions,
+  ): Promise<ComputerSessionStream>;
   /**
    * Opens a `files` session on the Computer `computer` (its ID): listings
    * of the folders it watches, from the Computer's live disk, delivered to
@@ -874,7 +964,11 @@ class Connector implements ComputerConnector {
    * Opens a session on `computer`. Resolves once its stream is open; the
    * session's output, exit and save result arrive on its `output`.
    */
-  open(computer: string, open: SessionOpen): Promise<ComputerSessionStream> {
+  open(
+    computer: string,
+    open: SessionOpen,
+    options: SessionOpenOptions = {},
+  ): Promise<ComputerSessionStream> {
     const mode: string = open.mode;
     if (mode === "system-console") {
       return Promise.reject(
@@ -886,7 +980,92 @@ class Connector implements ComputerConnector {
         new TypeError("a desktop session opens with openDesktop"),
       );
     }
-    return this.#open(computer, open);
+    const { signal } = options;
+    if (signal !== undefined) return this.#openWithin(computer, open, signal);
+    return open.waitUntilReady === true
+      ? this.#openWhenReady(computer, open, undefined)
+      : this.#open(computer, open);
+  }
+
+  /**
+   * Opens `open` on `computer` unless `signal` aborts first, when the open
+   * rejects with its reason and a session that opens afterwards is closed.
+   * Nothing is sent when it has already aborted.
+   */
+  async #openWithin(
+    computer: string,
+    open: SessionOpen,
+    signal: AbortSignal,
+  ): Promise<SessionStream> {
+    signal.throwIfAborted();
+    const opening =
+      open.waitUntilReady === true
+        ? this.#openWhenReady(computer, open, signal)
+        : this.#open(computer, open);
+    try {
+      return await abortable(opening, signal);
+    } catch (error) {
+      // The caller has left: a session that opens later is closed.
+      opening.then(
+        (late) => {
+          late.close();
+        },
+        () => undefined,
+      );
+      throw error;
+    }
+  }
+
+  /**
+   * Opens a session that waits until the Computer's machine is ready, as
+   * {@link SessionOpen.waitUntilReady} describes: each attempt is a whole
+   * open, with its own create and request ID, and resolves once the
+   * endpoint has answered it. An attempt the endpoint answered
+   * `machine_not_ready` is closed, its session cancelled as one the
+   * endpoint refused before it started, and another follows at once while
+   * the agent held it at least {@link WAIT_UNTIL_READY_MIN_HOLD_MS}, no
+   * more than {@link WAIT_UNTIL_READY_BOUND_MS} has passed since the first
+   * began, and neither `signal` nor the connector's close has ended the
+   * wait. An `unsupported` answer is an agent older than the option.
+   */
+  async #openWhenReady(
+    computer: string,
+    open: SessionOpen,
+    signal: AbortSignal | undefined,
+  ): Promise<SessionStream> {
+    const closing = this.#closing.signal;
+    let started: number | undefined;
+    for (;;) {
+      const begun = performance.now();
+      started ??= begun;
+      const session = await this.#open(computer, open);
+      let answer: SessionOutput | undefined;
+      try {
+        const answered = abortable(session.answer(), closing);
+        answer = await (signal === undefined
+          ? answered
+          : abortable(answered, signal));
+      } catch (error) {
+        session.close();
+        throw error;
+      }
+      if (answer?.type !== "error") return session;
+      if (answer.code === "unsupported") {
+        session.close();
+        throw new ComputerWaitUntilReadyUnsupportedError();
+      }
+      if (answer.code !== "machine_not_ready") return session;
+      const ended = performance.now();
+      if (
+        signal?.aborted === true ||
+        closing.aborted ||
+        ended - begun < WAIT_UNTIL_READY_MIN_HOLD_MS ||
+        ended - started >= WAIT_UNTIL_READY_BOUND_MS
+      ) {
+        return session;
+      }
+      session.close();
+    }
   }
 
   /**
@@ -1102,7 +1281,12 @@ class Connector implements ComputerConnector {
         throw await this.#unopened(computer, created, again);
       }
     }
-    session.answerBy(deadline, () => this.#late(computer, created));
+    // An open that waits until the machine is ready sets no limit of its
+    // own on the endpoint's answer, which comes only once the machine is
+    // ready or the endpoint's own hold has passed.
+    if (open.waitUntilReady !== true) {
+      session.answerBy(deadline, () => this.#late(computer, created));
+    }
     session.onSettled(failure.stop);
     failure.ended.catch((error: unknown) => {
       session.fail(error);
@@ -2172,6 +2356,25 @@ export class ComputerNoDesktopError extends Error {
   }
 }
 
+/**
+ * An open that asked to wait until the Computer's machine is ready
+ * ({@link SessionOpen.waitUntilReady}) on a Computer whose session agent
+ * is older than that option: the agent refused the open as `unsupported`,
+ * and nothing ran. The open is not sent again without the wait. Putting
+ * the Computer to sleep and waking it brings a current agent. It is a class
+ * of its own so that a client can tell it from every other refusal without
+ * reading a message.
+ */
+export class ComputerWaitUntilReadyUnsupportedError extends Error {
+  /** Builds the error; its message is a fixed sentence. */
+  constructor() {
+    super(
+      "the Computer's session agent does not support waiting for ready: put the Computer to sleep and wake it to bring a current agent",
+    );
+    this.name = "ComputerWaitUntilReadyUnsupportedError";
+  }
+}
+
 /** The final phases a session ends in. */
 type EndedPhase = "ended" | "failed" | "cancelled";
 
@@ -2241,12 +2444,15 @@ export interface ComputerSessionStream {
  * The error codes an endpoint answers an open with only before it asks the
  * machine the Computer runs on to start the session: a session whose stream opens with one of them
  * never started, and its request ID is used once, so it never will.
+ * `machine_not_ready` answers only an open that asked for
+ * `wait-until-ready`, once the endpoint's hold has passed.
  */
 const UNSTARTED_CODES: ReadonlySet<string> = new Set([
   "invalid_request",
   "unsupported",
   "busy",
   "not_granted",
+  "machine_not_ready",
 ]);
 
 class SessionStream implements ComputerSessionStream {
@@ -2304,6 +2510,10 @@ class SessionStream implements ComputerSessionStream {
   #lost: boolean | undefined;
   // Aborted when the stream being sent again is no longer wanted.
   #moving: AbortController | undefined;
+  // The stream's first frame, once it arrived.
+  #firstFrame: SessionOutput | undefined;
+  // Resolves the wait of `answer`, while one is pending.
+  #answerWaiter: ((frame: SessionOutput | undefined) => void) | undefined;
 
   /**
    * `abandon` cancels the session by its ID, once, when the endpoint
@@ -2543,6 +2753,25 @@ class SessionStream implements ComputerSessionStream {
     );
   }
 
+  /**
+   * @internal The stream's first frame, which also stays on `output`; or
+   * `undefined` once the output ended or failed before one arrived.
+   */
+  answer(): Promise<SessionOutput | undefined> {
+    if (this.#answered) return Promise.resolve(this.#firstFrame);
+    if (this.#done || this.#gaveUp) return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      this.#answerWaiter = resolve;
+    });
+  }
+
+  /** Ends the wait of `answer`, if one is pending, with `frame`. */
+  #answerWith(frame: SessionOutput | undefined): void {
+    const waiter = this.#answerWaiter;
+    this.#answerWaiter = undefined;
+    waiter?.(frame);
+  }
+
   /** @internal Calls `settled` once the open is answered or ends. */
   onSettled(settled: () => void): void {
     if (this.#answered || this.#done || this.#gaveUp) settled();
@@ -2601,6 +2830,8 @@ class SessionStream implements ComputerSessionStream {
       this.#unstarted = true;
       this.#abandonUnstarted();
     }
+    this.#firstFrame = frame;
+    this.#answerWith(frame);
   }
 
   /** Cancels a session that never started, once its ID is known. */
@@ -2614,6 +2845,7 @@ class SessionStream implements ComputerSessionStream {
   fail(error: unknown): void {
     this.#stopAnswerTimer();
     this.#stopMove();
+    this.#answerWith(undefined);
     if (this.#done) return;
     this.#done = true;
     this.#controller.error(error);
@@ -2670,6 +2902,7 @@ class SessionStream implements ComputerSessionStream {
   /** Ends the output: as broken when `broken`. */
   #end(broken: boolean): void {
     this.#stopAnswerTimer();
+    this.#answerWith(undefined);
     this.#released = true;
     // An open given up on fails with its reason once the read settles.
     if (this.#done || this.#gaveUp) return;

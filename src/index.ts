@@ -76,6 +76,7 @@ export {
   ComputerEndpointUnavailableError,
   ComputerNoDesktopError,
   ComputerSessionEndedError,
+  ComputerWaitUntilReadyUnsupportedError,
   type ComputerConnector,
   type ComputerDesktopStream,
   type ComputerSessionStream,
@@ -83,6 +84,7 @@ export {
   type ComputerSystemConsoleStream,
   type PlacementMemory,
   type SessionOpen,
+  type SessionOpenOptions,
   type SessionOutput,
   type WorkerPort,
 } from "./computer-connection/connector.js";

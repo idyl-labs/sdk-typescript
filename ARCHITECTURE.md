@@ -343,6 +343,23 @@ on the same way: its output fails with the session's ending or a
 `TimeoutError`. A session whose open was given up on, for any cause, is no
 longer renewed and is cancelled once its create has answered.
 
+An exec or a shell may wait until the Computer's machine has finished
+starting its services (`waitUntilReady`). Its stream asks for
+`wait-until-ready` after the features its mode takes, and an open without
+the option sends the bytes it always sent. The Computer's session agent
+holds such a session for at most 20 s before it asks the machine to start
+it; a machine still not ready is answered `machine_not_ready`, and nothing
+has run. The open resolves only once the endpoint has answered its
+stream, with no 30 s limit on that answer. After `machine_not_ready` the
+session is cancelled, as one refused before it started, and a new one is
+opened at once, with a new create and a new request ID. No attempt starts
+more than 120 s after the first began, an agent that answered in less than
+1 s is not asked again, and the open's `signal` bounds the whole wait. When
+the wait stops, the open resolves with the last attempt's stream, whose
+output carries its `machine_not_ready`. An agent older than the option
+answers `unsupported`, which rejects the open with
+`ComputerWaitUntilReadyUnsupportedError`; the open is never sent again.
+
 A stream speaks `workload-session/json-v2` (`frames.ts`): each frame a
 big-endian 32-bit length and that many bytes of JSON, at most 64 KiB, with
 stdin, stdout and stderr data at most 32 KiB a frame. The client writes

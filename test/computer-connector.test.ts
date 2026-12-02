@@ -41,6 +41,7 @@ import {
   ComputerEndpointUnavailableError,
   ComputerNoDesktopError,
   ComputerSessionEndedError,
+  ComputerWaitUntilReadyUnsupportedError,
 } from "../src/index.js";
 import type { FolderListing } from "../src/computer-connection/files.js";
 import { computerEndpointApi } from "../src/services/computer-endpoint-sessions.js";
@@ -156,6 +157,12 @@ class FakeWorker implements WorkerPort {
    * open unanswered.
    */
   answerOpen: unknown = { type: "opened", session: "s-1" };
+  /**
+   * The answers of the next opens, in order, each sent `afterMs` after its
+   * open, or at once; an open after the list is answered with
+   * `answerOpen`.
+   */
+  readonly answers: { frame: unknown; afterMs?: number }[] = [];
   /** Raw bytes the endpoint sends right after its answer to an open. */
   afterOpened: Uint8Array | undefined;
   /**
@@ -367,19 +374,26 @@ class FakeWorker implements WorkerPort {
           if (sent.mode === "system-console" || sent.mode === "desktop") {
             this.raw.set(m.stream, []);
           }
-          if (this.answerOpen === undefined) return;
-          const answer = frame(this.answerOpen);
+          const queued = this.answers.shift();
+          const answered =
+            queued === undefined ? this.answerOpen : queued.frame;
+          if (answered === undefined) return;
+          const answer = frame(answered);
           const after = this.afterOpened ?? new Uint8Array(0);
           const bytes = new Uint8Array(answer.length + after.length);
           bytes.set(answer);
           bytes.set(after, answer.length);
-          this.#emit({
-            type: "data",
-            dock: m.dock,
-            computer: m.computer,
-            stream: m.stream,
-            bytes,
-          });
+          const send = (): void => {
+            this.#emit({
+              type: "data",
+              dock: m.dock,
+              computer: m.computer,
+              stream: m.stream,
+              bytes,
+            });
+          };
+          if (queued?.afterMs === undefined) send();
+          else setTimeout(send, queued.afterMs);
         } else if (sent.type === "stdin" && this.echo) {
           this.#emit({
             type: "data",
@@ -451,6 +465,8 @@ async function harness(
     known?: { epoch: number; sequence: number };
     failTrustOnce?: boolean;
     refuseCreate?: Error;
+    /** Refuses only the nth create, counted from 1, with this error. */
+    refuseCreateAt?: { readonly n: number; readonly error: Error };
     renewals?: string[][];
     renew?: ConnectorApi["renewSessions"];
     /** Records each cancel as [computer, session]. */
@@ -501,6 +517,9 @@ async function harness(
       h.creates.push(request);
       if (options.refuseCreate !== undefined) {
         return Promise.reject(options.refuseCreate);
+      }
+      if (options.refuseCreateAt?.n === h.creates.length) {
+        return Promise.reject(options.refuseCreateAt.error);
       }
       const answer = (options.answer ?? ((s) => s))(served(request));
       if (!options.holdCreate) return Promise.resolve(answer);
@@ -3011,5 +3030,361 @@ describe("desktop", () => {
     );
     expect(creates).toEqual([]);
     connector.close();
+  });
+});
+
+describe("an open that waits until the machine is ready", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const NOT_READY = {
+    type: "error",
+    code: "machine_not_ready",
+    message: "the machine's services had not finished starting",
+  } as const;
+  const EXEC = {
+    mode: "exec",
+    command: ["systemctl", "status"],
+    waitUntilReady: true,
+  } as const;
+
+  /**
+   * A harness whose creates each answer a session of their own, numbered
+   * from 1, and whose cancels are recorded.
+   */
+  async function waiting(
+    options: Parameters<typeof harness>[0] = {},
+  ): Promise<Harness & { readonly cancels: string[][] }> {
+    const cancels: string[][] = [];
+    let created = 0;
+    const h = await harness({
+      cancels,
+      answer: (session) => ({
+        ...session,
+        id: `01954e20-7540-7ec4-93ec-14f783e6ac${String(++created).padStart(2, "0")}` as ServedSession["id"],
+      }),
+      ...options,
+    });
+    await h.connector.ready();
+    return { ...h, cancels };
+  }
+
+  /** The session ID the nth create answered, counted from 1. */
+  function sessionId(n: number): string {
+    return `01954e20-7540-7ec4-93ec-14f783e6ac${String(n).padStart(2, "0")}`;
+  }
+
+  /** The open frames the endpoint was sent, in order. */
+  function opens(
+    worker: FakeWorker,
+  ): { requestID: string; features?: string[] }[] {
+    return [...worker.sent.values()]
+      .flat()
+      .filter((f) => (f as { type: string }).type === "open") as {
+      requestID: string;
+      features?: string[];
+    }[];
+  }
+
+  // Contract: an exec or a shell that waits asks for wait-until-ready
+  // after the features its mode takes; any other mode is refused before
+  // anything is sent, as is a value that is not a boolean.
+  it("asks for the feature on an exec and a shell, and on no other mode", async () => {
+    const h = await waiting();
+    await h.connector.open(COMPUTER, EXEC);
+    await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+      waitUntilReady: true,
+    });
+    expect(opens(h.worker).map((o) => o.features)).toEqual([
+      ["save-result", "wait-until-ready"],
+      ["wait-until-ready"],
+    ]);
+    const sent = h.worker.requests.length;
+    await expect(
+      h.connector.open(COMPUTER, {
+        mode: "files",
+        waitUntilReady: true,
+      } as unknown as SessionOpen),
+    ).rejects.toThrow(
+      new TypeError("only an exec or a shell takes waitUntilReady"),
+    );
+    await expect(
+      h.connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+        waitUntilReady: "yes",
+      } as unknown as SessionOpen),
+    ).rejects.toThrow(new TypeError("waitUntilReady must be a boolean"));
+    expect(
+      h.worker.requests.slice(sent).filter((r) => r.type === "write"),
+    ).toEqual([]);
+    expect(h.creates).toHaveLength(2);
+    h.connector.close();
+  });
+
+  // Contract: an open without the option sends exactly the bytes it sent
+  // before the option existed.
+  it("leaves an open without the option byte for byte as it was", async () => {
+    const h = await waiting();
+    await h.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["echo", "READY"],
+    });
+    await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+      waitUntilReady: false,
+    });
+    const writes = h.worker.requests.filter((r) => r.type === "write") as {
+      bytes: Uint8Array;
+    }[];
+    const texts = writes.map((w) =>
+      new TextDecoder().decode(w.bytes.subarray(4)),
+    );
+    const [exec, shell] = opens(h.worker);
+    expect(texts).toEqual([
+      `{"type":"open","profile":"workload-session/json-v2","requestID":"${String(exec?.requestID)}","mode":"exec","command":["echo","READY"],"tty":false,"features":["save-result"]}`,
+      `{"type":"open","profile":"workload-session/json-v2","requestID":"${String(shell?.requestID)}","mode":"shell","tty":true,"size":{"cols":80,"rows":24},"term":"xterm"}`,
+    ]);
+    h.connector.close();
+  });
+
+  // Contract: a machine that is ready at once takes one session, which is
+  // kept, and the stream's output still begins with its opened.
+  it("takes one session when the machine is ready at once", async () => {
+    const h = await waiting();
+    const session = await h.connector.open(COMPUTER, EXEC);
+    expect(await first(session.output, 1)).toEqual([
+      { type: "opened", session: "s-1" },
+    ]);
+    expect(h.creates).toHaveLength(1);
+    expect(h.cancels).toEqual([]);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: each machine_not_ready is followed at once by a whole new
+  // session, with a new create and a new request ID; each refused session
+  // is cancelled, and the stream returned is the attempt that opened.
+  it("opens again until the machine is ready", async () => {
+    const h = await waiting();
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    h.worker.answers.push(
+      { frame: NOT_READY, afterMs: 20_000 },
+      { frame: NOT_READY, afterMs: 20_000 },
+      { frame: { type: "opened", session: "s-3" }, afterMs: 5_000 },
+    );
+    const opening = h.connector.open(COMPUTER, EXEC);
+    await vi.advanceTimersByTimeAsync(45_000);
+    const session = await opening;
+    expect(await first(session.output, 1)).toEqual([
+      { type: "opened", session: "s-3" },
+    ]);
+    const sent = opens(h.worker);
+    expect(sent).toHaveLength(3);
+    expect(new Set(sent.map((o) => o.requestID)).size).toBe(3);
+    expect(h.creates.map((c) => c.idempotencyKey)).toEqual(
+      sent.map((o) => o.requestID),
+    );
+    for (const open of sent) {
+      expect(open.features).toEqual(["save-result", "wait-until-ready"]);
+    }
+    await vi.waitFor(() => {
+      expect(h.cancels).toEqual([
+        [COMPUTER, sessionId(1)],
+        [COMPUTER, sessionId(2)],
+      ]);
+    });
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: an open whose machine is never ready stops once 120 s have
+  // passed since the first attempt began: with the agent holding each for
+  // 20 s, the sixth attempt is the last. Every session is cancelled, and the
+  // stream returned carries the last machine_not_ready; an exec run on it
+  // fails with that code.
+  it("stops 120 s after the first attempt began", async () => {
+    const h = await waiting();
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    for (let i = 0; i < 10; i++) {
+      h.worker.answers.push({ frame: NOT_READY, afterMs: 20_000 });
+    }
+    const opening = h.connector.open(COMPUTER, EXEC);
+    await vi.advanceTimersByTimeAsync(200_000);
+    const session = await opening;
+    expect(await first(session.output, 1)).toEqual([NOT_READY]);
+    expect(h.creates).toHaveLength(6);
+    await vi.waitFor(() => {
+      expect(h.cancels).toEqual(
+        [1, 2, 3, 4, 5, 6].map((n) => [COMPUTER, sessionId(n)]),
+      );
+    });
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: the caller's signal bounds the whole wait. Aborted between
+  // attempts, it ends the open with its reason and no further session is
+  // created; the refused session is cancelled.
+  it("stops when the caller's signal aborts between attempts", async () => {
+    const controller = new AbortController();
+    const reason = new Error("the caller left");
+    const h = await waiting();
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    h.worker.answers.push(
+      { frame: NOT_READY, afterMs: 20_000 },
+      { frame: { type: "opened", session: "s-2" }, afterMs: 1_000 },
+    );
+    const opening = refusal(
+      h.connector.open(COMPUTER, EXEC, { signal: controller.signal }),
+    );
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(h.creates).toHaveLength(1);
+    // The refusal arrives, and the signal aborts before the next attempt
+    // would begin.
+    vi.advanceTimersByTime(1);
+    controller.abort(reason);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await opening).toBe(reason);
+    expect(h.creates).toHaveLength(1);
+    expect(h.cancels).toEqual([[COMPUTER, sessionId(1)]]);
+    h.connector.close();
+  });
+
+  // Contract: a signal that has already aborted sends nothing.
+  it("sends nothing when the signal has already aborted", async () => {
+    const h = await waiting();
+    const reason = new Error("gone");
+    const sent = h.worker.requests.length;
+    expect(
+      await refusal(
+        h.connector.open(COMPUTER, EXEC, { signal: AbortSignal.abort(reason) }),
+      ),
+    ).toBe(reason);
+    expect(h.creates).toEqual([]);
+    expect(
+      h.worker.requests.slice(sent).filter((r) => r.type === "write"),
+    ).toEqual([]);
+    h.connector.close();
+  });
+
+  // Contract: an agent older than the option answers unsupported. The open
+  // rejects with ComputerWaitUntilReadyUnsupportedError, the session is
+  // cancelled, and the open is never sent again, with or without the wait.
+  // An unsupported answer to an open that does not wait stays the frame it
+  // is.
+  it("is not sent again to an agent older than the option", async () => {
+    const h = await waiting();
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    const unsupported = {
+      type: "error",
+      code: "unsupported",
+      message: 'feature "wait-until-ready" is not one this profile has',
+    };
+    h.worker.answers.push({ frame: unsupported, afterMs: 5_000 });
+    const opening = refusal(h.connector.open(COMPUTER, EXEC));
+    await vi.advanceTimersByTimeAsync(60_000);
+    const error = await opening;
+    expect(error).toBeInstanceOf(ComputerWaitUntilReadyUnsupportedError);
+    expect(String(error)).not.toContain("profile");
+    expect(opens(h.worker)).toHaveLength(1);
+    expect(opens(h.worker)[0]?.features).toEqual([
+      "save-result",
+      "wait-until-ready",
+    ]);
+    expect(h.cancels).toEqual([[COMPUTER, sessionId(1)]]);
+    vi.useRealTimers();
+
+    h.worker.answerOpen = unsupported;
+    const plain = await h.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["true"],
+    });
+    expect(await first(plain.output, 1)).toEqual([unsupported]);
+    h.connector.close();
+  });
+
+  // Contract: a create refused on a later attempt ends the open with that
+  // refusal at once, as it ends an open that does not wait; it is not asked
+  // again, and only the earlier session, which the endpoint refused, is
+  // cancelled.
+  it("ends with a create refused on a later attempt", async () => {
+    const refused = new ApiError({
+      status: 429,
+      message: "",
+      code: "ERROR_CODE_SESSION_BUDGET_EXCEEDED",
+    });
+    const h = await waiting({ refuseCreateAt: { n: 2, error: refused } });
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    h.worker.answers.push({ frame: NOT_READY, afterMs: 20_000 });
+    // The refusal rejects the open, or, once the stream was sent to the
+    // place the first attempt learned, fails the stream's output.
+    const opening = h.connector.open(COMPUTER, EXEC).then(
+      (session) => refusal(first(session.output, 1)),
+      (e: unknown) => e,
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await opening).toBe(refused);
+    expect(h.creates).toHaveLength(2);
+    expect(h.cancels).toEqual([[COMPUTER, sessionId(1)]]);
+    h.connector.close();
+  });
+
+  // Contract: an agent that answers machine_not_ready without holding the
+  // session for a second is not asked again: the open resolves with that
+  // answer after one session.
+  it("does not open again when the agent did not hold the session", async () => {
+    const h = await waiting();
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    h.worker.answers.push(
+      { frame: NOT_READY, afterMs: 999 },
+      { frame: { type: "opened", session: "s-2" } },
+    );
+    const opening = h.connector.open(COMPUTER, EXEC);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const session = await opening;
+    expect(await first(session.output, 1)).toEqual([NOT_READY]);
+    expect(h.creates).toHaveLength(1);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: an open that waits sets no 30 s limit on the endpoint's
+  // answer: an agent that answers after 45 s still opens the session.
+  it("waits past 30 s for the endpoint's answer", async () => {
+    const h = await waiting();
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    h.worker.answers.push({
+      frame: { type: "opened", session: "s-1" },
+      afterMs: 45_000,
+    });
+    const opening = h.connector.open(COMPUTER, EXEC);
+    await vi.advanceTimersByTimeAsync(45_000);
+    const session = await opening;
+    expect(await first(session.output, 1)).toEqual([
+      { type: "opened", session: "s-1" },
+    ]);
+    expect(h.worker.requests.some((r) => r.type === "finish")).toBe(false);
+    expect(h.cancels).toEqual([]);
+    session.close();
+    h.connector.close();
   });
 });
