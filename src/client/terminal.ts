@@ -25,6 +25,15 @@ export interface TerminalOptions extends CallOptions {
    * shell when absent.
    */
   readonly shell?: string;
+  /**
+   * Opens the shell only once the Computer's machine has finished starting
+   * its services, as {@link SessionOpen.waitUntilReady} describes; `signal`
+   * bounds that wait too. A secure container is ready at once. `false` or
+   * absent opens the shell without that wait. A wait that runs out
+   * resolves with a terminal whose `output` carries the error frame
+   * `machine_not_ready`: no shell started.
+   */
+  readonly waitUntilReady?: boolean;
 }
 
 /**
@@ -47,6 +56,7 @@ export async function openTerminal(
         size: options.size ?? DEFAULT_SIZE,
         term: options.term ?? DEFAULT_TERM,
         ...(options.shell === undefined ? {} : { shell: options.shell }),
+        ...(options.waitUntilReady === true ? { waitUntilReady: true } : {}),
       },
       options.signal,
     );

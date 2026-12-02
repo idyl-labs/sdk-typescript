@@ -126,6 +126,29 @@ describe("client frames", () => {
           features: ["raw-after-opened"],
         },
       ],
+      [
+        "open-exec-wait-until-ready",
+        {
+          type: "open",
+          requestID: "req-11",
+          mode: "exec",
+          command: ["systemctl", "status"],
+          tty: false,
+          features: ["reattach", "save-result", "wait-until-ready"],
+        },
+      ],
+      [
+        "open-shell-wait-until-ready",
+        {
+          type: "open",
+          requestID: "req-12",
+          mode: "shell",
+          tty: true,
+          size: { cols: 80, rows: 24 },
+          term: "xterm",
+          features: ["reattach", "wait-until-ready"],
+        },
+      ],
     ];
     for (const [name, frame] of cases) {
       expect(frameJson(frame), name).toBe(g(name));
@@ -205,6 +228,16 @@ describe("endpoint frames", () => {
       type: "error",
       code: "not_granted",
       message: "no grant was installed for the request",
+    });
+    expect(readFrame(g("error-machine-not-ready"))).toEqual({
+      type: "error",
+      code: "machine_not_ready",
+      message: "the machine's services had not finished starting",
+    });
+    expect(readFrame(g("error-unsupported-feature"))).toEqual({
+      type: "error",
+      code: "unsupported",
+      message: 'feature "wait-until-ready" is not one this profile has',
     });
     expect(readFrame(g("listing"))).toEqual({
       type: "listing",

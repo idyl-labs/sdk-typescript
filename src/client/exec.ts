@@ -37,6 +37,15 @@ export interface ExecOptions extends CallOptions {
    * with the signal's reason.
    */
   readonly signal?: AbortSignal;
+  /**
+   * Starts the command only once the Computer's machine has finished
+   * starting its services, as {@link SessionOpen.waitUntilReady} describes;
+   * `signal` bounds that wait too. A secure container is ready at once.
+   * `false` or absent starts the command without that wait. A wait that
+   * runs out rejects with a {@link CommandSessionError} whose `code` is
+   * `machine_not_ready`: nothing ran.
+   */
+  readonly waitUntilReady?: boolean;
 }
 
 /** What became of the files a command wrote. */
@@ -116,7 +125,9 @@ type SaveRead = (
 
 /**
  * Opens a session on `computer`. A session that opens only after `signal`
- * aborted is closed, since the caller has already left.
+ * aborted is closed, since the caller has already left. An open that waits
+ * until the Computer's machine is ready is given `signal` too, so it opens
+ * no further session once `signal` aborts.
  */
 export async function openSession(
   connector: ComputerConnector,
@@ -125,7 +136,10 @@ export async function openSession(
   signal: AbortSignal | undefined,
 ): Promise<ComputerSessionStream> {
   signal?.throwIfAborted();
-  const opening = connector.open(computer, open);
+  const opening =
+    open.waitUntilReady === true && signal !== undefined
+      ? connector.open(computer, open, { signal })
+      : connector.open(computer, open);
   return await bounded(opening, signal).catch((error: unknown) => {
     opening.then(
       (late) => {
