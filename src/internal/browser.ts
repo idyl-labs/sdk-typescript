@@ -2,9 +2,11 @@
 
 /*
  * What the SDK knows about the runtime it is loaded in, from the global
- * object alone. It answers two questions, and it is the only place either
- * is asked: whether the runtime is a browser document, which decides who
- * owns the `User-Agent` header, and whether its `fetch` takes a cache mode.
+ * object alone. It answers three questions, and it is the only place any
+ * of them is asked: whether the runtime is a browser document, which
+ * decides who owns the `User-Agent` header; whether its `fetch` takes a
+ * cache mode; and whether it is Node.js, which decides how requests reach
+ * an origin when no `fetch` was given.
  */
 
 /** The globals a browser document defines and every other runtime lacks. */
@@ -49,6 +51,20 @@ export function supportsCacheMode(scope: object = globalThis): boolean {
   if (typeof request !== "function") return false;
   const prototype: unknown = request.prototype;
   return isObject(prototype) && "cache" in prototype;
+}
+
+/**
+ * Reports whether `scope`, the global object by default, is Node.js: its
+ * `navigator.userAgent` begins `Node.js/`, as it does in every Node.js
+ * version this package supports. Bun, Deno, browsers and Workers-class
+ * runtimes name themselves otherwise, so each of them answers `false`.
+ */
+export function isNodeJs(scope: object = globalThis): boolean {
+  const { navigator } = scope as {
+    readonly navigator?: { readonly userAgent?: unknown };
+  };
+  const agent: unknown = isObject(navigator) ? navigator.userAgent : undefined;
+  return typeof agent === "string" && agent.startsWith("Node.js/");
 }
 
 function isObject(value: unknown): value is object {

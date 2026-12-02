@@ -200,6 +200,16 @@ export const RULES = [
       ) {
         return true;
       }
+      // `"Agent"`, a double-quoted literal alone, is the name of the class
+      // of Node.js's default `fetch` dispatcher, which code compares a
+      // dispatcher's class name with; prose names the product unquoted.
+      if (
+        match[0] === "Agent" &&
+        match.input[match.index - 1] === '"' &&
+        match.input[match.index + match[0].length] === '"'
+      ) {
+        return true;
+      }
       // `Node 22` is the Node.js runtime at a version, not a product, also
       // when a reflowed message breaks the line between the two.
       return (

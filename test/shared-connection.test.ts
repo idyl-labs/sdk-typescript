@@ -1,0 +1,773 @@
+// Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
+
+import { EventEmitter, once } from "node:events";
+import { constants } from "node:http2";
+import {
+  createServer as createNetServer,
+  type AddressInfo,
+  type Socket,
+} from "node:net";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { TransportError } from "../src/errors.js";
+import { isNodeJs } from "../src/internal/browser.js";
+import { defaultFetch } from "../src/internal/default-fetch.js";
+import {
+  environmentProxy,
+  installedDispatcher,
+  sharedConnectionFetch,
+  type NodeHost,
+} from "../src/internal/shared-connection.js";
+import {
+  MAX_SUCCESS_BODY_BYTES,
+  Transport,
+} from "../src/internal/transport.js";
+import {
+  testCertificates,
+  type TestCertificates,
+} from "./fakes/certificate.js";
+import { testCredential } from "./fakes/keys.js";
+import {
+  Http1Origin,
+  Http2Origin,
+  type ReceivedStream,
+} from "./fakes/http2-origin.js";
+
+let certificates: TestCertificates;
+const closing: { close(): Promise<void> }[] = [];
+
+beforeAll(() => {
+  certificates = testCertificates();
+});
+
+afterEach(async () => {
+  for (const origin of closing.splice(0)) await origin.close();
+});
+
+/** A process with no proxy settings, whatever the test runner's are. */
+function host(env: Readonly<Record<string, string>> = {}): NodeHost {
+  return {
+    getBuiltinModule: (id: string): unknown => process.getBuiltinModule(id),
+    env,
+    execArgv: [],
+  };
+}
+
+/** A stand-in for the runtime's `fetch` that records what it is given. */
+function runtime(): {
+  readonly calls: string[];
+  readonly fetch: typeof globalThis.fetch;
+} {
+  const calls: string[] = [];
+  return {
+    calls,
+    fetch: (input) => {
+      calls.push(input instanceof Request ? input.url : String(input));
+      return Promise.resolve(new Response("runtime"));
+    },
+  };
+}
+
+/**
+ * A shared-connection fetch that trusts the test authority, called as the
+ * transport calls it, with `redirect: "manual"`.
+ */
+function shared(
+  runtimeFetch: typeof globalThis.fetch = runtime().fetch,
+  env?: Readonly<Record<string, string>>,
+): typeof globalThis.fetch {
+  const send = sharedConnectionFetch(runtimeFetch, {
+    host: host(env),
+    tls: { ca: certificates.ca },
+  });
+  return async (input, init) =>
+    await send(input, { redirect: "manual", ...init });
+}
+
+async function http2Origin(
+  options: Parameters<typeof Http2Origin.start>[1] = {},
+): Promise<Http2Origin> {
+  const origin = await Http2Origin.start(certificates, options);
+  closing.push(origin);
+  return origin;
+}
+
+/** Resolves once `count` streams have arrived at `origin`. */
+async function arrived(origin: Http2Origin, count: number): Promise<void> {
+  await until(() => origin.streams.length >= count, `${String(count)} streams`);
+}
+
+/** Resolves once `condition` holds; fails, naming `what`, after 3 s. */
+async function until(condition: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`no ${what} within 3 s`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/** Lets the events of a stream that has ended, its close among them, run. */
+async function settled(): Promise<void> {
+  for (let turn = 0; turn < 3; turn += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+describe("the default fetch", () => {
+  // Contract: Node.js is recognised by its navigator, and no other runtime
+  // is taken for Node.js.
+  it("recognises Node.js", () => {
+    expect(isNodeJs()).toBe(true);
+    expect(isNodeJs({ navigator: { userAgent: "Bun/1.2.0" } })).toBe(false);
+    expect(isNodeJs({ navigator: { userAgent: "Cloudflare-Workers" } })).toBe(
+      false,
+    );
+    expect(isNodeJs({})).toBe(false);
+  });
+
+  // Contract: in Node.js the default is the shared-connection fetch;
+  // elsewhere it is the runtime's own; with no runtime fetch there is none.
+  it("is chosen by runtime", () => {
+    const own = runtime().fetch;
+    const node = defaultFetch();
+    expect(typeof node).toBe("function");
+    expect(node).not.toBe(globalThis.fetch);
+    expect(
+      defaultFetch({ fetch: own, navigator: { userAgent: "Deno/2.0.0" } }),
+    ).toBe(own);
+    expect(
+      defaultFetch({ navigator: { userAgent: "Node.js/22" }, process }),
+    ).toBeUndefined();
+  });
+});
+
+describe("the default fetch's module", () => {
+  // Contract: in Node.js the shared-connection module is loaded by the
+  // first request, once for every request made while it loads, and then
+  // carries them: here, two requests make one connection attempt, and
+  // neither reaches the runtime's fetch.
+  it("is loaded by the first request and shared", async () => {
+    const connects: unknown[] = [];
+    const tls = {
+      connect: (options: unknown) => {
+        connects.push(options);
+        const socket = Object.assign(new EventEmitter(), {
+          destroy: () => undefined,
+        });
+        queueMicrotask(() => socket.emit("error", new Error("refused")));
+        return socket;
+      },
+    };
+    const fallback = runtime();
+    const send = defaultFetch({
+      fetch: fallback.fetch,
+      navigator: { userAgent: "Node.js/22" },
+      process: {
+        getBuiltinModule: (id: string) => (id === "node:tls" ? tls : {}),
+        env: {},
+        execArgv: [],
+      },
+    });
+    if (send === undefined) throw new Error("no default fetch in Node.js");
+    const failures = await Promise.all(
+      ["/one", "/two"].map((path) =>
+        send(`https://origin.example.test${path}`, {
+          redirect: "manual",
+        }).catch((error: unknown) => error),
+      ),
+    );
+    for (const failure of failures) {
+      expect(failure).toBeInstanceOf(TypeError);
+      expect((failure as TypeError).message).toBe("fetch failed");
+    }
+    expect(connects).toHaveLength(1);
+    expect(fallback.calls).toEqual([]);
+  });
+});
+
+describe("one connection an origin", () => {
+  // Contract: concurrent requests to one origin travel as streams of one
+  // connection, made once, and the runtime's fetch is never called.
+  it("carries 100 concurrent requests as 100 streams of one connection", async () => {
+    const origin = await http2Origin();
+    const fallback = runtime();
+    const send = shared(fallback.fetch);
+    const responses = await Promise.all(
+      Array.from({ length: 100 }, (_, index) =>
+        send(`${origin.url}/item/${String(index)}`),
+      ),
+    );
+    expect(responses.map((response) => response.status)).toEqual(
+      Array.from({ length: 100 }, () => 200),
+    );
+    expect(await responses[42]?.text()).toBe("/item/42");
+    expect(origin.sessions).toHaveLength(1);
+    expect(origin.streams).toHaveLength(100);
+    expect(fallback.calls).toEqual([]);
+  });
+
+  // Contract: the peer's limit on concurrent streams is honoured once the
+  // peer states it, requests beyond it wait in the order they were made,
+  // and no second connection is opened. A stream the peer refused before
+  // its limit was known is sent again.
+  it("honours a limit of 10 streams and keeps the order of sending", async () => {
+    const answered: string[] = [];
+    const origin = await http2Origin({
+      maxConcurrentStreams: 10,
+      handler: ({ stream, path }) => {
+        setImmediate(() => {
+          if (stream.closed) return;
+          answered.push(path);
+          stream.respond({ ":status": 200 });
+          stream.end();
+        });
+      },
+    });
+    const send = shared();
+    const responses = await Promise.all(
+      Array.from({ length: 100 }, (_, index) =>
+        send(`${origin.url}/${String(index)}`),
+      ),
+    );
+    expect(responses.every((response) => response.status === 200)).toBe(true);
+    expect(answered).toEqual(
+      Array.from({ length: 100 }, (_, index) => `/${String(index)}`),
+    );
+    expect(origin.maxOpen).toBeLessThanOrEqual(10);
+    expect(origin.sessions).toHaveLength(1);
+  });
+
+  // Contract: an origin whose handshake selects HTTP/1.1 is reached through
+  // the runtime's fetch from then on; its one handshake is never repeated
+  // and no request is sent on that connection.
+  it("falls back to the runtime's fetch for an HTTP/1.1 origin, for good", async () => {
+    const origin = await Http1Origin.start(certificates);
+    closing.push(origin);
+    const fallback = runtime();
+    const send = shared(fallback.fetch);
+    const first = await Promise.all([
+      send(`${origin.url}/a`),
+      send(`${origin.url}/b`),
+    ]);
+    const later = await send(`${origin.url}/c`);
+    expect([...first, later].map((response) => response.status)).toEqual([
+      200, 200, 200,
+    ]);
+    expect(fallback.calls).toEqual([
+      `${origin.url}/a`,
+      `${origin.url}/b`,
+      `${origin.url}/c`,
+    ]);
+    expect(origin.connections).toBe(1);
+    expect(origin.requests).toBe(0);
+  });
+
+  // Contract: after a GOAWAY, the requests above its last stream are sent
+  // again once, on a new connection; the requests the peer processed and
+  // then reset fail as a failed fetch does.
+  it("sends again only what a GOAWAY says was not processed", async () => {
+    const held: ReceivedStream[] = [];
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.session === 0) {
+          held.push(received);
+          return;
+        }
+        received.stream.respond({ ":status": 200 });
+        received.stream.end(received.path);
+      },
+    });
+    const send = shared();
+    const outcomes = Array.from({ length: 100 }, (_, index) =>
+      send(`${origin.url}/${String(index)}`).then(
+        (response) => response.status,
+        (error: unknown) => error,
+      ),
+    );
+    await arrived(origin, 100);
+    const last = held[49]?.stream.id ?? 0;
+    origin.sessions[0]?.goaway(constants.NGHTTP2_NO_ERROR, last);
+    for (const { stream } of held) {
+      if ((stream.id ?? 0) <= last) {
+        stream.close(constants.NGHTTP2_INTERNAL_ERROR);
+      }
+    }
+    const results = await Promise.all(outcomes);
+    const failed = results.slice(0, 50);
+    for (const result of failed) {
+      expect(result).toBeInstanceOf(TypeError);
+      expect((result as TypeError).message).toBe("fetch failed");
+    }
+    expect(results.slice(50)).toEqual(Array.from({ length: 50 }, () => 200));
+    expect(origin.sessions).toHaveLength(2);
+    const resent = origin.streams
+      .filter((received) => received.session === 1)
+      .map((received) => received.path);
+    expect(resent).toEqual(
+      Array.from({ length: 50 }, (_, index) => `/${String(index + 50)}`),
+    );
+  });
+
+  // Contract: a connection with no open stream, idle for longer than 4 s,
+  // is ended by the next request, which makes a new one; one idle for
+  // less carries the request; a connection never idle is never replaced,
+  // whatever the time.
+  it("replaces a connection idle past the bound, and only that", async () => {
+    const origin = await http2Origin();
+    let now = 1_000;
+    const plain = sharedConnectionFetch(runtime().fetch, {
+      host: host(),
+      tls: { ca: certificates.ca },
+      now: () => now,
+    });
+    const send = (path: string): Promise<Response> =>
+      plain(`${origin.url}${path}`, { redirect: "manual" });
+    await (await send("/first")).text();
+    await settled();
+    now += 3_999;
+    await (await send("/within")).text();
+    await settled();
+    expect(origin.sessions).toHaveLength(1);
+    now += 4_001;
+    await (await send("/past")).text();
+    await settled();
+    expect(origin.sessions).toHaveLength(2);
+    const held = send("/held");
+    const burst = Array.from({ length: 10 }, (_, index) => {
+      now += 1_000;
+      return send(`/burst/${String(index)}`);
+    });
+    await Promise.all([held, ...burst].map(async (r) => (await r).text()));
+    expect(origin.sessions).toHaveLength(2);
+  });
+
+  // Contract: when every request waiting for a connection being made is
+  // withdrawn, that connect is closed, and the next request starts a
+  // connect of its own rather than waiting on one that may hang.
+  it("closes a connect no request waits for", async () => {
+    const accepted: Socket[] = [];
+    const closed: Socket[] = [];
+    // Accepts TCP and never answers the TLS handshake.
+    const silent = createNetServer((socket) => {
+      accepted.push(socket);
+      // Read and drop what arrives, so the client's close is seen.
+      socket.resume();
+      socket.on("close", () => closed.push(socket));
+    });
+    silent.listen(0, "127.0.0.1");
+    await once(silent, "listening");
+    const { port } = silent.address() as AddressInfo;
+    try {
+      const send = shared();
+      const url = `https://127.0.0.1:${String(port)}/`;
+      const controllers = [new AbortController(), new AbortController()];
+      const waiting = controllers.map((controller) =>
+        send(url, { signal: controller.signal }).catch(
+          (error: unknown) => error,
+        ),
+      );
+      await until(() => accepted.length >= 1, "first connect");
+      const reason = new Error("caller stopped");
+      controllers[0]?.abort(reason);
+      expect(await waiting[0]).toBe(reason);
+      expect(closed).toHaveLength(0);
+      controllers[1]?.abort(reason);
+      expect(await waiting[1]).toBe(reason);
+      await until(() => closed.length >= 1, "closed connect");
+      const next = new AbortController();
+      const third = send(url, { signal: next.signal }).catch(
+        (error: unknown) => error,
+      );
+      await until(() => accepted.length >= 2, "second connect");
+      next.abort(reason);
+      expect(await third).toBe(reason);
+      expect(accepted).toHaveLength(2);
+    } finally {
+      for (const socket of accepted) socket.destroy();
+      silent.close();
+    }
+  });
+
+  // Contract: an abort ends its own stream alone and rejects with the
+  // signal's reason; the connection and its other streams carry on.
+  it("ends one stream on abort", async () => {
+    const held: ReceivedStream[] = [];
+    const origin = await http2Origin({
+      handler: (received) => {
+        held.push(received);
+      },
+    });
+    const send = shared();
+    const controller = new AbortController();
+    const reason = new Error("caller stopped");
+    const aborted = send(`${origin.url}/aborted`, {
+      signal: controller.signal,
+    }).catch((error: unknown) => error);
+    const others = [send(`${origin.url}/one`), send(`${origin.url}/two`)];
+    await arrived(origin, 3);
+    const target = held.find((received) => received.path === "/aborted");
+    if (target === undefined)
+      throw new Error("the aborted request never arrived");
+    const closed = new Promise((resolve) => {
+      target.stream.on("close", () => {
+        resolve(target.stream.rstCode);
+      });
+    });
+    controller.abort(reason);
+    expect(await aborted).toBe(reason);
+    expect(await closed).toBe(constants.NGHTTP2_CANCEL);
+    for (const received of held) {
+      if (received === target) continue;
+      received.stream.respond({ ":status": 200 });
+      received.stream.end();
+    }
+    const statuses = await Promise.all(
+      others.map(async (response) => (await response).status),
+    );
+    expect(statuses).toEqual([200, 200]);
+    expect(origin.sessions).toHaveLength(1);
+  });
+
+  // Contract: a body still being read is ended by an abort with the
+  // signal's reason, as a body from fetch is.
+  it("ends a body being read on abort", async () => {
+    const origin = await http2Origin({
+      handler: ({ stream }) => {
+        stream.respond({ ":status": 200 });
+        stream.write("partial");
+      },
+    });
+    const controller = new AbortController();
+    const response = await shared()(`${origin.url}/slow`, {
+      signal: controller.signal,
+    });
+    const reader = response.body?.getReader();
+    await reader?.read();
+    const reason = new Error("caller stopped");
+    controller.abort(reason);
+    await expect(reader?.read()).rejects.toBe(reason);
+  });
+});
+
+describe("the request and response, as fetch has them", () => {
+  // Contract: the headers the transport sets arrive as they were set, a
+  // string body arrives as its UTF-8 bytes with its length, and the
+  // response's headers read as Headers reads them.
+  it("carries headers and bodies unchanged", async () => {
+    const origin = await http2Origin({
+      handler: ({ stream }) => {
+        stream.respond({
+          ":status": 201,
+          "content-type": "application/json",
+          "x-request-id": "request-1",
+          "x-listed": ["first", "second"],
+        });
+        stream.end("{}");
+      },
+    });
+    const headers = new Headers({
+      accept: "application/json",
+      "content-type": "application/json",
+      "user-agent": "example-app/1.0",
+      "idyl-client": "idyl-sdk-typescript/0.0.0",
+      authorization: "DPoP example-token",
+      dpop: "example.proof.value",
+      "content-digest": "sha-256=:AAAA:",
+    });
+    const body = '{"name":"é"}';
+    const response = await shared()(`${origin.url}/v1/things?limit=1`, {
+      method: "post",
+      headers,
+      body,
+      redirect: "manual",
+    });
+    const received = origin.streams[0];
+    expect(received?.headers[":method"]).toBe("POST");
+    expect(received?.path).toBe("/v1/things?limit=1");
+    expect(received?.headers[":authority"]).toBe(new URL(origin.url).host);
+    for (const [name, value] of headers) {
+      expect(received?.headers[name]).toBe(value);
+    }
+    expect(received?.headers["content-length"]).toBe(
+      String(new TextEncoder().encode(body).byteLength),
+    );
+    expect(response.status).toBe(201);
+    expect(response.headers.get("x-request-id")).toBe("request-1");
+    expect(response.headers.get("x-listed")).toBe("first, second");
+    expect(await response.text()).toBe("{}");
+  });
+
+  // Contract: a redirect is handed back as it is and never followed; the
+  // transport then refuses the redirect.
+  it("returns a 3xx without following the redirect", async () => {
+    const origin = await http2Origin({
+      handler: ({ stream }) => {
+        stream.respond({ ":status": 302, location: "/elsewhere" });
+        stream.end();
+      },
+    });
+    const send = shared();
+    const response = await send(`${origin.url}/moved`, { redirect: "manual" });
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe("/elsewhere");
+    const error = await new Transport({ fetch: send })
+      .anonymousJson("GET", origin.url, "/moved")
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(TransportError);
+    expect((error as TransportError).code).toBe("redirect_refused");
+    expect(origin.streams.map((received) => received.path)).toEqual([
+      "/moved",
+      "/moved",
+    ]);
+  });
+
+  // Contract: the transport's body bound applies to a body this fetch
+  // delivers, whether declared or streamed.
+  it("is held to the body bound", async () => {
+    const origin = await http2Origin({
+      handler: ({ stream, path }) => {
+        if (path === "/declared") {
+          stream.respond({
+            ":status": 200,
+            "content-length": String(MAX_SUCCESS_BODY_BYTES + 1),
+          });
+          stream.write("{");
+          return;
+        }
+        stream.respond({ ":status": 200 });
+        stream.end(new Uint8Array(MAX_SUCCESS_BODY_BYTES + 1).fill(0x20));
+      },
+    });
+    const transport = new Transport({ fetch: shared() });
+    for (const path of ["/declared", "/streamed"]) {
+      const error = await transport
+        .anonymousJson("GET", origin.url, path)
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(TransportError);
+      expect((error as TransportError).code).toBe("response_too_large");
+    }
+  });
+
+  // Contract: a connection that cannot be made fails the request as a
+  // failed fetch does, and the transport reports it as a network error.
+  it("fails as fetch does when the origin cannot be reached", async () => {
+    const origin = await http2Origin();
+    const { url } = origin;
+    await origin.close();
+    closing.splice(0);
+    const error = await new Transport({ fetch: shared() })
+      .anonymousJson("GET", url, "/")
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(TransportError);
+    expect((error as TransportError).code).toBe("network_error");
+  });
+});
+
+describe("what keeps the runtime's fetch", () => {
+  // Contract: a caller's own fetch performs every request, and no
+  // connection of the SDK's is made.
+  it("leaves every request to a caller's fetch", async () => {
+    const origin = await http2Origin();
+    const caller = runtime();
+    const transport = new Transport({ fetch: caller.fetch });
+    await transport.anonymousJson("GET", origin.url, "/one").catch(() => 0);
+    await transport.anonymousJson("GET", origin.url, "/two").catch(() => 0);
+    expect(caller.calls).toEqual([`${origin.url}/one`, `${origin.url}/two`]);
+    expect(origin.sessions).toHaveLength(0);
+  });
+
+  // Contract: while Node.js is told to use a proxy from the environment,
+  // every request goes through the runtime's fetch, so none goes around
+  // the proxy.
+  it("leaves every request to the runtime's fetch under an environment proxy", async () => {
+    const origin = await http2Origin();
+    const fallback = runtime();
+    const send = shared(fallback.fetch, {
+      NODE_USE_ENV_PROXY: "1",
+      HTTPS_PROXY: "http://proxy.example.test:3128",
+    });
+    await send(`${origin.url}/one`);
+    expect(fallback.calls).toEqual([`${origin.url}/one`]);
+    expect(origin.sessions).toHaveLength(0);
+  });
+
+  // Contract: the proxy setting is read as Node.js reads the setting: the
+  // switch in the environment, on the command line or in NODE_OPTIONS,
+  // with a proxy named.
+  it("reads the environment proxy setting", () => {
+    const of = (
+      env: Readonly<Record<string, string>>,
+      execArgv: readonly string[] = [],
+    ): boolean =>
+      environmentProxy({ getBuiltinModule: () => undefined, env, execArgv });
+    const proxy = { https_proxy: "http://proxy.example.test:3128" };
+    expect(of({})).toBe(false);
+    expect(of(proxy)).toBe(false);
+    expect(of({ NODE_USE_ENV_PROXY: "1" })).toBe(false);
+    expect(of({ NODE_USE_ENV_PROXY: "0", ...proxy })).toBe(false);
+    expect(of({ NODE_USE_ENV_PROXY: "1", ...proxy })).toBe(true);
+    expect(
+      of({ HTTP_PROXY: "http://proxy.example.test:3128" }, ["--use-env-proxy"]),
+    ).toBe(true);
+    expect(
+      of({
+        NODE_OPTIONS: "--max-old-space-size=512 --use-env-proxy",
+        ...proxy,
+      }),
+    ).toBe(true);
+  });
+
+  // Contract: any dispatcher the application installed for Node.js's
+  // fetch keeps every request on the runtime's fetch, whatever its class;
+  // none, or an instance of Node.js's default class, does not.
+  it("leaves every request to the runtime's fetch under an installed dispatcher", async () => {
+    const key = Symbol.for("undici.globalDispatcher.1");
+    class EnvHttpProxyAgent {
+      readonly role = "proxy";
+    }
+    class MockAgent {
+      readonly role = "mock";
+    }
+    class RetryingDispatcher {
+      readonly role = "retry";
+    }
+    // A class with the name of Node.js's default dispatcher class.
+    const Default = Object.defineProperty(
+      class {
+        readonly role = "default";
+      },
+      "name",
+      { value: "Agent" },
+    );
+    expect(installedDispatcher({})).toBe(false);
+    expect(installedDispatcher({ [key]: new Default() })).toBe(false);
+    expect(installedDispatcher({ [key]: new EnvHttpProxyAgent() })).toBe(true);
+    expect(installedDispatcher({ [key]: new MockAgent() })).toBe(true);
+    expect(installedDispatcher({ [key]: new RetryingDispatcher() })).toBe(true);
+    const origin = await http2Origin();
+    const fallback = runtime();
+    const send = shared(fallback.fetch);
+    const scope = globalThis as unknown as Record<symbol, unknown>;
+    const before = scope[key];
+    scope[key] = new RetryingDispatcher();
+    try {
+      await send(`${origin.url}/one`);
+    } finally {
+      scope[key] = before;
+    }
+    expect(fallback.calls).toEqual([`${origin.url}/one`]);
+    expect(origin.sessions).toHaveLength(0);
+  });
+
+  // Contract: a request whose init holds a member this path does not act
+  // on, with a value that changes what Node.js's fetch sends or returns,
+  // goes to the runtime's fetch; members that change nothing leave the
+  // request on the shared connection.
+  it("leaves requests with other fetch options to the runtime's fetch", async () => {
+    const origin = await http2Origin();
+    const fallback = runtime();
+    const send = sharedConnectionFetch(fallback.fetch, {
+      host: host(),
+      tls: { ca: certificates.ca },
+    });
+    const diverted: RequestInit[] = [
+      {},
+      { redirect: "follow" },
+      { redirect: "error" },
+      { redirect: "manual", cache: "no-store" },
+      { redirect: "manual", cache: "no-cache" },
+      { redirect: "manual", integrity: "sha256-AAAA" },
+      { redirect: "manual", keepalive: true },
+      { redirect: "manual", referrer: "https://referrer.example.test/" },
+      { redirect: "manual", mode: "no-cors" },
+      {
+        redirect: "manual",
+        method: "POST",
+        body: new ReadableStream<Uint8Array>(),
+      },
+      { redirect: "manual", dispatcher: {} } as RequestInit,
+    ];
+    for (const init of diverted) await send(`${origin.url}/diverted`, init);
+    expect(fallback.calls).toHaveLength(diverted.length);
+    expect(origin.sessions).toHaveLength(0);
+    const kept: RequestInit[] = [
+      { redirect: "manual" },
+      { redirect: "manual", cache: "default", mode: "cors" },
+      {
+        redirect: "manual",
+        credentials: "include",
+        priority: "high",
+        referrerPolicy: "no-referrer",
+        referrer: "about:client",
+        keepalive: false,
+        integrity: "",
+        window: null,
+      },
+    ];
+    for (const init of kept) {
+      expect((await send(`${origin.url}/kept`, init)).status).toBe(200);
+    }
+    expect(fallback.calls).toHaveLength(diverted.length);
+    expect(origin.streams).toHaveLength(kept.length);
+  });
+
+  // Contract: of the requests the transport makes, a JSON request and a
+  // streamed upload travel on the shared connection; a request that keeps
+  // out of the HTTP cache, as a Secret request does, goes to the runtime's
+  // fetch, which adds the cache headers that mode asks for.
+  it("carries the transport's requests, except those that bypass the cache", async () => {
+    const origin = await http2Origin({
+      handler: ({ stream }) => {
+        stream.respond({ ":status": 200, "content-type": "application/json" });
+        stream.end("{}");
+      },
+    });
+    const fallback = runtime();
+    const transport = new Transport({
+      credential: testCredential,
+      fetch: sharedConnectionFetch(fallback.fetch, {
+        host: host(),
+        tls: { ca: certificates.ca },
+      }),
+    });
+    await transport.json("POST", origin.url, "/v1/json", { body: { a: 1 } });
+    await transport.sendContent(
+      origin.url,
+      "/v1/upload",
+      "application/octet-stream",
+      new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          controller.enqueue(new Uint8Array([1, 2, 3]));
+          controller.close();
+        },
+      }),
+      undefined,
+    );
+    expect(origin.streams.map((received) => received.path)).toEqual([
+      "/v1/json",
+      "/v1/upload",
+    ]);
+    expect(fallback.calls).toEqual([]);
+    await transport
+      .json("GET", origin.url, "/v1/secret", { bypassCache: true })
+      .catch(() => undefined);
+    expect(fallback.calls).toEqual([`${origin.url}/v1/secret`]);
+  });
+
+  // Contract: an http: origin and a body a stream cannot carry as fetch
+  // would send it go to the runtime's fetch.
+  it("leaves http: origins and other bodies to the runtime's fetch", async () => {
+    const fallback = runtime();
+    const send = shared(fallback.fetch);
+    await send("http://127.0.0.1:9/plain");
+    await send("https://127.0.0.1:9/form", {
+      method: "POST",
+      body: new URLSearchParams({ a: "b" }),
+    });
+    await send("https://127.0.0.1:9/hop", { headers: { connection: "close" } });
+    expect(fallback.calls).toEqual([
+      "http://127.0.0.1:9/plain",
+      "https://127.0.0.1:9/form",
+      "https://127.0.0.1:9/hop",
+    ]);
+  });
+});

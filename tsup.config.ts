@@ -13,9 +13,17 @@ export default defineConfig([
     target: "es2022",
     sourcemap: true,
     // Each build cleans only its own outputs: the two run at once.
-    clean: ["index.*"],
+    clean: ["index.*", "shared-connection-*"],
     treeshake: true,
-    splitting: false,
+    // The Node.js default fetch, `internal/shared-connection`, is loaded by
+    // a dynamic import and emitted as a chunk of its own beside each
+    // build, so the client's module, which browsers load, carries only its
+    // loader. The chunk imports nothing the client imports, so it is the
+    // only chunk.
+    splitting: true,
+    esbuildOptions(options) {
+      options.chunkNames = "shared-connection-[hash]";
+    },
     minify: false,
   },
   // The Computer connection Worker, with its WebAssembly beside it. Built
