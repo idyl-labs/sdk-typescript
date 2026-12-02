@@ -24,7 +24,8 @@ import {
 import { FakeIndexedDb } from "./fakes/indexeddb.js";
 import { json } from "./fakes/control-plane.js";
 import { accountId, subnetSlug } from "./fakes/fetch-queue.js";
-import { FakeNetwork } from "./fakes/network.js";
+import { FakeNetwork, computerRecord } from "./fakes/network.js";
+import { handleStateOf, type Computer } from "../src/client/computer.js";
 import type {
   SessionTrustResponse,
   TrustKey,
@@ -36,7 +37,11 @@ import {
 } from "../src/api/computer-session.js";
 import { encodeBase64 } from "../src/resource/base64.js";
 import { FrameError } from "../src/computer-connection/frames.js";
-import { ApiError, ComputerNotAwakeError } from "../src/errors.js";
+import {
+  ApiError,
+  CommandSessionError,
+  ComputerNotAwakeError,
+} from "../src/errors.js";
 import {
   ComputerEndpointUnavailableError,
   ComputerNoDesktopError,
@@ -3367,6 +3372,135 @@ describe("an open that waits until the machine is ready", () => {
 
   // Contract: an open that waits sets no 30 s limit on the endpoint's
   // answer: an agent that answers after 45 s still opens the session.
+  /**
+   * A Computer handle whose sessions open on the harness's connector, read
+   * before time is faked.
+   */
+  async function handleOn(h: Harness): Promise<Computer> {
+    const network = new FakeNetwork((request) =>
+      request.url.pathname.endsWith("/api-dev")
+        ? json({ computer: computerRecord() })
+        : undefined,
+    );
+    const computer = await network.client().computers.get("api-dev");
+    handleStateOf(computer).state.connections.adopt(h.connector);
+    return computer;
+  }
+
+  // Contract: computer.exec() with waitUntilReady asks the open to wait. A
+  // wait that runs out rejects with a CommandSessionError whose code is
+  // machine_not_ready, after the sessions the bound allows, every one
+  // cancelled; an older agent rejects with
+  // ComputerWaitUntilReadyUnsupportedError after one session.
+  it("surfaces through computer.exec()", async () => {
+    const h = await waiting();
+    const computer = await handleOn(h);
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    for (let i = 0; i < 10; i++) {
+      h.worker.answers.push({ frame: NOT_READY, afterMs: 20_000 });
+    }
+    const running = refusal(
+      computer.exec(["systemctl", "status"], { waitUntilReady: true }),
+    );
+    await vi.advanceTimersByTimeAsync(200_000);
+    const ranOut = await running;
+    expect(ranOut).toBeInstanceOf(CommandSessionError);
+    expect((ranOut as CommandSessionError).code).toBe("machine_not_ready");
+    expect(h.creates).toHaveLength(6);
+    expect(opens(h.worker)[0]?.features).toEqual([
+      "save-result",
+      "wait-until-ready",
+    ]);
+    await vi.waitFor(() => {
+      expect(h.cancels).toHaveLength(6);
+    });
+
+    h.worker.answers.length = 0;
+    h.worker.answers.push({
+      frame: {
+        type: "error",
+        code: "unsupported",
+        message: 'feature "wait-until-ready" is not one this profile has',
+      },
+      afterMs: 5_000,
+    });
+    const older = refusal(
+      computer.exec(["systemctl", "status"], { waitUntilReady: true }),
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await older).toBeInstanceOf(ComputerWaitUntilReadyUnsupportedError);
+    expect(h.creates).toHaveLength(7);
+    h.connector.close();
+  });
+
+  // Contract: the signal of computer.exec() bounds the whole wait: once it
+  // aborts, the call rejects with its reason and no further session is
+  // created.
+  it("ends the wait of computer.exec() when its signal aborts", async () => {
+    const h = await waiting();
+    const computer = await handleOn(h);
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    for (let i = 0; i < 10; i++) {
+      h.worker.answers.push({ frame: NOT_READY, afterMs: 20_000 });
+    }
+    const controller = new AbortController();
+    const reason = new Error("the caller left");
+    const running = refusal(
+      computer.exec(["true"], {
+        waitUntilReady: true,
+        signal: controller.signal,
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.creates).toHaveLength(2);
+    controller.abort(reason);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(await running).toBe(reason);
+    expect(h.creates).toHaveLength(2);
+    expect(h.cancels).toContainEqual([COMPUTER, sessionId(1)]);
+    h.connector.close();
+  });
+
+  // Contract: computer.terminal() with waitUntilReady asks the open to
+  // wait. A wait that runs out resolves with a terminal whose output
+  // carries machine_not_ready; an older agent rejects with
+  // ComputerWaitUntilReadyUnsupportedError.
+  it("surfaces through computer.terminal()", async () => {
+    const h = await waiting();
+    const computer = await handleOn(h);
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    for (let i = 0; i < 10; i++) {
+      h.worker.answers.push({ frame: NOT_READY, afterMs: 20_000 });
+    }
+    const opening = computer.terminal({ waitUntilReady: true });
+    await vi.advanceTimersByTimeAsync(200_000);
+    const terminal = await opening;
+    expect(await first(terminal.output, 1)).toEqual([NOT_READY]);
+    expect(h.creates).toHaveLength(6);
+    expect(opens(h.worker)[0]?.features).toEqual(["wait-until-ready"]);
+    terminal.close();
+
+    h.worker.answers.length = 0;
+    h.worker.answers.push({
+      frame: {
+        type: "error",
+        code: "unsupported",
+        message: 'feature "wait-until-ready" is not one this profile has',
+      },
+      afterMs: 5_000,
+    });
+    const older = refusal(computer.terminal({ waitUntilReady: true }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await older).toBeInstanceOf(ComputerWaitUntilReadyUnsupportedError);
+    h.connector.close();
+  });
+
   it("waits past 30 s for the endpoint's answer", async () => {
     const h = await waiting();
     vi.useFakeTimers({

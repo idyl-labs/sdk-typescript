@@ -1025,6 +1025,9 @@ export class Computer {
    * `ERROR_CODE_INSUFFICIENT_CAPACITY` or `ERROR_CODE_SESSION_BUDGET_EXCEEDED`
    * @throws {@link ComputerSessionEndedError} the session ended before it
    * ran, such as when the Computer was put to sleep
+   * @throws {@link ComputerWaitUntilReadyUnsupportedError} `waitUntilReady`
+   * was asked for, and the Computer's session agent is older than that
+   * option; nothing ran
    * @throws {@link SessionTrustError} the network's session trust is refused
    * @throws {@link TransportError} a request does not complete
    */
@@ -1067,7 +1070,12 @@ export class Computer {
    * not be saved; it carries the output
    * @throws {@link CommandSessionError} the session failed before the
    * command's end was known, or a stream passed 16 MiB; it carries the
-   * output so far
+   * output so far. Its `code` is `machine_not_ready` when `waitUntilReady`
+   * was asked for and the Computer's services had still not finished
+   * starting
+   * @throws {@link ComputerWaitUntilReadyUnsupportedError} `waitUntilReady`
+   * was asked for, and the Computer's session agent is older than that
+   * option; nothing ran
    * @throws {@link TypeError} `command` is empty, or the client has no
    * connector to run it on: a
    * browser page that has not built one with `idyl.computers.connector`,
@@ -1090,7 +1098,11 @@ export class Computer {
       runCommand(
         connector,
         record.id,
-        { mode: "exec", command: argv },
+        {
+          mode: "exec",
+          command: argv,
+          ...(options.waitUntilReady === true ? { waitUntilReady: true } : {}),
+        },
         (session, signal) =>
           service.getSessionById(
             record.id,
