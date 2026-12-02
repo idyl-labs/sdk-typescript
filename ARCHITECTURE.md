@@ -25,7 +25,7 @@ The package keeps these properties:
 - **No runtime dependencies.** Every capability is either a web standard or
   code in this repository, so installing the package installs nothing else.
 - **Small.** The whole package, every product on the client included, fits
-  in 76 kB minified and compressed. The budget is checked on every change.
+  in 77 kB minified and compressed. The budget is checked on every change.
 - **Explicit configuration.** The package reads no environment variable and
   no file, holds no default credential and discovers no private endpoint.
   What a client does follows from the options it was given.
