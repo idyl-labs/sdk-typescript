@@ -25,8 +25,9 @@ export const MAX_DATA_BYTES = 32 << 10;
  * both directions from the byte after `opened`, the one feature of an
  * `ssh`, a `system-console` and a `desktop` stream, which no other mode
  * takes; and `wait-until-ready`, a session whose process starts only once
- * the Computer's machine has finished starting its services, which only an
- * exec, a shell or a cell takes. The endpoint holds such a session for at
+ * the Computer's machine has finished starting its services. The endpoint
+ * takes it on an exec, a shell or a notebook cell, and this package asks
+ * for it on an exec and a shell. The endpoint holds such a session for at
  * most 20 s before it asks the machine to start it, and ends its stream
  * with the error code `machine_not_ready` when the machine is still not
  * ready: nothing has run.
