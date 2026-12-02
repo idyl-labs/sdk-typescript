@@ -41,9 +41,9 @@ export interface ExecOptions extends CallOptions {
    * Starts the command only once the Computer's machine has finished
    * starting its services, as {@link SessionOpen.waitUntilReady} describes;
    * `signal` bounds that wait too. A secure container is ready at once.
-   * `false` or absent starts the command as soon as the Computer can run
-   * it. A wait that runs out rejects with a {@link CommandSessionError}
-   * whose `code` is `machine_not_ready`: nothing ran.
+   * `false` or absent starts the command without that wait. A wait that
+   * runs out rejects with a {@link CommandSessionError} whose `code` is
+   * `machine_not_ready`: nothing ran.
    */
   readonly waitUntilReady?: boolean;
 }

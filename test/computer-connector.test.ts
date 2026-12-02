@@ -3321,11 +3321,11 @@ describe("an open that waits until the machine is ready", () => {
     h.connector.close();
   });
 
-  // Contract: a create refused on a later attempt ends the open with that
-  // refusal at once, as it ends an open that does not wait; it is not asked
-  // again, and only the earlier session, which the endpoint refused, is
-  // cancelled.
-  it("ends with a create refused on a later attempt", async () => {
+  // Contract: a session create refused on a later attempt ends the open
+  // with that refusal at once, as it ends an open that does not wait; it is
+  // not asked again, and only the earlier session, which the endpoint
+  // refused, is cancelled.
+  it("ends with a session create refused on a later attempt", async () => {
     const refused = new ApiError({
       status: 429,
       message: "",

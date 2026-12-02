@@ -348,8 +348,8 @@ starting its services (`waitUntilReady`). Its stream asks for
 `wait-until-ready` after the features its mode takes, and an open without
 the option sends the bytes it always sent. The Computer's session agent
 holds such a session for at most 20 s before it asks the machine to start
-it; a machine still not ready is answered `machine_not_ready`, and nothing
-has run. The open resolves only once the endpoint has answered its
+the session. A machine still not ready is answered `machine_not_ready`, and
+nothing has run. The open resolves only once the endpoint has answered its
 stream, with no 30 s limit on that answer. After `machine_not_ready` the
 session is cancelled, as one refused before it started, and a new one is
 opened at once, with a new create and a new request ID. No attempt starts

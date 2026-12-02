@@ -235,26 +235,28 @@ export interface SessionOpen {
   /**
    * Holds the session until the Computer's machine has finished starting
    * its services, and starts its process only then. For a Full VM Computer
-   * that is the end of its machine's start, which a unit that failed does
-   * not hold up; a secure container starts no services, so it is ready at
-   * once and the option adds no wait. `false` or absent starts the session
-   * as soon as the Computer can run it, whatever its services are doing.
+   * that is when the services its machine starts at boot have each started
+   * or failed; a service that fails does not hold up the wait. A secure
+   * container starts no services, so it is ready at once and the option
+   * adds no wait. `false` or absent starts the session without that wait,
+   * whatever the services are doing.
    *
-   * The Computer's session agent holds each session for at most 20 s
-   * before it asks the machine to start it, and answers
-   * `machine_not_ready` when the machine is still not ready; nothing has
-   * run then. The open cancels that session and opens a new one, with the
-   * same open and a new request ID, with no pause between them, since the
-   * agent's hold is the wait. No attempt starts more than 120 s after the
-   * first began, and the open's `signal` bounds the whole wait; the open
-   * sets no time limit of its own on the endpoint's answer. It opens again
-   * only after `machine_not_ready`, and only when the agent held the
-   * attempt at least 1 s. When it stops, the open resolves with the last
+   * The Computer's session agent, the program in the Computer that starts
+   * its sessions, holds each session for at most 20 s. When the machine is
+   * still not ready by then, the agent answers `machine_not_ready`, and
+   * nothing has run. The open then cancels that session and at once opens
+   * a new one, with the same open and a new request ID: the agent's hold
+   * is the wait. No attempt starts more than 120 s after the first began,
+   * and the open's `signal` bounds the whole wait. The open sets no time
+   * limit of its own on the endpoint's answer. It opens again only after
+   * `machine_not_ready`, and only when the agent held the attempt for at
+   * least 1 s. When the wait stops, the open resolves with the last
    * attempt's stream, whose `output` carries that `machine_not_ready` error
-   * frame. Any other answer, a refused create included, ends the open as it
-   * ends an open that does not wait. An agent older than the option rejects
-   * the open with {@link ComputerWaitUntilReadyUnsupportedError}, and the
-   * open is never sent again without the wait.
+   * frame. Any other answer ends the open as it ends an open that does not
+   * wait, and so does a session create that IDYL refuses. An agent older
+   * than the option rejects the open with
+   * {@link ComputerWaitUntilReadyUnsupportedError}, and the open is never
+   * sent again without the wait.
    */
   readonly waitUntilReady?: boolean;
 }
@@ -483,10 +485,11 @@ function openFeatures(open: StreamOpen): readonly SessionFeature[] {
  * The longest an open with `waitUntilReady` keeps opening sessions while
  * the endpoint answers `machine_not_ready`, in milliseconds: no attempt
  * starts later than this after the first began. The endpoint holds one
- * session for at most 20 s, as the Zone ends a session that has not
+ * session for at most 20 s, because IDYL ends a session that has not
  * started within its attach window, so a longer wait takes several
- * sessions. A machine whose start is held by one failing unit finishes
- * starting within its service manager's own limit for a unit, about 90 s.
+ * sessions. A machine whose boot is held up by one failing service
+ * finishes booting within the limit its service manager sets for one
+ * service, about 90 s.
  */
 const WAIT_UNTIL_READY_BOUND_MS = 120_000;
 /**
@@ -1019,8 +1022,8 @@ class Connector implements ComputerConnector {
   /**
    * Opens a session that waits until the Computer's machine is ready, as
    * {@link SessionOpen.waitUntilReady} describes: each attempt is a whole
-   * open, with its own create and request ID, and resolves once the
-   * endpoint has answered it. An attempt the endpoint answered
+   * open, with its own session create and request ID, and resolves once
+   * the endpoint has answered. An attempt the endpoint answered
    * `machine_not_ready` is closed, its session cancelled as one the
    * endpoint refused before it started, and another follows at once while
    * the agent held it at least {@link WAIT_UNTIL_READY_MIN_HOLD_MS}, no
@@ -2369,7 +2372,7 @@ export class ComputerWaitUntilReadyUnsupportedError extends Error {
   /** Builds the error; its message is a fixed sentence. */
   constructor() {
     super(
-      "the Computer's session agent does not support waiting for ready: put the Computer to sleep and wake it to bring a current agent",
+      "the Computer's session agent cannot wait until the machine is ready: put the Computer to sleep and wake it to bring a current agent",
     );
     this.name = "ComputerWaitUntilReadyUnsupportedError";
   }
