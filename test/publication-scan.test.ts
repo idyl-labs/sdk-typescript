@@ -113,7 +113,8 @@ describe("publication scan rules", () => {
   });
 
   // Contract: products that are not in the package are not named outside the
-  // vendored contract fixtures; Node.js and the User-Agent header are not
+  // vendored contract fixtures; Node.js, the User-Agent header and the
+  // quoted class name of Node.js's default fetch dispatcher are not
   // products.
   it("refuses a product the package does not carry", () => {
     expect(rulesFor("an Actor runs")).toEqual(["unlaunched-product"]);
@@ -123,6 +124,9 @@ describe("publication scan rules", () => {
     expect(rulesFor("on Node 22 and Node 24")).toEqual([]);
     expect(rulesFor('written "Node\n22" when wrapped')).toEqual([]);
     expect(rulesFor("a Node runs")).toEqual(["unlaunched-product"]);
+    expect(rulesFor('name === "Agent"')).toEqual([]);
+    expect(rulesFor('"Agents"')).toEqual(["unlaunched-product"]);
+    expect(rulesFor('"an Agent"')).toEqual(["unlaunched-product"]);
     expect(
       rulesFor("an Actor runs", "test/conformance/fixtures/api/x.json"),
     ).toEqual([]);

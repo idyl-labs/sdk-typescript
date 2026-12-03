@@ -26,9 +26,11 @@ The package keeps these properties:
   code in this repository, so installing the package installs nothing else.
 - **Small.** The whole package, every product on the client included, fits
   in 77 kB minified and compressed. The budget is checked on every change.
-- **Explicit configuration.** The package reads no environment variable and
-  no file, holds no default credential and discovers no private endpoint.
-  What a client does follows from the options it was given.
+- **Explicit configuration.** The package reads no file and no
+  environment variable of its own, holds no default credential and
+  discovers no private endpoint. What a client does follows from the
+  options it was given. In Node.js it reads the variables that tell
+  Node.js to use a proxy, only to keep its requests on that proxy.
 - **Typed, stable contracts.** Every exported name is a compatibility
   commitment under semantic versioning. Wire envelopes, route builders and
   decoders are not exported; the public surface is the client, the resource
@@ -587,12 +589,13 @@ makes:
   the URL. A caller's own signal aborts with the signal's reason.
 - Anonymous requests, which carry no token and no proof, exist only for
   the network's public metadata and Computer sizes.
-- No automatic retries, with two exceptions. A 401 whose
+- No automatic retries, with three exceptions. A 401 whose
   `WWW-Authenticate` names `invalid_dpop_proof`, as a proof stating a
   skewed time is refused, is sent once more with a fresh proof at the
-  clock the refusal's `Date` set, when its body can be sent again. And the
+  clock the refusal's `Date` set, when its body can be sent again. The
   reads of `files.download`, which change nothing, resume by the retry rule
-  under Files.
+  under Files. And in Node.js, a request the HTTP/2 peer did not process
+  is sent once more, as described below.
 - The package identifies itself through `User-Agent` on every runtime where
   the caller owns that header. In a browser document the browser owns it,
   so the transport sends no default `User-Agent` there, decided once from
@@ -607,10 +610,44 @@ makes:
   carries no `Idyl-Client`; the requests the connector makes before it
   do.
 
-TLS, proxy, and dialing behavior belong to the injected `fetch`; the
-package derives every connection from it and configures none of its own.
-The injected `fetch` is called with no receiver, exactly as a caller
-writing `fetch(url, init)` would call it, and is bound to nothing.
+TLS, proxy, and dialing behavior belong to the injected `fetch`, and a
+client given one configures no connection of its own. The injected
+`fetch` is called with no receiver, exactly as a caller writing
+`fetch(url, init)` would call it, and is bound to nothing.
+
+A client given no `fetch` in Node.js uses `internal/shared-connection`.
+Each of the client's requests to an `https:` origin is one stream of that
+origin's one HTTP/2 connection, so a hundred concurrent requests pay for
+one name lookup, one TCP connection and one TLS handshake. The first
+request to the origin makes the connection, and requests that arrive
+before the connection is ready wait for the same one. The handshake offers
+`h2` and `http/1.1` and trusts what Node.js's `fetch` trusts. An origin
+that selects anything but `h2` is reached through Node.js's `fetch` for
+the life of the client, and so is an `http:` origin and every origin while
+Node.js is told to use a proxy from the environment, or while a dispatcher
+the application installed for Node.js's `fetch` is in place: a proxy, a
+mock, a retry wrapper or TLS settings of its own. A dispatcher of the same class as
+Node.js's default, built with options of the application's own, cannot
+be told apart from the default and does not count as installed. A request
+with a `fetch` option this path does not act on, such as a cache mode, is
+sent through Node.js's `fetch` too. Requests beyond the peer's limit on
+concurrent streams wait their turn in the order they were made. A
+response is asked for uncompressed, as no `Accept-Encoding` is sent,
+where Node.js's `fetch` asks for compressed bodies and decodes them.
+
+An idle connection never keeps the process alive, and one idle for more
+than 4 seconds is replaced by the next request, since a NAT or load
+balancer may have dropped it without a word. A connect that no request
+waits for any longer is closed. A connection that ends is made again by
+the next request. A request is sent again only when HTTP/2 says the peer
+did not process the request: the stream was refused, or its identifier is
+above the last one the peer's GOAWAY names. Every other failure is the
+failure of a `fetch` that rejected. The module obtains `node:http2` and
+`node:tls` from the running process with `process.getBuiltinModule`, so
+no import names them. It is a chunk of its own beside each build, loaded
+by a client's first request in Node.js. The client's module carries only
+its loader, a browser never loads the chunk, and the size budget does not
+count the chunk's bytes.
 
 Every path the package addresses is assembled in one place,
 `internal/apipath`, and every segment interpolated into a path is escaped,

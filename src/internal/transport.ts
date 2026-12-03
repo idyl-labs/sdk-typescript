@@ -32,6 +32,7 @@ import {
   proofRefused,
   prove,
 } from "./dpop.js";
+import { defaultFetch } from "./default-fetch.js";
 import { DEFAULT_USER_AGENT } from "./version.js";
 
 /** The default per-request timeout, in milliseconds. */
@@ -72,8 +73,9 @@ export interface TransportOptions {
   /**
    * Performs every request. It is called with no receiver, exactly as a
    * caller writing `fetch(url, init)` would call it, and is bound to
-   * nothing. `undefined` uses `globalThis.fetch`; construction fails when
-   * neither exists.
+   * nothing. `undefined` uses {@link defaultFetch}: in Node.js, one HTTP/2
+   * connection an origin, and elsewhere `globalThis.fetch`; construction
+   * fails when the runtime has no `fetch`.
    */
   readonly fetch?: Fetch;
   /** Bounds each request, in milliseconds. `undefined` allows 30000. */
@@ -199,7 +201,7 @@ export class Transport {
     if (!Number.isFinite(timeout) || timeout <= 0) {
       throw new TypeError("requestTimeoutMs must be greater than zero");
     }
-    const fetchImplementation = options.fetch ?? globalThis.fetch;
+    const fetchImplementation = options.fetch ?? defaultFetch();
     if (typeof fetchImplementation !== "function") {
       throw new TypeError(
         "fetch is unavailable in this runtime; supply one in the configuration",

@@ -47,6 +47,9 @@ const archive = join(packageDirectory, archiveName);
 const published = [
   /^dist\/index\.(?:js|cjs|d\.ts|d\.cts)$/u,
   /^dist\/index\.(?:js|cjs)\.map$/u,
+  // The Node.js default fetch, a chunk the client loads on its first
+  // request in Node.js.
+  /^dist\/shared-connection-[A-Za-z0-9]+\.(?:js|cjs)(?:\.map)?$/u,
   // The Computer connection Worker: an ES module, its declarations and
   // source map, and the WebAssembly it runs.
   /^dist\/computer-connection\.(?:js|d\.ts|js\.map|wasm)$/u,
@@ -151,6 +154,20 @@ try {
     throw new Error(
       `the archive holds unexpected files: ${unexpected.join(", ")}`,
     );
+  }
+  // Both builds load the Node.js default fetch from a chunk beside them.
+  const chunks = readdirSync(join(root, "dist"));
+  for (const extension of [".js", ".cjs"]) {
+    if (
+      !chunks.some(
+        (name) =>
+          name.startsWith("shared-connection-") && name.endsWith(extension),
+      )
+    ) {
+      throw new Error(
+        `the archive holds no shared-connection ${extension} chunk`,
+      );
+    }
   }
   for (const map of ["dist/index.js.map", "dist/index.cjs.map"]) {
     /** @type {{ sources: string[] }} */

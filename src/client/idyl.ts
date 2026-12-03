@@ -12,6 +12,7 @@ import {
   networkPlacement,
   type PlacementSource,
 } from "../internal/placement.js";
+import { defaultFetch } from "../internal/default-fetch.js";
 import { Transport, type TransportOptions } from "../internal/transport.js";
 import { DEFAULT_USER_AGENT } from "../internal/version.js";
 import { isAccountId, type AccountId } from "../resource/id.js";
@@ -86,7 +87,18 @@ export interface IdylOptions {
   /**
    * Performs every request, called with no receiver exactly as
    * `fetch(url, init)` is. TLS, proxy and dialing behaviour belong to that
-   * function. Defaults to the runtime's `fetch`.
+   * function.
+   *
+   * Defaults to the runtime's `fetch`, except in Node.js, where the client
+   * sends its requests to each `https:` origin as streams of one HTTP/2
+   * connection, made by the first request to that origin. That connection
+   * trusts the certificate authorities Node.js's `fetch` trusts. An origin
+   * that does not offer HTTP/2 is reached through Node.js's `fetch`, and so
+   * is every origin while Node.js is told to use a proxy from the
+   * environment, or while a dispatcher the application installed for
+   * Node.js's `fetch` is in place. Pass
+   * `fetch: globalThis.fetch` to send every request through the runtime's
+   * `fetch`, as a test that intercepts that function needs.
    */
   readonly fetch?: typeof globalThis.fetch;
   /**
@@ -208,10 +220,12 @@ export class Idyl {
     }
     const network = standalone ? undefined : (stated ?? DEFAULT_NETWORK);
     const endpoints = resolveEndpointSet(network, explicit, allowHttp, "API");
-    // One clock for every transport of the client, so a proof states the
-    // API's time whichever transport learned it.
+    // One clock and one fetch for every transport of the client, so a
+    // proof states the API's time whichever transport learned it, and in
+    // Node.js the client's requests to one origin share one connection.
+    const performer = options.fetch ?? defaultFetch();
     const transportOptions: Omit<TransportOptions, "credential"> = {
-      ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      ...(performer === undefined ? {} : { fetch: performer }),
       ...userAgentOption(options.userAgent),
       allowHttp,
       clock: new ProofClock(),
