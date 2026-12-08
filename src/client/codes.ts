@@ -201,6 +201,14 @@ export const ERROR_CODE_RATE_LIMITED = "RATE_LIMITED";
 export const ERROR_CODE_OUT_OF_USAGE = "OUT_OF_USAGE";
 
 /**
+ * The Account is unavailable (HTTP 403). It refuses a plan change, a
+ * purchase, a portal session and a session at once, and a wake or a session
+ * that fails later for the same cause carries it as its reason;
+ * `isAccountUnavailable` recognises this error.
+ */
+export const ERROR_CODE_ACCOUNT_UNAVAILABLE = "ACCOUNT_UNAVAILABLE";
+
+/**
  * A wake, or a change of a Computer's CPU and memory to a larger size,
  * names a size larger than the Account's plan includes (HTTP 402). A change to
  * a size no larger than the Computer's own is never refused with this error.
@@ -352,6 +360,7 @@ export type ApiErrorCode =
   | typeof ERROR_CODE_INVALID_CONTINUE
   | typeof ERROR_CODE_RATE_LIMITED
   | typeof ERROR_CODE_OUT_OF_USAGE
+  | typeof ERROR_CODE_ACCOUNT_UNAVAILABLE
   | typeof ERROR_CODE_SIZE_NOT_IN_PLAN
   | typeof ERROR_CODE_TIER_NOT_IN_PLAN
   | typeof ERROR_CODE_VCPU_LIMIT_REACHED

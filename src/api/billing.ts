@@ -17,7 +17,8 @@
  * Billing is read when a client starts and in the background, never on a
  * Computer's wake, session or cell. A wake, a session or a resize that the
  * Account's billing refuses is refused by that call itself, with
- * `ERROR_CODE_OUT_OF_USAGE`, `ERROR_CODE_SIZE_NOT_IN_PLAN`,
+ * `ERROR_CODE_OUT_OF_USAGE`, `ERROR_CODE_ACCOUNT_UNAVAILABLE`,
+ * `ERROR_CODE_SIZE_NOT_IN_PLAN`,
  * `ERROR_CODE_TIER_NOT_IN_PLAN` or `ERROR_CODE_VCPU_LIMIT_REACHED`, so
  * nothing has to be checked first.
  *
@@ -236,11 +237,15 @@ export function validateAccountBillingSpec(spec: AccountBillingSpec): void {
  *   asked to sleep, their files kept. It is `ok` again after a purchase, an
  *   upgrade or the start of its next period; its Computers are not woken by
  *   that.
+ * - `unavailable`: an Account that is unavailable. Its wakes, session starts
+ *   and purchases are refused with `ERROR_CODE_ACCOUNT_UNAVAILABLE` and its
+ *   awake Computers are asked to sleep, their files kept.
  *
  * The union is open: a token the platform reports that this SDK does not
  * know is carried as a string.
  */
-export type BillingStanding = "ok" | "out" | (string & Record<never, never>);
+export type BillingStanding =
+  "ok" | "out" | "unavailable" | (string & Record<never, never>);
 
 /**
  * Judges that the standing is one this SDK names. The empty string is
@@ -250,6 +255,7 @@ export function validateBillingStanding(standing: BillingStanding): void {
   switch (standing) {
     case "ok":
     case "out":
+    case "unavailable":
       return;
     case "":
       throw new TypeError("billing standing is required");

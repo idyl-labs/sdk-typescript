@@ -4,10 +4,10 @@
  * The codes below refuse a request, or fail an operation, because of an
  * Account's billing. Each is carried by the structured API error, and
  * clients classify on the code, never on the message. A refused request
- * changes nothing. The helpers that read each refusal's details, and the
- * details types they return, are `isOutOfUsage`, `sizeNotInPlan`,
- * `tierNotInPlan`, `sizeBelowUsage` and `spendCapReached` beside the error
- * classes.
+ * changes nothing. The helpers that recognise a refusal or read its
+ * details, and the details types they return, are `isOutOfUsage`,
+ * `isAccountUnavailable`, `sizeNotInPlan`, `tierNotInPlan`, `sizeBelowUsage`
+ * and `spendCapReached` beside the error classes.
  */
 
 /**
@@ -18,6 +18,15 @@
  * start of the Account's next period lets its Computers wake again.
  */
 export const ERROR_CODE_OUT_OF_USAGE = "OUT_OF_USAGE";
+
+/**
+ * Returned with HTTP 403 when the Account is unavailable (standing
+ * `unavailable`). It refuses a plan change, a purchase and a portal session
+ * at once, before any payment starts. It refuses a session at once, and fails
+ * a wake and a pending session (reason `ACCOUNT_UNAVAILABLE`) and a notebook
+ * cell (reason `account-unavailable`). It carries no details.
+ */
+export const ERROR_CODE_ACCOUNT_UNAVAILABLE = "ACCOUNT_UNAVAILABLE";
 
 /**
  * Returned with HTTP 402 when a wake, or a change of a Computer's CPU and

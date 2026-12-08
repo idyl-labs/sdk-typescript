@@ -7,6 +7,7 @@ import {
   Idyl,
   MICROS_PER_DOLLAR,
   TransportError,
+  isAccountUnavailable,
   isBillingPlanChangeStateFinal,
   isBillingPurchaseStateFinal,
   isOutOfUsage,
@@ -923,6 +924,9 @@ describe("billing refusal helpers", () => {
     expect(isOutOfUsage(apiError("OUT_OF_USAGE"))).toBe(true);
     expect(isOutOfUsage(apiError("SIZE_NOT_IN_PLAN"))).toBe(false);
     expect(isOutOfUsage(new Error("OUT_OF_USAGE"))).toBe(false);
+    expect(isAccountUnavailable(apiError("ACCOUNT_UNAVAILABLE"))).toBe(true);
+    expect(isAccountUnavailable(apiError("OUT_OF_USAGE"))).toBe(false);
+    expect(isOutOfUsage(apiError("ACCOUNT_UNAVAILABLE"))).toBe(false);
 
     expect(
       sizeNotInPlan(

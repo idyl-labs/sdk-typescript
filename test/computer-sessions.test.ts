@@ -291,6 +291,7 @@ describe("Computer sessions", () => {
       WAKE_TIMEOUT: "transient",
       EXECUTION_NOT_ENABLED: "blocked",
       OUT_OF_USAGE: "blocked",
+      ACCOUNT_UNAVAILABLE: "blocked",
       ISOLATION_CLASS_NOT_ADMITTED: "blocked",
       SIZE_NOT_IN_PLAN: "blocked",
       TIER_NOT_IN_PLAN: "blocked",

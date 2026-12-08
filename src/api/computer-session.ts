@@ -477,6 +477,8 @@ export function isComputerSessionPhaseTerminal(
  *   month's allowance and its extra usage, as `ERROR_CODE_OUT_OF_USAGE`
  *   describes. A new session can succeed once the Account buys extra
  *   usage, upgrades, or starts its next period.
+ * - `ACCOUNT_UNAVAILABLE`: a failed session whose Computer's Account is
+ *   unavailable, as `ERROR_CODE_ACCOUNT_UNAVAILABLE` describes.
  * - `ISOLATION_CLASS_NOT_ADMITTED`: a failed session whose Computer runs in
  *   an isolation class its Subnet no longer admits, so the Computer could
  *   not start. Its files stay reachable and its settings writable. A new
@@ -534,6 +536,7 @@ export type ComputerSessionReason =
   | "WAKE_TIMEOUT"
   | "EXECUTION_NOT_ENABLED"
   | "OUT_OF_USAGE"
+  | "ACCOUNT_UNAVAILABLE"
   | "ISOLATION_CLASS_NOT_ADMITTED"
   | "SIZE_NOT_IN_PLAN"
   | "TIER_NOT_IN_PLAN"
@@ -566,6 +569,7 @@ const REASON_CLASSES: ReadonlyMap<string, ConditionReasonClass> = new Map([
   ["WAKE_TIMEOUT", "transient"],
   ["EXECUTION_NOT_ENABLED", "blocked"],
   ["OUT_OF_USAGE", "blocked"],
+  ["ACCOUNT_UNAVAILABLE", "blocked"],
   ["ISOLATION_CLASS_NOT_ADMITTED", "blocked"],
   ["SIZE_NOT_IN_PLAN", "blocked"],
   ["TIER_NOT_IN_PLAN", "blocked"],

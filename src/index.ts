@@ -234,6 +234,7 @@ export {
   ApiError,
   ComputerNotAwakeError,
   TransportError,
+  isAccountUnavailable,
   isApiCode,
   isOutOfUsage,
   sizeBelowUsage,

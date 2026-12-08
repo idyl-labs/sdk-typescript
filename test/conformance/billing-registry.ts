@@ -31,6 +31,7 @@ import {
 } from "../../src/api/billing.js";
 import {
   COMPUTER_LIMIT_REACHED_DETAIL_LIMIT,
+  ERROR_CODE_ACCOUNT_UNAVAILABLE,
   ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP,
   ERROR_CODE_COMPUTER_LIMIT_REACHED,
   ERROR_CODE_EXTRA_USAGE_NOT_IN_PLAN,
@@ -169,6 +170,7 @@ const servedErrorShape: Shape<ServedError> = object<ServedError>({
 /** The code each served refusal is pinned with. */
 const servedCodes: ReadonlyMap<string, string> = new Map([
   ["outOfUsage", ERROR_CODE_OUT_OF_USAGE],
+  ["accountUnavailable", ERROR_CODE_ACCOUNT_UNAVAILABLE],
   ["sizeNotInPlan", ERROR_CODE_SIZE_NOT_IN_PLAN],
   ["sizeNotInAnyPlan", ERROR_CODE_SIZE_NOT_IN_PLAN],
   ["computerSizeBelowUsage", ERROR_CODE_SIZE_BELOW_USAGE],
