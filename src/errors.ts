@@ -47,6 +47,7 @@ import { ERROR_CODE_CLIENT_UPGRADE_REQUIRED } from "./api/types.js";
 import type { UploadTransfer } from "./api/upload-transfer.js";
 import type { BillingPlan, ComputerSize } from "./api/billing.js";
 import {
+  ERROR_CODE_ACCOUNT_UNAVAILABLE,
   ERROR_CODE_OUT_OF_USAGE,
   ERROR_CODE_SIZE_NOT_IN_PLAN,
   ERROR_CODE_SPEND_CAP_REACHED,
@@ -354,6 +355,18 @@ export interface SpendCapReachedDetails {
  */
 export function isOutOfUsage(error: unknown): error is ApiError {
   return isApiCode(error, ERROR_CODE_OUT_OF_USAGE);
+}
+
+/**
+ * Reports whether `error` is the refusal of a request because its Account is
+ * unavailable: an {@link ApiError}, with HTTP 403, carrying
+ * `ERROR_CODE_ACCOUNT_UNAVAILABLE`. A wake or a session that fails later for
+ * the same cause carries the code as its reason instead.
+ *
+ * @param error any value a `catch` receives
+ */
+export function isAccountUnavailable(error: unknown): error is ApiError {
+  return isApiCode(error, ERROR_CODE_ACCOUNT_UNAVAILABLE);
 }
 
 /**

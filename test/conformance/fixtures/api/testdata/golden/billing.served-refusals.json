@@ -1,4 +1,8 @@
 {
+  "accountUnavailable": {
+    "error": "This Account cannot make purchases. Contact support@idyl.dev.",
+    "code": "ACCOUNT_UNAVAILABLE"
+  },
   "autoRefillNeedsSpendCap": {
     "error": "auto-refill can be on only with a monthly spend cap set",
     "code": "AUTO_REFILL_NEEDS_SPEND_CAP"

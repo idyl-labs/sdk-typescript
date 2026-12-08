@@ -287,7 +287,9 @@ export interface AccountBillingStatus {
    * more. An `out` Account's wakes and session starts are refused with
    * `ERROR_CODE_OUT_OF_USAGE` and its awake Computers are asked to sleep,
    * their files kept. It is `ok` again after a purchase, an upgrade or the
-   * start of its next period; its Computers are not woken by that.
+   * start of its next period; its Computers are not woken by that. An
+   * `unavailable` Account's wakes, session starts and purchases are refused
+   * with `ERROR_CODE_ACCOUNT_UNAVAILABLE`.
    */
   readonly standing: BillingStanding;
   /**

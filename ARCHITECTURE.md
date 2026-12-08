@@ -722,9 +722,9 @@ of the tier it runs on, never more than the rate of the status's
 one tier's rate from another's.
 
 Billing is never read before a wake, a session or a command: each of those
-answers a billing refusal itself, and `isOutOfUsage`, `sizeNotInPlan`,
-`tierNotInPlan`, `sizeBelowUsage` and `spendCapReached` classify the refusal
-and read its details.
+answers a billing refusal itself, and `isOutOfUsage`, `isAccountUnavailable`,
+`sizeNotInPlan`, `tierNotInPlan`, `sizeBelowUsage` and `spendCapReached`
+classify the refusal and read its details.
 
 ## The contract
 
