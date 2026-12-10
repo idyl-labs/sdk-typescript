@@ -107,8 +107,8 @@ export interface ExecutionSettings {
 /**
  * One entry of a Computer's history, newest first. `kind` is `genesis`,
  * `execution-settings`, `upload`, `edit`, `restore`, `save`,
- * `fork-point`, `rename`, `wake` or `sleep`, or one this package does not
- * name. `version` is
+ * `fork-point`, `rename`, `wake`, `sleep`, `restart` or
+ * `unsaved-work-not-restored`, or one this package does not name. `version` is
  * the saved version the entry owns, when it owns one. `creator` names who
  * caused it, absent when IDYL made it on its own.
  */
@@ -178,6 +178,34 @@ export interface HistoryEntry {
    * `failed`, when the Computer's machine or container failed, or `replaced`.
    */
   readonly restart?: { readonly reason: string };
+  /**
+   * The unsaved work an `unsaved-work-not-restored` entry records: work IDYL
+   * kept after a save or a sleep could not save it, and that could not be
+   * restored. `keptAt` is when it was kept, as an RFC 3339 instant; `bytes`
+   * the size of the unsaved writes not restored, zero when not known;
+   * `basedOn` the number of the version it was written over, zero when the
+   * Computer had no saved version; and `reason` why it was not restored:
+   * `head-moved`, the Computer's saved files changed after it was kept;
+   * `store-unreadable`, what kept it could not be read; `store-mismatch`,
+   * what kept it did not match the Computer's disk; `committed-unheard`, a
+   * save completed just before, and only the changes made after it were not
+   * kept; `no-room`, the machine it ran on had no room left to keep it;
+   * `node-removed`, the machine that kept it was removed; `not-taken-up`, it
+   * was not taken up when the Computer woke and no other cause was
+   * recorded; or a reason this package does not name. `result` is
+   * `partly-restored` when the work was restored except its last writes,
+   * which the machine it ran on had no room left to keep: `reason` is then
+   * `no-room` and `bytes` the size of the writes not kept. `result` is
+   * absent when none of the work was restored, and a result this package
+   * does not name reads the same way. Absent on every other entry.
+   */
+  readonly unsavedWorkNotRestored?: {
+    readonly keptAt: string;
+    readonly bytes: number;
+    readonly basedOn: number;
+    readonly reason: string;
+    readonly result?: string;
+  };
 }
 
 /** One thing keeping a Computer awake. */
@@ -457,6 +485,18 @@ export function historyEntryOf(entry: JournalEntry): HistoryEntry {
       entry.restart === undefined
         ? undefined
         : Object.freeze({ reason: entry.restart.reason }),
+    ),
+    ...present(
+      "unsavedWorkNotRestored",
+      entry.unsavedWorkNotRestored === undefined
+        ? undefined
+        : Object.freeze({
+            keptAt: entry.unsavedWorkNotRestored.keptAt,
+            bytes: numberOf(entry.unsavedWorkNotRestored.bytes),
+            basedOn: numberOf(entry.unsavedWorkNotRestored.basedOn),
+            reason: entry.unsavedWorkNotRestored.reason,
+            ...present("result", entry.unsavedWorkNotRestored.result),
+          }),
     ),
   });
 }

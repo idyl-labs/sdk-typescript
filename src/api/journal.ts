@@ -101,6 +101,14 @@ export const MAX_JOURNAL_PAGE_SIZE = 200;
  *   makes a restart on its own, so it names no `creator`. Its `restart` detail
  *   says why. The sessions open at the restart ended with it. It owns no
  *   version.
+ * - `unsaved-work-not-restored`: an entry that records unsaved work IDYL kept
+ *   for the Computer, after a save or a sleep could not save it, that could
+ *   not be restored into the Computer. The work is not restored later. IDYL
+ *   records it on its own, so it names no `creator`. Its
+ *   `unsavedWorkNotRestored` detail says when the work was kept, how much of
+ *   it was not restored, the version it was based on, and why. It owns no
+ *   version. One entry is recorded for each kept piece of work that is not
+ *   restored.
  *
  * The union is open: a token the platform reports that this SDK does not
  * know is carried as a string; {@link validateJournalEntryKind}
@@ -120,6 +128,7 @@ export type JournalEntryKind =
   | "wake"
   | "sleep"
   | "restart"
+  | "unsaved-work-not-restored"
   | (string & Record<never, never>);
 
 /**
@@ -140,6 +149,7 @@ export function validateJournalEntryKind(kind: JournalEntryKind): void {
     case "wake":
     case "sleep":
     case "restart":
+    case "unsaved-work-not-restored":
       return;
     case "":
       throw new TypeError("journal entry kind is required");
@@ -394,6 +404,11 @@ export interface JournalEntry {
   readonly wake?: JournalEntryWake;
   /** Why the execution started again, present exactly when `kind` is `restart`. */
   readonly restart?: JournalEntryRestart;
+  /**
+   * Which kept work was not restored and why, present exactly when `kind` is
+   * `unsaved-work-not-restored`.
+   */
+  readonly unsavedWorkNotRestored?: JournalEntryUnsavedWorkNotRestored;
 }
 
 /**
@@ -475,6 +490,152 @@ export function validateJournalRestartReason(
   }
 }
 
+/**
+ * Why unsaved work IDYL kept for a Computer could not be restored into it:
+ * `head-moved`, the Computer's saved files changed after the work was kept,
+ * such as by a restore or an upload, so it no longer lies over the files the
+ * Computer has; `store-unreadable`, what kept the work could not be read;
+ * `store-mismatch`, what kept the work did not match the Computer's disk: it
+ * was kept over another disk, size, image or start of the machine;
+ * `committed-unheard`, a save of the work completed just before it was kept:
+ * the Computer has that save, and only the changes made after it were not
+ * kept; `no-room`, the machine the Computer ran on had no room left to keep
+ * the work; `node-removed`, the machine that kept the work was removed; or
+ * `not-taken-up`, the work was not taken up when the Computer woke, and no
+ * other cause was recorded, the reason given when none of the others is
+ * known.
+ *
+ * The union is open: a caller shows an entry of a reason it does not know as
+ * unsaved work not restored for a reason it cannot explain.
+ */
+export type JournalUnsavedWorkNotRestoredReason =
+  | "head-moved"
+  | "store-unreadable"
+  | "store-mismatch"
+  | "committed-unheard"
+  | "no-room"
+  | "node-removed"
+  | "not-taken-up"
+  | (string & Record<never, never>);
+
+/**
+ * Judges that the reason is one this SDK names. The empty string is reported
+ * as missing. Throws a `TypeError`.
+ */
+export function validateJournalUnsavedWorkNotRestoredReason(
+  reason: JournalUnsavedWorkNotRestoredReason,
+): void {
+  switch (reason) {
+    case "head-moved":
+    case "store-unreadable":
+    case "store-mismatch":
+    case "committed-unheard":
+    case "no-room":
+    case "node-removed":
+    case "not-taken-up":
+      return;
+    case "":
+      throw new TypeError("unsaved work not restored reason is required");
+    default:
+      throw new TypeError(
+        `unknown unsaved work not restored reason ${JSON.stringify(reason)}`,
+      );
+  }
+}
+
+/**
+ * How much of the kept unsaved work an `unsaved-work-not-restored` entry
+ * records was restored: `not-restored`, none of it, which an entry states by
+ * leaving `result` out; or `partly-restored`, all of it except its last
+ * writes, which the machine it ran on had no room left to keep, stated only
+ * with the reason `no-room`.
+ *
+ * The union is open: a caller that does not know a result reads the entry as
+ * work not restored.
+ */
+export type JournalUnsavedWorkResult =
+  "not-restored" | "partly-restored" | (string & Record<never, never>);
+
+/**
+ * Judges that the result is one this SDK names. The empty string is
+ * `not-restored`. Throws a `TypeError`.
+ */
+export function validateJournalUnsavedWorkResult(
+  result: JournalUnsavedWorkResult,
+): void {
+  switch (result) {
+    case "":
+    case "not-restored":
+    case "partly-restored":
+      return;
+    default:
+      throw new TypeError(
+        `unknown unsaved work result ${JSON.stringify(result)}`,
+      );
+  }
+}
+
+/**
+ * The detail of an `unsaved-work-not-restored` entry: the work IDYL kept and
+ * why it was not restored.
+ */
+export interface JournalEntryUnsavedWorkNotRestored {
+  /**
+   * When IDYL kept the work, after the save or sleep that could not save it,
+   * as an RFC 3339 instant.
+   */
+  readonly keptAt: string;
+  /**
+   * The size, in bytes, of the unsaved writes that were not restored, as
+   * IDYL counted them: on a partly restored entry, the size of the last
+   * writes that were not kept. Zero means the size is not known. Always
+   * written.
+   */
+  readonly bytes: Integer;
+  /**
+   * The number of the Computer's version the work was written over. Zero is
+   * a reading, not an absence: the Computer had no saved version when the
+   * work was kept. Always written.
+   */
+  readonly basedOn: Integer;
+  /**
+   * Why the work was not restored, or, on a partly restored entry, why its
+   * last writes were not.
+   */
+  readonly reason: JournalUnsavedWorkNotRestoredReason;
+  /**
+   * How much of the work was restored: absent when none of it was,
+   * `partly-restored` when all but its last writes were.
+   */
+  readonly result?: JournalUnsavedWorkResult;
+}
+
+/**
+ * Judges the detail against this SDK's contract: a time the work was kept, a
+ * size and a version that are not negative, a reason this SDK names, and a
+ * result this SDK names, partly restored only for the reason `no-room`.
+ * Throws a `TypeError`.
+ */
+export function validateJournalEntryUnsavedWorkNotRestored(
+  work: JournalEntryUnsavedWorkNotRestored,
+): void {
+  if (isZeroInstant(work.keptAt)) {
+    throw new TypeError("keptAt is required");
+  }
+  if (work.bytes < 0) {
+    throw new TypeError("bytes must be non-negative");
+  }
+  if (work.basedOn < 0) {
+    throw new TypeError("basedOn must be non-negative");
+  }
+  validateJournalUnsavedWorkNotRestoredReason(work.reason);
+  const result = work.result ?? "";
+  validateJournalUnsavedWorkResult(result);
+  if (result === "partly-restored" && work.reason !== "no-room") {
+    throw new TypeError("a partly restored entry states the reason no-room");
+  }
+}
+
 /** The detail of a `wake` entry a session caused, or of a wake in rescue mode. */
 export interface JournalEntryWake {
   /**
@@ -549,6 +710,15 @@ const journalEntryRestartShape: Shape<JournalEntryRestart> =
     reason: always(string<JournalRestartReason>()),
   });
 
+const journalEntryUnsavedWorkNotRestoredShape: Shape<JournalEntryUnsavedWorkNotRestored> =
+  object<JournalEntryUnsavedWorkNotRestored>({
+    keptAt: always(timestampShape),
+    bytes: always(integer({ unsigned: false, bits: 64 })),
+    basedOn: always(integer({ unsigned: false, bits: 64 })),
+    reason: always(string<JournalUnsavedWorkNotRestoredReason>()),
+    result: omitEmpty(string<JournalUnsavedWorkResult>()),
+  });
+
 const journalEntryShape: Shape<JournalEntry> = object<JournalEntry>({
   version: pointer(integer({ unsigned: false, bits: 64 })),
   id: always(string<JournalEntryId>()),
@@ -565,6 +735,7 @@ const journalEntryShape: Shape<JournalEntry> = object<JournalEntry>({
   sleep: pointer(journalEntrySleepShape),
   wake: pointer(journalEntryWakeShape),
   restart: pointer(journalEntryRestartShape),
+  unsavedWorkNotRestored: pointer(journalEntryUnsavedWorkNotRestoredShape),
 });
 
 /** Judges the reasons a wake, a sleep or a restart entry carries. */
@@ -670,7 +841,9 @@ export function encodeJournalPage(page: ListJournalResponse): JsonObject {
  * settings; a save entry has a valid save; a rename entry has a valid rename
  * and owns no version; a sleep entry may carry a valid sleep detail; a wake
  * entry may carry a valid wake detail; a restart entry has a valid restart
- * detail and owns no version; no entry carries one its kind does not. A
+ * detail and owns no version; an unsaved-work-not-restored entry has a valid
+ * `unsavedWorkNotRestored` detail and owns no version; no entry carries one
+ * its kind does not. A
  * copied Cell has no live session and is not running. Historical origin
  * sessions are permitted only on Cell
  * entries. Throws a `TypeError`.
@@ -698,6 +871,13 @@ export function validateJournalEntry(entry: JournalEntry): void {
     throw new TypeError(`wake must be absent on a ${entry.kind} entry`);
   if (entry.restart !== undefined && entry.kind !== "restart")
     throw new TypeError(`restart must be absent on a ${entry.kind} entry`);
+  if (
+    entry.unsavedWorkNotRestored !== undefined &&
+    entry.kind !== "unsaved-work-not-restored"
+  )
+    throw new TypeError(
+      `unsavedWorkNotRestored must be absent on a ${entry.kind} entry`,
+    );
   if (entry.kind === "genesis") {
     if (!integerEqual(entry.seq, 0)) {
       throw new TypeError("genesis must have seq 0");
@@ -812,6 +992,29 @@ export function validateJournalEntry(entry: JournalEntry): void {
       }
       validateReasons(entry);
       return;
+    case "unsaved-work-not-restored": {
+      if (entry.version !== undefined)
+        throw new TypeError("unsaved-work-not-restored entries own no version");
+      if (
+        entry.cell !== undefined ||
+        entry.executionSettings !== undefined ||
+        entry.save !== undefined
+      ) {
+        throw new TypeError(
+          "cell, executionSettings, and save must be absent on an unsaved-work-not-restored entry",
+        );
+      }
+      const work = entry.unsavedWorkNotRestored;
+      if (work === undefined) {
+        throw new TypeError(
+          "unsavedWorkNotRestored is required on an unsaved-work-not-restored entry",
+        );
+      }
+      prefixed("unsavedWorkNotRestored", () => {
+        validateJournalEntryUnsavedWorkNotRestored(work);
+      });
+      return;
+    }
     default:
       if (
         entry.cell !== undefined ||

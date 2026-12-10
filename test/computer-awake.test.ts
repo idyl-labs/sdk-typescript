@@ -400,3 +400,161 @@ describe("the System Console and the rescue wake in what a Computer reports", ()
     });
   });
 });
+
+describe("unsaved work not restored in a Computer's history", () => {
+  const work = {
+    keptAt: "2026-01-02T03:04:07Z",
+    bytes: 1048576,
+    basedOn: 4,
+    reason: "head-moved",
+  };
+
+  // Contract: the entry reads as served, is valid with each reason this SDK
+  // names, and its public view carries the kept work as numbers; a size and
+  // a version of zero are readings and are carried.
+  it("reads and judges an entry of each reason", () => {
+    const read = decodeJournalEntry(
+      goldenText("computer-journal.unsaved-work-not-restored"),
+    );
+    validateJournalEntry(read);
+    expect(historyEntryOf(read).unsavedWorkNotRestored).toEqual(work);
+    const unknownSize = decodeJournalEntry(
+      goldenText("computer-journal.unsaved-work-not-restored-unknown-size"),
+    );
+    validateJournalEntry(unknownSize);
+    expect(historyEntryOf(unknownSize).unsavedWorkNotRestored).toEqual({
+      keptAt: "2026-01-02T03:04:07Z",
+      bytes: 0,
+      basedOn: 0,
+      reason: "node-removed",
+    });
+    for (const reason of [
+      "head-moved",
+      "store-unreadable",
+      "store-mismatch",
+      "committed-unheard",
+      "no-room",
+      "node-removed",
+      "not-taken-up",
+    ]) {
+      expect(() => {
+        validateJournalEntry(
+          entry({
+            kind: "unsaved-work-not-restored",
+            unsavedWorkNotRestored: { ...work, reason },
+          }),
+        );
+      }).not.toThrow();
+    }
+    expect(
+      historyEntryOf(entry({ kind: "restart", restart: { reason: "failed" } }))
+        .unsavedWorkNotRestored,
+    ).toBeUndefined();
+    const partly = decodeJournalEntry(
+      goldenText("computer-journal.unsaved-work-partly-restored"),
+    );
+    validateJournalEntry(partly);
+    expect(historyEntryOf(partly).unsavedWorkNotRestored).toEqual({
+      keptAt: "2026-01-02T03:04:07Z",
+      bytes: 65536,
+      basedOn: 4,
+      reason: "no-room",
+      result: "partly-restored",
+    });
+  });
+
+  // Contract: a reason this SDK does not name is carried and judged apart;
+  // every other shape the contract rules out is refused by name.
+  it("refuses what the contract rules out", () => {
+    const newer = entry({
+      kind: "unsaved-work-not-restored",
+      unsavedWorkNotRestored: { ...work, reason: "future" },
+    });
+    expect(newer.unsavedWorkNotRestored?.reason).toBe("future");
+    expect(historyEntryOf(newer).unsavedWorkNotRestored?.reason).toBe("future");
+    const refused: readonly [Record<string, unknown>, string][] = [
+      [
+        {
+          kind: "unsaved-work-not-restored",
+          unsavedWorkNotRestored: { ...work, reason: "future" },
+        },
+        'unsavedWorkNotRestored: unknown unsaved work not restored reason "future"',
+      ],
+      [
+        {
+          kind: "unsaved-work-not-restored",
+          unsavedWorkNotRestored: { ...work, result: "partly-restored" },
+        },
+        "unsavedWorkNotRestored: a partly restored entry states the reason no-room",
+      ],
+      [
+        {
+          kind: "unsaved-work-not-restored",
+          unsavedWorkNotRestored: { ...work, result: "future" },
+        },
+        'unsavedWorkNotRestored: unknown unsaved work result "future"',
+      ],
+      [
+        { kind: "unsaved-work-not-restored" },
+        "unsavedWorkNotRestored is required on an unsaved-work-not-restored entry",
+      ],
+      [
+        {
+          kind: "unsaved-work-not-restored",
+          unsavedWorkNotRestored: { ...work, reason: "" },
+        },
+        "unsavedWorkNotRestored: unsaved work not restored reason is required",
+      ],
+      [
+        {
+          kind: "unsaved-work-not-restored",
+          unsavedWorkNotRestored: { ...work, keptAt: "0001-01-01T00:00:00Z" },
+        },
+        "unsavedWorkNotRestored: keptAt is required",
+      ],
+      [
+        {
+          kind: "unsaved-work-not-restored",
+          unsavedWorkNotRestored: { ...work, bytes: -1 },
+        },
+        "unsavedWorkNotRestored: bytes must be non-negative",
+      ],
+      [
+        {
+          kind: "unsaved-work-not-restored",
+          unsavedWorkNotRestored: { ...work, basedOn: -1 },
+        },
+        "unsavedWorkNotRestored: basedOn must be non-negative",
+      ],
+      [
+        {
+          kind: "unsaved-work-not-restored",
+          version: 5,
+          unsavedWorkNotRestored: work,
+        },
+        "unsaved-work-not-restored entries own no version",
+      ],
+      [
+        {
+          kind: "unsaved-work-not-restored",
+          save: { trigger: "release" },
+          unsavedWorkNotRestored: work,
+        },
+        "cell, executionSettings, and save must be absent on an unsaved-work-not-restored entry",
+      ],
+      [
+        {
+          kind: "restart",
+          restart: { reason: "failed" },
+          unsavedWorkNotRestored: work,
+        },
+        "unsavedWorkNotRestored must be absent on a restart entry",
+      ],
+    ];
+    for (const [fields, refusal] of refused) {
+      expect(() => {
+        validateJournalEntry(entry(fields));
+      }).toThrow(refusal);
+    }
+  });
+});
