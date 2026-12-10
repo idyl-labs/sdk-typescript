@@ -5471,5 +5471,970 @@
       "createdAt": "2026-10-27T09:00:00Z"
     },
     "refusal": "action: url must be an absolute https URL with a host"
+  },
+  {
+    "case": "card trial offer of no length",
+    "value": {
+      "spec": {
+        "autoRefill": {
+          "enabled": false,
+          "amountMicros": 20000000
+        }
+      },
+      "status": {
+        "plan": "card_trial",
+        "periodStart": "2026-10-12T00:00:00Z",
+        "periodEnd": "2026-10-19T00:00:00Z",
+        "allowanceMicros": 5000000,
+        "usedMicros": 1250000,
+        "extraBalanceMicros": 0,
+        "extraBoughtMicros": 0,
+        "standing": "ok",
+        "lifecycle": "trial",
+        "renewal": "ok",
+        "largestSize": "small",
+        "highestTier": "standard",
+        "storedData": "10Gi",
+        "awakeVCPU": 2,
+        "cardTrial": {
+          "chargeAt": "2026-10-19T00:00:00Z",
+          "chargeMicros": 20000000,
+          "chargePlan": "pro"
+        },
+        "hasInvoices": false,
+        "sizePlans": [
+          {
+            "size": "xs",
+            "plan": "trial"
+          },
+          {
+            "size": "small",
+            "plan": "trial"
+          },
+          {
+            "size": "medium",
+            "plan": "trial"
+          },
+          {
+            "size": "large",
+            "plan": "pro"
+          },
+          {
+            "size": "xl",
+            "plan": "max"
+          }
+        ],
+        "plans": [
+          {
+            "plan": "trial",
+            "name": "Trial",
+            "priceMicros": 0,
+            "allowanceMicros": 1000000,
+            "largestSize": "medium",
+            "storedData": "10Gi",
+            "awakeVCPU": 8,
+            "extraUsage": false
+          },
+          {
+            "plan": "none",
+            "name": "No plan",
+            "priceMicros": 0,
+            "allowanceMicros": 1000000,
+            "largestSize": "medium",
+            "storedData": "10Gi",
+            "awakeVCPU": 8,
+            "extraUsage": false
+          },
+          {
+            "plan": "card_trial",
+            "name": "7-day free trial",
+            "priceMicros": 0,
+            "allowanceMicros": 5000000,
+            "largestSize": "small",
+            "storedData": "10Gi",
+            "awakeVCPU": 2,
+            "extraUsage": false,
+            "cardTrial": {
+              "lengthHours": 0,
+              "then": "pro",
+              "acceptedFunding": [
+                "credit",
+                "debit"
+              ]
+            }
+          },
+          {
+            "plan": "pro",
+            "name": "Pro",
+            "priceMicros": 20000000,
+            "allowanceMicros": 20000000,
+            "largestSize": "large",
+            "storedData": "400Gi",
+            "awakeVCPU": 100,
+            "extraUsage": true
+          },
+          {
+            "plan": "max",
+            "name": "Max",
+            "priceMicros": 100000000,
+            "allowanceMicros": 100000000,
+            "largestSize": "xl",
+            "storedData": "2Ti",
+            "awakeVCPU": 500,
+            "extraUsage": true
+          },
+          {
+            "plan": "ultra",
+            "name": "Ultra",
+            "priceMicros": 500000000,
+            "allowanceMicros": 500000000,
+            "largestSize": "xl",
+            "storedData": "10Ti",
+            "awakeVCPU": 2500,
+            "extraUsage": true
+          }
+        ],
+        "sizeRates": [
+          {
+            "size": "xs",
+            "perHourMicros": 25000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 12500
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 25000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 50000
+              }
+            ],
+            "label": "XS",
+            "cpu": "1",
+            "memory": "2Gi",
+            "disk": "10Gi",
+            "default": true
+          },
+          {
+            "size": "small",
+            "perHourMicros": 50000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 25000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 50000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 100000
+              }
+            ],
+            "label": "Small",
+            "cpu": "2",
+            "memory": "4Gi",
+            "disk": "20Gi"
+          },
+          {
+            "size": "medium",
+            "perHourMicros": 100000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 50000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 100000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 200000
+              }
+            ],
+            "label": "Medium",
+            "cpu": "4",
+            "memory": "8Gi",
+            "disk": "40Gi"
+          },
+          {
+            "size": "large",
+            "perHourMicros": 200000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 100000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 200000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 400000
+              }
+            ],
+            "label": "Large",
+            "cpu": "8",
+            "memory": "16Gi",
+            "disk": "80Gi"
+          },
+          {
+            "size": "xl",
+            "perHourMicros": 400000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 200000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 400000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 800000
+              }
+            ],
+            "label": "XL",
+            "cpu": "16",
+            "memory": "32Gi",
+            "disk": "160Gi"
+          }
+        ],
+        "subnetSizeRates": [],
+        "storageMicrosPerGiBMonth": 50000,
+        "downloadMicrosPerGiB": 0
+      }
+    },
+    "refusal": "status: plans[2]: cardTrial: lengthHours must be positive"
+  },
+  {
+    "case": "card trial offer naming no funding type",
+    "value": {
+      "spec": {
+        "autoRefill": {
+          "enabled": false,
+          "amountMicros": 20000000
+        }
+      },
+      "status": {
+        "plan": "card_trial",
+        "periodStart": "2026-10-12T00:00:00Z",
+        "periodEnd": "2026-10-19T00:00:00Z",
+        "allowanceMicros": 5000000,
+        "usedMicros": 1250000,
+        "extraBalanceMicros": 0,
+        "extraBoughtMicros": 0,
+        "standing": "ok",
+        "lifecycle": "trial",
+        "renewal": "ok",
+        "largestSize": "small",
+        "highestTier": "standard",
+        "storedData": "10Gi",
+        "awakeVCPU": 2,
+        "cardTrial": {
+          "chargeAt": "2026-10-19T00:00:00Z",
+          "chargeMicros": 20000000,
+          "chargePlan": "pro"
+        },
+        "hasInvoices": false,
+        "sizePlans": [
+          {
+            "size": "xs",
+            "plan": "trial"
+          },
+          {
+            "size": "small",
+            "plan": "trial"
+          },
+          {
+            "size": "medium",
+            "plan": "trial"
+          },
+          {
+            "size": "large",
+            "plan": "pro"
+          },
+          {
+            "size": "xl",
+            "plan": "max"
+          }
+        ],
+        "plans": [
+          {
+            "plan": "trial",
+            "name": "Trial",
+            "priceMicros": 0,
+            "allowanceMicros": 1000000,
+            "largestSize": "medium",
+            "storedData": "10Gi",
+            "awakeVCPU": 8,
+            "extraUsage": false
+          },
+          {
+            "plan": "none",
+            "name": "No plan",
+            "priceMicros": 0,
+            "allowanceMicros": 1000000,
+            "largestSize": "medium",
+            "storedData": "10Gi",
+            "awakeVCPU": 8,
+            "extraUsage": false
+          },
+          {
+            "plan": "card_trial",
+            "name": "7-day free trial",
+            "priceMicros": 0,
+            "allowanceMicros": 5000000,
+            "largestSize": "small",
+            "storedData": "10Gi",
+            "awakeVCPU": 2,
+            "extraUsage": false,
+            "cardTrial": {
+              "lengthHours": 168,
+              "then": "pro",
+              "acceptedFunding": null
+            }
+          },
+          {
+            "plan": "pro",
+            "name": "Pro",
+            "priceMicros": 20000000,
+            "allowanceMicros": 20000000,
+            "largestSize": "large",
+            "storedData": "400Gi",
+            "awakeVCPU": 100,
+            "extraUsage": true
+          },
+          {
+            "plan": "max",
+            "name": "Max",
+            "priceMicros": 100000000,
+            "allowanceMicros": 100000000,
+            "largestSize": "xl",
+            "storedData": "2Ti",
+            "awakeVCPU": 500,
+            "extraUsage": true
+          },
+          {
+            "plan": "ultra",
+            "name": "Ultra",
+            "priceMicros": 500000000,
+            "allowanceMicros": 500000000,
+            "largestSize": "xl",
+            "storedData": "10Ti",
+            "awakeVCPU": 2500,
+            "extraUsage": true
+          }
+        ],
+        "sizeRates": [
+          {
+            "size": "xs",
+            "perHourMicros": 25000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 12500
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 25000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 50000
+              }
+            ],
+            "label": "XS",
+            "cpu": "1",
+            "memory": "2Gi",
+            "disk": "10Gi",
+            "default": true
+          },
+          {
+            "size": "small",
+            "perHourMicros": 50000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 25000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 50000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 100000
+              }
+            ],
+            "label": "Small",
+            "cpu": "2",
+            "memory": "4Gi",
+            "disk": "20Gi"
+          },
+          {
+            "size": "medium",
+            "perHourMicros": 100000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 50000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 100000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 200000
+              }
+            ],
+            "label": "Medium",
+            "cpu": "4",
+            "memory": "8Gi",
+            "disk": "40Gi"
+          },
+          {
+            "size": "large",
+            "perHourMicros": 200000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 100000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 200000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 400000
+              }
+            ],
+            "label": "Large",
+            "cpu": "8",
+            "memory": "16Gi",
+            "disk": "80Gi"
+          },
+          {
+            "size": "xl",
+            "perHourMicros": 400000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 200000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 400000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 800000
+              }
+            ],
+            "label": "XL",
+            "cpu": "16",
+            "memory": "32Gi",
+            "disk": "160Gi"
+          }
+        ],
+        "subnetSizeRates": [],
+        "storageMicrosPerGiBMonth": 50000,
+        "downloadMicrosPerGiB": 0
+      }
+    },
+    "refusal": "status: plans[2]: cardTrial: acceptedFunding must name at least one funding type"
+  },
+  {
+    "case": "card trial charge without its time",
+    "value": {
+      "spec": {
+        "autoRefill": {
+          "enabled": false,
+          "amountMicros": 20000000
+        }
+      },
+      "status": {
+        "plan": "card_trial",
+        "periodStart": "2026-10-12T00:00:00Z",
+        "periodEnd": "2026-10-19T00:00:00Z",
+        "allowanceMicros": 5000000,
+        "usedMicros": 1250000,
+        "extraBalanceMicros": 0,
+        "extraBoughtMicros": 0,
+        "standing": "ok",
+        "lifecycle": "trial",
+        "renewal": "ok",
+        "largestSize": "small",
+        "highestTier": "standard",
+        "storedData": "10Gi",
+        "awakeVCPU": 2,
+        "cardTrial": {
+          "chargeAt": "0001-01-01T00:00:00Z",
+          "chargeMicros": 20000000,
+          "chargePlan": "pro"
+        },
+        "hasInvoices": false,
+        "sizePlans": [
+          {
+            "size": "xs",
+            "plan": "trial"
+          },
+          {
+            "size": "small",
+            "plan": "trial"
+          },
+          {
+            "size": "medium",
+            "plan": "trial"
+          },
+          {
+            "size": "large",
+            "plan": "pro"
+          },
+          {
+            "size": "xl",
+            "plan": "max"
+          }
+        ],
+        "plans": [
+          {
+            "plan": "trial",
+            "name": "Trial",
+            "priceMicros": 0,
+            "allowanceMicros": 1000000,
+            "largestSize": "medium",
+            "storedData": "10Gi",
+            "awakeVCPU": 8,
+            "extraUsage": false
+          },
+          {
+            "plan": "none",
+            "name": "No plan",
+            "priceMicros": 0,
+            "allowanceMicros": 1000000,
+            "largestSize": "medium",
+            "storedData": "10Gi",
+            "awakeVCPU": 8,
+            "extraUsage": false
+          },
+          {
+            "plan": "card_trial",
+            "name": "7-day free trial",
+            "priceMicros": 0,
+            "allowanceMicros": 5000000,
+            "largestSize": "small",
+            "storedData": "10Gi",
+            "awakeVCPU": 2,
+            "extraUsage": false,
+            "cardTrial": {
+              "lengthHours": 168,
+              "then": "pro",
+              "acceptedFunding": [
+                "credit",
+                "debit"
+              ]
+            }
+          },
+          {
+            "plan": "pro",
+            "name": "Pro",
+            "priceMicros": 20000000,
+            "allowanceMicros": 20000000,
+            "largestSize": "large",
+            "storedData": "400Gi",
+            "awakeVCPU": 100,
+            "extraUsage": true
+          },
+          {
+            "plan": "max",
+            "name": "Max",
+            "priceMicros": 100000000,
+            "allowanceMicros": 100000000,
+            "largestSize": "xl",
+            "storedData": "2Ti",
+            "awakeVCPU": 500,
+            "extraUsage": true
+          },
+          {
+            "plan": "ultra",
+            "name": "Ultra",
+            "priceMicros": 500000000,
+            "allowanceMicros": 500000000,
+            "largestSize": "xl",
+            "storedData": "10Ti",
+            "awakeVCPU": 2500,
+            "extraUsage": true
+          }
+        ],
+        "sizeRates": [
+          {
+            "size": "xs",
+            "perHourMicros": 25000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 12500
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 25000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 50000
+              }
+            ],
+            "label": "XS",
+            "cpu": "1",
+            "memory": "2Gi",
+            "disk": "10Gi",
+            "default": true
+          },
+          {
+            "size": "small",
+            "perHourMicros": 50000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 25000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 50000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 100000
+              }
+            ],
+            "label": "Small",
+            "cpu": "2",
+            "memory": "4Gi",
+            "disk": "20Gi"
+          },
+          {
+            "size": "medium",
+            "perHourMicros": 100000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 50000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 100000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 200000
+              }
+            ],
+            "label": "Medium",
+            "cpu": "4",
+            "memory": "8Gi",
+            "disk": "40Gi"
+          },
+          {
+            "size": "large",
+            "perHourMicros": 200000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 100000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 200000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 400000
+              }
+            ],
+            "label": "Large",
+            "cpu": "8",
+            "memory": "16Gi",
+            "disk": "80Gi"
+          },
+          {
+            "size": "xl",
+            "perHourMicros": 400000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 200000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 400000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 800000
+              }
+            ],
+            "label": "XL",
+            "cpu": "16",
+            "memory": "32Gi",
+            "disk": "160Gi"
+          }
+        ],
+        "subnetSizeRates": [],
+        "storageMicrosPerGiBMonth": 50000,
+        "downloadMicrosPerGiB": 0
+      }
+    },
+    "refusal": "status: cardTrial: chargeAt is required"
+  },
+  {
+    "case": "negative card trial charge",
+    "value": {
+      "spec": {
+        "autoRefill": {
+          "enabled": false,
+          "amountMicros": 20000000
+        }
+      },
+      "status": {
+        "plan": "card_trial",
+        "periodStart": "2026-10-12T00:00:00Z",
+        "periodEnd": "2026-10-19T00:00:00Z",
+        "allowanceMicros": 5000000,
+        "usedMicros": 1250000,
+        "extraBalanceMicros": 0,
+        "extraBoughtMicros": 0,
+        "standing": "ok",
+        "lifecycle": "trial",
+        "renewal": "ok",
+        "largestSize": "small",
+        "highestTier": "standard",
+        "storedData": "10Gi",
+        "awakeVCPU": 2,
+        "cardTrial": {
+          "chargeAt": "2026-10-19T00:00:00Z",
+          "chargeMicros": -1,
+          "chargePlan": "pro"
+        },
+        "hasInvoices": false,
+        "sizePlans": [
+          {
+            "size": "xs",
+            "plan": "trial"
+          },
+          {
+            "size": "small",
+            "plan": "trial"
+          },
+          {
+            "size": "medium",
+            "plan": "trial"
+          },
+          {
+            "size": "large",
+            "plan": "pro"
+          },
+          {
+            "size": "xl",
+            "plan": "max"
+          }
+        ],
+        "plans": [
+          {
+            "plan": "trial",
+            "name": "Trial",
+            "priceMicros": 0,
+            "allowanceMicros": 1000000,
+            "largestSize": "medium",
+            "storedData": "10Gi",
+            "awakeVCPU": 8,
+            "extraUsage": false
+          },
+          {
+            "plan": "none",
+            "name": "No plan",
+            "priceMicros": 0,
+            "allowanceMicros": 1000000,
+            "largestSize": "medium",
+            "storedData": "10Gi",
+            "awakeVCPU": 8,
+            "extraUsage": false
+          },
+          {
+            "plan": "card_trial",
+            "name": "7-day free trial",
+            "priceMicros": 0,
+            "allowanceMicros": 5000000,
+            "largestSize": "small",
+            "storedData": "10Gi",
+            "awakeVCPU": 2,
+            "extraUsage": false,
+            "cardTrial": {
+              "lengthHours": 168,
+              "then": "pro",
+              "acceptedFunding": [
+                "credit",
+                "debit"
+              ]
+            }
+          },
+          {
+            "plan": "pro",
+            "name": "Pro",
+            "priceMicros": 20000000,
+            "allowanceMicros": 20000000,
+            "largestSize": "large",
+            "storedData": "400Gi",
+            "awakeVCPU": 100,
+            "extraUsage": true
+          },
+          {
+            "plan": "max",
+            "name": "Max",
+            "priceMicros": 100000000,
+            "allowanceMicros": 100000000,
+            "largestSize": "xl",
+            "storedData": "2Ti",
+            "awakeVCPU": 500,
+            "extraUsage": true
+          },
+          {
+            "plan": "ultra",
+            "name": "Ultra",
+            "priceMicros": 500000000,
+            "allowanceMicros": 500000000,
+            "largestSize": "xl",
+            "storedData": "10Ti",
+            "awakeVCPU": 2500,
+            "extraUsage": true
+          }
+        ],
+        "sizeRates": [
+          {
+            "size": "xs",
+            "perHourMicros": 25000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 12500
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 25000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 50000
+              }
+            ],
+            "label": "XS",
+            "cpu": "1",
+            "memory": "2Gi",
+            "disk": "10Gi",
+            "default": true
+          },
+          {
+            "size": "small",
+            "perHourMicros": 50000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 25000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 50000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 100000
+              }
+            ],
+            "label": "Small",
+            "cpu": "2",
+            "memory": "4Gi",
+            "disk": "20Gi"
+          },
+          {
+            "size": "medium",
+            "perHourMicros": 100000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 50000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 100000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 200000
+              }
+            ],
+            "label": "Medium",
+            "cpu": "4",
+            "memory": "8Gi",
+            "disk": "40Gi"
+          },
+          {
+            "size": "large",
+            "perHourMicros": 200000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 100000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 200000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 400000
+              }
+            ],
+            "label": "Large",
+            "cpu": "8",
+            "memory": "16Gi",
+            "disk": "80Gi"
+          },
+          {
+            "size": "xl",
+            "perHourMicros": 400000,
+            "tierRates": [
+              {
+                "tier": "economy",
+                "perHourMicros": 200000
+              },
+              {
+                "tier": "standard",
+                "perHourMicros": 400000
+              },
+              {
+                "tier": "performance",
+                "perHourMicros": 800000
+              }
+            ],
+            "label": "XL",
+            "cpu": "16",
+            "memory": "32Gi",
+            "disk": "160Gi"
+          }
+        ],
+        "subnetSizeRates": [],
+        "storageMicrosPerGiBMonth": 50000,
+        "downloadMicrosPerGiB": 0
+      }
+    },
+    "refusal": "status: cardTrial: chargeMicros must not be negative"
   }
 ]

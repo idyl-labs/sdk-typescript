@@ -131,7 +131,10 @@ export const ERROR_CODE_PLAN_CHANGE_UNAVAILABLE = "PLAN_CHANGE_UNAVAILABLE";
 
 /**
  * Returned with HTTP 422 when a plan change names a plan the platform does
- * not offer: one `AccountBillingStatus.plans` does not list.
+ * not offer: one `AccountBillingStatus.plans` does not list. A change to
+ * `card_trial` that `plans` does not list because the person has had the
+ * free trial is refused with {@link ERROR_CODE_CARD_TRIAL_UNAVAILABLE}
+ * instead.
  */
 export const ERROR_CODE_PLAN_NOT_OFFERED = "PLAN_NOT_OFFERED";
 
@@ -171,6 +174,25 @@ export const ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP =
  * the trial, unless another Account has taken that one first.
  */
 export const ERROR_CODE_TRIAL_LIMIT_REACHED = "TRIAL_LIMIT_REACHED";
+
+/**
+ * Why a plan change to `card_trial` is not made: the free trial is given
+ * once per card and once per person. It refuses the change at once when the
+ * person has had the free trial, before any checkout, and it is the reason a
+ * change fails with when the card given at checkout has had it. It does not
+ * say which. The card is not charged, the plan in force is unchanged, and a
+ * paid plan can still be chosen. It carries no details.
+ */
+export const ERROR_CODE_CARD_TRIAL_UNAVAILABLE = "CARD_TRIAL_UNAVAILABLE";
+
+/**
+ * The reason a plan change to `card_trial` fails when the card given at
+ * checkout has a funding type the platform does not accept for the free
+ * trial, such as `prepaid`; `BillingCardTrialTerms.acceptedFunding` lists
+ * the types it accepts. The card is not charged, the plan in force is
+ * unchanged, and the same card can still pay for a paid plan.
+ */
+export const ERROR_CODE_CARD_TRIAL_CARD_TYPE = "CARD_TRIAL_CARD_TYPE";
 
 /** The details key of a `SIZE_NOT_IN_PLAN` refusal naming the size refused, a `ComputerSize` string. */
 export const SIZE_NOT_IN_PLAN_DETAIL_SIZE = "size";

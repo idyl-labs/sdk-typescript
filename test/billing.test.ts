@@ -4,12 +4,16 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   ApiError,
+  ERROR_CODE_CARD_TRIAL_CARD_TYPE,
+  ERROR_CODE_CARD_TRIAL_UNAVAILABLE,
   Idyl,
   MICROS_PER_DOLLAR,
   TransportError,
   isBillingPlanChangeStateFinal,
   isAccountUnavailable,
   isBillingPurchaseStateFinal,
+  isCardTrialCardType,
+  isCardTrialUnavailable,
   isOutOfUsage,
   sizeBelowUsage,
   sizeNotInPlan,
@@ -20,9 +24,12 @@ import {
   decodeAccountBilling,
   encodeAccountBilling,
   decodeBillingPlanChange,
+  encodeBillingPlanChange,
   encodeUpdateAccountBillingRequest,
   updateAccountBillingRequestShape,
   validateAccountBilling,
+  validateBillingCardFunding,
+  validateBillingCardTrialTerms,
   validateBillingNetwork,
   validateBillingPlan,
   validateBillingPlanChange,
@@ -699,6 +706,99 @@ describe("idyl.billing", () => {
     expect(own.status).not.toHaveProperty("network");
   });
 
+  // Contract: the card trial's offer carries its terms, read as served: its
+  // length in hours, the plan the card is charged for after it, and the
+  // funding types that can start it; no other offer carries terms. While the
+  // card trial is in force the status carries the coming charge, and a
+  // status on any other plan carries none.
+  it("reads the card trial's offer and the coming charge", async () => {
+    const responses = [
+      json({ billing: golden("billing.card-trial.json") }),
+      served("billing.get-response.json"),
+    ];
+    const { idyl } = network(() => responses.shift());
+
+    const onTrial = await idyl.billing.get();
+    expect(onTrial.status.plan).toBe("card_trial");
+    expect(onTrial.status.cardTrial).toEqual({
+      chargeAt: "2026-10-19T00:00:00Z",
+      chargeMicros: 20 * MICROS_PER_DOLLAR,
+      chargePlan: "pro",
+    });
+    expect(onTrial.status.cardTrial?.chargeAt).toBe(onTrial.status.periodEnd);
+    expect(Object.isFrozen(onTrial.status.cardTrial)).toBe(true);
+    const offer = onTrial.status.plans.find(
+      (plan) => plan.plan === "card_trial",
+    );
+    expect(offer?.name).toBe("7-day free trial");
+    expect(offer?.cardTrial).toEqual({
+      lengthHours: 168,
+      then: "pro",
+      acceptedFunding: ["credit", "debit"],
+    });
+    expect(Object.isFrozen(offer?.cardTrial?.acceptedFunding)).toBe(true);
+    for (const other of onTrial.status.plans) {
+      if (other.plan !== "card_trial") {
+        expect(other).not.toHaveProperty("cardTrial");
+      }
+    }
+
+    const offPlan = await idyl.billing.get();
+    expect(offPlan.status).not.toHaveProperty("cardTrial");
+  });
+
+  // Contract: a change to card_trial is the plan change every plan uses: its
+  // body names the plan, and the change waits at Checkout. A change whose
+  // card is refused fails with the reason the platform states, and the
+  // reason is read as served.
+  it("starts the card trial with a plan change and reads a failed start", async () => {
+    const responses = [
+      served("billing-plan-change.create-response.json"),
+      json({
+        planChange: golden(
+          "billing-plan-change.failed-card-trial-card-type.json",
+        ),
+      }),
+    ];
+    const { idyl, bodies, calls } = network(() => responses.shift());
+
+    const pending = await idyl.billing.createPlanChange({ plan: "card_trial" });
+    expect(pending.state).toBe("pending");
+    expect(pending.action?.kind).toBe("checkout");
+    const failed = await idyl.billing.getPlanChange(pending.id);
+    expect(failed).toEqual({
+      id: planChangeId,
+      plan: "card_trial",
+      state: "failed",
+      reason: ERROR_CODE_CARD_TRIAL_CARD_TYPE,
+    });
+
+    expect(bodies).toEqual([{ plan: "card_trial" }]);
+    expect(calls()).toEqual([
+      `POST ${billingPath}/plan-changes`,
+      `GET ${billingPath}/plan-changes/${planChangeId}`,
+    ]);
+  });
+
+  // Contract: a change to card_trial the platform refuses at once rejects
+  // with the ApiError it served, which isCardTrialUnavailable recognises.
+  it("rejects a card trial start refused at once", async () => {
+    const refusals = golden("billing.served-refusals.json");
+    const { idyl } = network(
+      () =>
+        new Response(JSON.stringify(refusals["cardTrialUnavailable"]), {
+          status: 422,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const error: unknown = await idyl.billing
+      .createPlanChange({ plan: "card_trial" })
+      .catch((e: unknown) => e);
+    expect(isCardTrialUnavailable(error)).toBe(true);
+    expect((error as ApiError).code).toBe(ERROR_CODE_CARD_TRIAL_UNAVAILABLE);
+    expect((error as ApiError).details).toBeUndefined();
+  });
+
   // Contract: each plan states the vCPU an Account on it keeps awake at
   // once, and a status under a rate card with a free trial states how long
   // files are kept and when each deletion warning goes, in milliseconds,
@@ -904,6 +1004,131 @@ describe("billing contract", () => {
     ).toBe("status: network: groups must name at least one group");
   });
 
+  // Contract: the card trial's terms state a positive length, a plan in
+  // identifier form and at least one funding type, each in identifier form;
+  // a funding type this package does not name is carried and valid. The
+  // coming charge states an instant, an amount that is not negative and a
+  // plan. Each refusal names its path. A list the document states as null
+  // is written back as null and refused.
+  it("judges the card trial as the reference contract does", () => {
+    const read = decodeAccountBilling(golden("billing.card-trial.json"));
+    expect(() => {
+      validateAccountBilling(read);
+    }).not.toThrow();
+    expect(encodeAccountBilling(read)).toEqual(
+      golden("billing.card-trial.json"),
+    );
+
+    const terms = { lengthHours: 168, then: "pro", acceptedFunding: [] };
+    expect(() => {
+      validateBillingCardTrialTerms({
+        ...terms,
+        acceptedFunding: ["credit", "charge_card"],
+      });
+    }).not.toThrow();
+    for (const funding of ["credit", "debit", "prepaid", "unknown"]) {
+      expect(() => {
+        validateBillingCardFunding(funding);
+      }).not.toThrow();
+    }
+    expect(
+      refusal(() => {
+        validateBillingCardTrialTerms({
+          ...terms,
+          acceptedFunding: ["Credit"],
+        });
+      }),
+    ).toBe(
+      'acceptedFunding[0]: card funding type "Credit" must be 1 to 63 lowercase letters, digits and underscores, beginning with a letter',
+    );
+    expect(
+      refusal(() => {
+        validateBillingCardTrialTerms(terms);
+      }),
+    ).toBe("acceptedFunding must name at least one funding type");
+    expect(
+      refusal(() => {
+        validateBillingCardTrialTerms({
+          ...terms,
+          lengthHours: 0,
+          acceptedFunding: ["credit"],
+        });
+      }),
+    ).toBe("lengthHours must be positive");
+
+    const [trial, none, offer, ...rest] = read.status.plans;
+    const cardTrial = read.status.cardTrial;
+    if (
+      trial === undefined ||
+      none === undefined ||
+      offer?.cardTrial === undefined ||
+      cardTrial === undefined
+    ) {
+      throw new Error("the golden states no card trial");
+    }
+    const offerTerms = offer.cardTrial;
+    const withOffer = (then: string) => ({
+      ...read,
+      status: {
+        ...read.status,
+        plans: [
+          trial,
+          none,
+          { ...offer, cardTrial: { ...offerTerms, then } },
+          ...rest,
+        ],
+      },
+    });
+    expect(
+      refusal(() => {
+        validateAccountBilling(withOffer("Pro"));
+      }),
+    ).toBe(
+      'status: plans[2]: cardTrial: then: billing plan "Pro" must be 1 to 63 lowercase letters, digits and underscores, beginning with a letter',
+    );
+    expect(
+      refusal(() => {
+        validateAccountBilling({
+          ...read,
+          status: {
+            ...read.status,
+            cardTrial: { ...cardTrial, chargePlan: "" },
+          },
+        });
+      }),
+    ).toBe("status: cardTrial: chargePlan: billing plan is required");
+
+    const document = golden("billing.card-trial.json");
+    const status = document["status"] as JsonObject;
+    const plans = status["plans"] as JsonObject[];
+    const nullFunding = {
+      ...document,
+      status: {
+        ...status,
+        plans: plans.map((plan) =>
+          plan["plan"] === "card_trial"
+            ? {
+                ...plan,
+                cardTrial: {
+                  ...(plan["cardTrial"] as JsonObject),
+                  acceptedFunding: null,
+                },
+              }
+            : plan,
+        ),
+      },
+    };
+    const readNull = decodeAccountBilling(nullFunding);
+    expect(encodeAccountBilling(readNull)).toEqual(nullFunding);
+    expect(
+      refusal(() => {
+        validateAccountBilling(readNull);
+      }),
+    ).toBe(
+      "status: plans[2]: cardTrial: acceptedFunding must name at least one funding type",
+    );
+  });
+
   // Contract: a size's tier rates name economy, standard and performance
   // once each, lowest first, with rates that are not negative and the
   // standard rate equal to the size's own; a highest tier is one this
@@ -1051,9 +1276,9 @@ describe("billing contract", () => {
     expect(change.effectiveAt).toBeUndefined();
   });
 
-  // Contract: a failed plan change carries one of the four reasons the
-  // reference contract names; a reason it does not name, or none, is
-  // refused.
+  // Contract: a failed plan change carries one of the six reasons the
+  // reference contract names, the card trial's two among them; a reason it
+  // does not name, or none, is refused.
   it("judges a failed plan change's reason as the reference contract does", () => {
     const failed = (reason?: string) =>
       decodeBillingPlanChange({
@@ -1067,11 +1292,20 @@ describe("billing contract", () => {
       "ACTION_EXPIRED",
       "PLAN_CHANGE_SUPERSEDED",
       "PLAN_CHANGE_UNAVAILABLE",
+      "CARD_TRIAL_UNAVAILABLE",
+      "CARD_TRIAL_CARD_TYPE",
     ]) {
       expect(() => {
         validateBillingPlanChange(failed(reason));
       }).not.toThrow();
     }
+    const cardType = decodeBillingPlanChange(
+      golden("billing-plan-change.failed-card-trial-card-type.json"),
+    );
+    expect(cardType.reason).toBe("CARD_TRIAL_CARD_TYPE");
+    expect(encodeBillingPlanChange(cardType)).toEqual(
+      golden("billing-plan-change.failed-card-trial-card-type.json"),
+    );
     for (const reason of [undefined, "SPEND_CAP_REACHED"]) {
       expect(() => {
         validateBillingPlanChange(failed(reason));
@@ -1100,6 +1334,18 @@ describe("billing refusal helpers", () => {
     expect(isAccountUnavailable(apiError("ACCOUNT_UNAVAILABLE"))).toBe(true);
     expect(isAccountUnavailable(apiError("OUT_OF_USAGE"))).toBe(false);
     expect(isAccountUnavailable(new Error("ACCOUNT_UNAVAILABLE"))).toBe(false);
+    expect(isCardTrialUnavailable(apiError("CARD_TRIAL_UNAVAILABLE"))).toBe(
+      true,
+    );
+    expect(isCardTrialUnavailable(apiError("CARD_TRIAL_CARD_TYPE"))).toBe(
+      false,
+    );
+    expect(isCardTrialUnavailable(new Error("CARD_TRIAL_UNAVAILABLE"))).toBe(
+      false,
+    );
+    expect(isCardTrialCardType(apiError("CARD_TRIAL_CARD_TYPE"))).toBe(true);
+    expect(isCardTrialCardType(apiError("CARD_TRIAL_UNAVAILABLE"))).toBe(false);
+    expect(isCardTrialCardType(new Error("CARD_TRIAL_CARD_TYPE"))).toBe(false);
 
     expect(
       sizeNotInPlan(

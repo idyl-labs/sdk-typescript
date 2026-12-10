@@ -82,6 +82,8 @@ import {
 import { prefixed } from "../resource/validation.js";
 import {
   ERROR_CODE_ACTION_EXPIRED,
+  ERROR_CODE_CARD_TRIAL_CARD_TYPE,
+  ERROR_CODE_CARD_TRIAL_UNAVAILABLE,
   ERROR_CODE_PAYMENT_DECLINED,
   ERROR_CODE_PAYMENT_DISPUTED,
   ERROR_CODE_PLAN_CHANGE_SUPERSEDED,
@@ -119,9 +121,24 @@ export { validateComputerSize, type ComputerSize };
  * - `pro`: the first paid plan.
  * - `max`: the paid plan with five times Pro's allowance.
  * - `ultra`: the paid plan with 25 times Pro's allowance.
+ * - `card_trial`: the free trial an Account starts by giving a card, read
+ *   by its offer's `name`, such as `7-day free trial`. It is offered only
+ *   while the platform lists it in {@link AccountBillingStatus.plans}. It
+ *   is free for the length its offer states
+ *   ({@link BillingPlanOffer.cardTrial}), after which the card given at
+ *   checkout is charged for the plan the offer names in `then`, and the
+ *   Account is on that plan. It is given once per card and once per person.
+ *   While it is in force, {@link AccountBillingStatus.cardTrial} states the
+ *   coming charge.
  */
 export type BillingPlan =
-  "trial" | "none" | "pro" | "max" | "ultra" | (string & Record<never, never>);
+  | "trial"
+  | "none"
+  | "pro"
+  | "max"
+  | "ultra"
+  | "card_trial"
+  | (string & Record<never, never>);
 
 const BILLING_PLAN_FORM = /^[a-z][a-z0-9_]{0,62}$/u;
 
@@ -616,6 +633,53 @@ export function validateBillingScheduledChange(
   });
 }
 
+/**
+ * The charge that ends an Account's free period on `card_trial`: when the
+ * card given at checkout is charged, how much, and for which plan. A plan
+ * change to `none` before `chargeAt` cancels the trial at once and nothing
+ * is charged; a plan change to a paid plan charges the card at once
+ * instead.
+ */
+export interface BillingCardTrial {
+  /**
+   * When the card is charged and the free period ends. It equals
+   * {@link AccountBillingStatus.periodEnd}. Always written.
+   */
+  readonly chargeAt: string;
+  /**
+   * What the card is charged at `chargeAt`: `chargePlan`'s price for one
+   * month, before tax, which Stripe adds when it charges, in micro-dollars.
+   * Always written.
+   */
+  readonly chargeMicros: Integer;
+  /** The plan the Account is on once the charge is paid. Always written. */
+  readonly chargePlan: BillingPlan;
+}
+
+/** The wire shape of the charge that ends a card trial's free period. */
+export const billingCardTrialShape: Shape<BillingCardTrial> =
+  object<BillingCardTrial>({
+    chargeAt: always(timestampShape),
+    chargeMicros: always(microsShape),
+    chargePlan: always(string<BillingPlan>()),
+  });
+
+/**
+ * Judges the charge: an instant, an amount that is not negative, and a plan
+ * in identifier form. Throws a `TypeError`.
+ */
+export function validateBillingCardTrial(trial: BillingCardTrial): void {
+  if (isZeroInstant(trial.chargeAt)) {
+    throw new TypeError("chargeAt is required");
+  }
+  if (isNegative(trial.chargeMicros)) {
+    throw new TypeError("chargeMicros must not be negative");
+  }
+  prefixed("chargePlan", () => {
+    validateBillingPlan(trial.chargePlan);
+  });
+}
+
 /** Why and when the platform turned auto-refill off. */
 export interface BillingAutoRefillStop {
   /**
@@ -684,6 +748,113 @@ export function validateBillingSizePlan(sizePlan: BillingSizePlan): void {
   });
 }
 
+/**
+ * A card's funding type, as the card's issuer reports it. The tokens this
+ * SDK names are:
+ *
+ * - `credit`: a credit card.
+ * - `debit`: a debit card.
+ * - `prepaid`: a prepaid card.
+ * - `unknown`: a card whose issuer does not report its funding type.
+ *
+ * The types are reported by the issuer and may grow, so a funding type is
+ * an identifier rather than a closed set: a token this SDK does not name is
+ * carried as a string, and {@link validateBillingCardFunding} judges only
+ * its form.
+ */
+export type BillingCardFunding =
+  "credit" | "debit" | "prepaid" | "unknown" | (string & Record<never, never>);
+
+/**
+ * Judges that the funding type is in the form every funding type takes: 1
+ * to 63 lowercase letters, digits and underscores, beginning with a letter.
+ * Throws a `TypeError`.
+ */
+export function validateBillingCardFunding(funding: BillingCardFunding): void {
+  if (funding === "") throw new TypeError("card funding type is required");
+  if (!BILLING_PLAN_FORM.test(funding)) {
+    throw new TypeError(
+      `card funding type ${JSON.stringify(funding)} must be 1 to 63 lowercase letters, digits and underscores, beginning with a letter`,
+    );
+  }
+}
+
+/**
+ * A list the platform writes as a Go slice with no `omitempty`: an array, or
+ * `null` for a list it never set, which is also what an absent field reads
+ * as. Each is written back as it was read.
+ */
+function slice<T>(element: Shape<T>): Shape<readonly T[] | null> {
+  const list = array(element);
+  return {
+    unknownFields: list.unknownFields,
+    decode: (value, path, mode, numberToken) =>
+      value === null ? null : list.decode(value, path, mode, numberToken),
+    encode: (value) => (value === null ? null : list.encode(value)),
+    zero: () => null,
+    isZero: (value) => value === null,
+    isEmpty: (value) => value === null || value.length === 0,
+  };
+}
+
+/**
+ * The terms of the `card_trial` offer, from which a client states the offer
+ * before the card is given: how long it is free, the plan the card is
+ * charged for after it, and the cards that can start it. The offer of
+ * `then` in {@link AccountBillingStatus.plans} gives that plan's name and
+ * price.
+ */
+export interface BillingCardTrialTerms {
+  /**
+   * How long the trial is free, in whole hours from when the card is
+   * accepted, such as 168 for 7 days. Always written.
+   */
+  readonly lengthHours: Integer;
+  /** The plan the card is charged for when the free period ends. Always written. */
+  readonly then: BillingPlan;
+  /**
+   * The funding types a card can have to start the trial, such as `credit`
+   * and `debit`. A card of a type the platform does not accept fails the
+   * change with `ERROR_CODE_CARD_TRIAL_CARD_TYPE`. The platform lists only
+   * the types it names, never `unknown`. Always written; `null` when the
+   * document states no list, which {@link validateBillingCardTrialTerms}
+   * refuses.
+   */
+  readonly acceptedFunding: readonly BillingCardFunding[] | null;
+}
+
+/** The wire shape of the card trial's terms. */
+export const billingCardTrialTermsShape: Shape<BillingCardTrialTerms> =
+  object<BillingCardTrialTerms>({
+    lengthHours: always(integer({ unsigned: false, bits: 64 })),
+    then: always(string<BillingPlan>()),
+    acceptedFunding: always(slice(string<BillingCardFunding>())),
+  });
+
+/**
+ * Judges the terms: a positive length, a plan in identifier form, and at
+ * least one funding type, each in identifier form. Throws a `TypeError`.
+ */
+export function validateBillingCardTrialTerms(
+  terms: BillingCardTrialTerms,
+): void {
+  if (BigInt(terms.lengthHours) <= 0n) {
+    throw new TypeError("lengthHours must be positive");
+  }
+  prefixed("then", () => {
+    validateBillingPlan(terms.then);
+  });
+  const funding = terms.acceptedFunding ?? [];
+  if (funding.length === 0) {
+    throw new TypeError("acceptedFunding must name at least one funding type");
+  }
+  funding.forEach((type, index) => {
+    prefixed(`acceptedFunding[${String(index)}]`, () => {
+      validateBillingCardFunding(type);
+    });
+  });
+}
+
 /** A plan as it is offered. */
 export interface BillingPlanOffer {
   /** Identifies the plan. Always written. */
@@ -718,6 +889,11 @@ export interface BillingPlanOffer {
    * auto-refill. Always written.
    */
   readonly extraUsage: boolean;
+  /**
+   * The terms of the free trial an Account starts by giving a card, carried
+   * by the `card_trial` offer only. `undefined` on every other offer.
+   */
+  readonly cardTrial?: BillingCardTrialTerms;
 }
 
 /** The wire shape of a plan offer. */
@@ -731,12 +907,14 @@ export const billingPlanOfferShape: Shape<BillingPlanOffer> =
     storedData: omitZero(volumeQuantityShape),
     awakeVCPU: omitEmpty(integer({ unsigned: false, bits: 64 })),
     extraUsage: always(boolean()),
+    cardTrial: pointer(billingCardTrialTermsShape),
   });
 
 /**
  * Judges the offer: a plan in identifier form, a name, amounts and an awake
- * vCPU limit that are not negative, a size in identifier form, and a valid
- * stored-data limit when one is stated. Throws a `TypeError`.
+ * vCPU limit that are not negative, a size in identifier form, a valid
+ * stored-data limit when one is stated, and valid card trial terms when
+ * they are carried. Throws a `TypeError`.
  */
 export function validateBillingPlanOffer(offer: BillingPlanOffer): void {
   prefixed("plan", () => {
@@ -753,6 +931,12 @@ export function validateBillingPlanOffer(offer: BillingPlanOffer): void {
     validateComputerSize(offer.largestSize);
   });
   validateStoredData(offer.storedData);
+  const terms = offer.cardTrial;
+  if (terms !== undefined) {
+    prefixed("cardTrial", () => {
+      validateBillingCardTrialTerms(terms);
+    });
+  }
 }
 
 /**
@@ -992,6 +1176,11 @@ export interface AccountBillingStatus {
    */
   readonly scheduledChange?: BillingScheduledChange;
   /**
+   * The charge that ends the free period, carried while the plan in force is
+   * `card_trial`; `undefined` otherwise.
+   */
+  readonly cardTrial?: BillingCardTrial;
+  /**
    * Why the platform turned auto-refill off on its own; `undefined` when it
    * did not. It is cleared when auto-refill is turned on again.
    */
@@ -1061,6 +1250,7 @@ export const accountBillingStatusShape: Shape<AccountBillingStatus> =
     fileRetention: omitZero(durationShape),
     deletionWarnings: omitEmpty(array(durationShape)),
     scheduledChange: pointer(billingScheduledChangeShape),
+    cardTrial: pointer(billingCardTrialShape),
     autoRefillStopped: pointer(billingAutoRefillStopShape),
     hasInvoices: always(boolean()),
     sizePlans: always(array(billingSizePlanShape)),
@@ -1077,8 +1267,8 @@ export const accountBillingStatusShape: Shape<AccountBillingStatus> =
  * stated; a period whose end follows its start; amounts and rates that are
  * not negative, with no more used than allowed; a withheld allowance with a
  * reason this SDK names and a zero amount; a valid stored-data limit when
- * one is stated; a valid scheduled change, auto-refill stop and network when
- * each is stated; sizes named
+ * one is stated; a valid scheduled change, card trial charge, auto-refill
+ * stop and network when each is stated; sizes named
  * once each in `sizePlans`; plans listed once
  * each; the plan in force and the scheduled plan among `plans`; rates for
  * sizes in identifier form, each once, that are not negative, with tier rates
@@ -1150,6 +1340,12 @@ export function validateAccountBillingStatus(
   if (scheduled !== undefined) {
     prefixed("scheduledChange", () => {
       validateBillingScheduledChange(scheduled);
+    });
+  }
+  const cardTrial = status.cardTrial;
+  if (cardTrial !== undefined) {
+    prefixed("cardTrial", () => {
+      validateBillingCardTrial(cardTrial);
     });
   }
   const stopped = status.autoRefillStopped;
@@ -1608,6 +1804,27 @@ export function isBillingPlanChangeStateFinal(
  * - From `trial` or `none` to a paid plan, the change waits for the user in Stripe
  *   Checkout (`checkout`) and is applied once Stripe confirms the first
  *   payment.
+ * - To `card_trial` from `trial` or `none`, the change waits for the user
+ *   in Stripe Checkout (`checkout`), where the card is given and nothing is
+ *   charged, and is applied once the checkout completes and the card is
+ *   accepted. {@link AccountBillingStatus.plans} lists the plan only while
+ *   the platform offers it and the Account may start one. A change to it
+ *   while the platform does not offer it is refused with
+ *   `PLAN_NOT_OFFERED`. A change to it for a person who has had the free
+ *   trial is refused at once with `CARD_TRIAL_UNAVAILABLE`, before any
+ *   checkout. Only the card's own facts wait for the checkout: a card that
+ *   has had the free trial fails the change with `CARD_TRIAL_UNAVAILABLE`,
+ *   and a card of a funding type the platform does not accept for it
+ *   ({@link BillingCardTrialTerms.acceptedFunding}) fails it with
+ *   `CARD_TRIAL_CARD_TYPE`. Either way the card is not charged and the plan
+ *   is as it was.
+ * - From `card_trial` to a paid plan, the change ends the free period and
+ *   charges the card at once, as an upgrade does: a charge the card's issuer
+ *   asks the user to authenticate waits for the user (`confirm_payment`),
+ *   and a declined charge fails the change with `PAYMENT_DECLINED`. It is
+ *   applied once the payment is confirmed.
+ * - From `card_trial` to `none`, it cancels the free trial at once with no
+ *   charge: the change is applied at once and the Account is on `none`.
  * - To a plan with a higher price, it is an upgrade: it takes effect at
  *   once, a new period starts with the new plan's whole allowance, what was
  *   left of the old allowance expires, and Stripe charges the saved card the
@@ -1639,8 +1856,9 @@ export interface BillingPlanChange {
   readonly state: BillingPlanChangeState;
   /**
    * Why a failed change was not made: `PAYMENT_DECLINED`,
-   * `ACTION_EXPIRED`, `PLAN_CHANGE_SUPERSEDED` or
-   * `PLAN_CHANGE_UNAVAILABLE`. Only a failed change carries one.
+   * `ACTION_EXPIRED`, `PLAN_CHANGE_SUPERSEDED`, `PLAN_CHANGE_UNAVAILABLE`,
+   * `CARD_TRIAL_UNAVAILABLE` or `CARD_TRIAL_CARD_TYPE`. Only a failed change
+   * carries one.
    */
   readonly reason?: string;
   /** The payment the user completes in Stripe, carried by a pending change that waits for one. */
@@ -1693,6 +1911,8 @@ export function validateBillingPlanChange(change: BillingPlanChange): void {
     ERROR_CODE_ACTION_EXPIRED,
     ERROR_CODE_PLAN_CHANGE_SUPERSEDED,
     ERROR_CODE_PLAN_CHANGE_UNAVAILABLE,
+    ERROR_CODE_CARD_TRIAL_UNAVAILABLE,
+    ERROR_CODE_CARD_TRIAL_CARD_TYPE,
   );
   validatePendingAction(change.state === "pending", change.action);
   const effective = change.state === "applied" || change.state === "scheduled";

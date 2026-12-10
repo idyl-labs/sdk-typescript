@@ -312,6 +312,28 @@ export const ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP =
  */
 export const ERROR_CODE_TRIAL_LIMIT_REACHED = "TRIAL_LIMIT_REACHED";
 
+/**
+ * The free trial an Account starts by giving a card (`card_trial`) is not
+ * given: it is given once per card and once per person, and the code does
+ * not say which. A plan change to `card_trial` for a person who has had the
+ * free trial is refused at once, before any checkout; a change whose card
+ * has had the free trial fails with this code as its `reason`. The card is
+ * not charged, the plan in force is unchanged, and a paid plan can still be
+ * chosen. It carries no details; `isCardTrialUnavailable` recognises this
+ * error.
+ */
+export const ERROR_CODE_CARD_TRIAL_UNAVAILABLE = "CARD_TRIAL_UNAVAILABLE";
+
+/**
+ * Why a plan change to `card_trial` failed: the card given at checkout has
+ * a funding type IDYL does not accept for the free trial, such as
+ * `prepaid`. The offer's `cardTrial.acceptedFunding` lists the types it
+ * accepts. The card is not charged, the plan in force is unchanged, and the
+ * same card can still pay for a paid plan. `isCardTrialCardType` recognises
+ * this error.
+ */
+export const ERROR_CODE_CARD_TRIAL_CARD_TYPE = "CARD_TRIAL_CARD_TYPE";
+
 /*
  * A save or an upload refused for size carries its reason as its code:
  * `SAVE_REASON_ACCOUNT_STORAGE_LIMIT`, `SAVE_REASON_COMPUTER_SIZE` or
@@ -386,6 +408,8 @@ export type ApiErrorCode =
   | typeof ERROR_CODE_SPEND_CAP_REACHED
   | typeof ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP
   | typeof ERROR_CODE_TRIAL_LIMIT_REACHED
+  | typeof ERROR_CODE_CARD_TRIAL_UNAVAILABLE
+  | typeof ERROR_CODE_CARD_TRIAL_CARD_TYPE
   | typeof SAVE_REASON_ACCOUNT_STORAGE_LIMIT
   | typeof SAVE_REASON_COMPUTER_SIZE
   | typeof SAVE_REASON_NAME_LIMIT
