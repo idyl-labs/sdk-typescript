@@ -694,8 +694,8 @@ cancels it.
 
 `idyl.billing` is the Account's billing on the global API, under the
 Account's path: its read and settings, its plan changes, its purchases of
-extra usage and its Stripe portal sessions, in
-`src/services/billing.ts`. Every request is judged before anything is
+extra usage, its Stripe portal sessions and the start of a trial withheld
+with `trial_limit`, in `src/services/billing.ts`. Every request is judged before anything is
 sent, the Account read included: an option of the wrong type, a request
 the contract refuses or an identifier that is not a canonical UUID throws a
 `TypeError`. A plan change or a purchase is an operation the create answers
@@ -721,10 +721,21 @@ of the tier it runs on, never more than the rate of the status's
 `highestTier`. The package reads these rates as served and never derives
 one tier's rate from another's.
 
+When the plan in force states the network its Computers run with, the read
+carries it as `network`: a class and the destinations each Computer
+reaches, in labelled groups of egress allow rules. It is the one place a
+client reads that network; the public view carries the groups as served.
+
+`startTrial` is safe to repeat: it starts a trial withheld with
+`trial_limit` when one is free, and in every other state returns the
+billing unchanged. When no trial is free it is refused with
+`TRIAL_LIMIT_REACHED`, and the error's `retryAfterMs` is the wait until the
+next one, read from `Retry-After` as every refusal's is.
+
 Billing is never read before a wake, a session or a command: each of those
-answers a billing refusal itself, and `isOutOfUsage`, `sizeNotInPlan`,
-`tierNotInPlan`, `sizeBelowUsage` and `spendCapReached` classify the refusal
-and read its details.
+answers a billing refusal itself, and `isOutOfUsage`,
+`isAccountUnavailable`, `sizeNotInPlan`, `tierNotInPlan`, `sizeBelowUsage`
+and `spendCapReached` classify the refusal and read its details.
 
 ## The contract
 

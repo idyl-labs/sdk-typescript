@@ -169,8 +169,10 @@ export interface SignUpOffer {
   readonly trial: boolean;
   /**
    * Why it would not, when a trial is withheld: `trial_one_per_person` when
-   * the person already has one, or `trials_closed`. `undefined` when a trial
-   * is offered or when none is offered to anyone.
+   * the person already has one, `trials_closed`, or `trial_limit` when no
+   * trial is free, and the Account starts its trial later with
+   * `idyl.billing.startTrial()`. `undefined` when a trial is offered or when
+   * none is offered to anyone.
    */
   readonly trialWithheld?: BillingAllowanceWithheld;
 }

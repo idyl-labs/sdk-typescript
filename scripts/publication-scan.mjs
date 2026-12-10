@@ -62,8 +62,8 @@ const scanner = new Set([
 const allowedEmailDomains =
   /(?:^|\.)(?:example\.(?:com|org|net)|example|test|invalid)$/iu;
 /**
- * The published contacts in SECURITY.md and CODE_OF_CONDUCT.md, and the
- * protocol names in the `name@domain` form that published commit messages
+ * The published contacts in SECURITY.md and CODE_OF_CONDUCT.md, the
+ * support contact the platform's refusals name, and the protocol names in the `name@domain` form that published commit messages
  * carry: an SSH channel request and a stated session ending, the ending in
  * each spelling the history holds. These domains also carry mail, so each
  * name is listed rather than the domain.
@@ -71,6 +71,7 @@ const allowedEmailDomains =
 const allowedEmails = new Set([
   "security@idyl.dev",
   "conduct@idyl.dev",
+  "support@idyl.dev",
   "attach@idyl.dev",
   "shell_not_found@idyl.network",
   "shell_not_found@idyl.sh",

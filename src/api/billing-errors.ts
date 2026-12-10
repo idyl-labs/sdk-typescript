@@ -5,9 +5,9 @@
  * Account's billing. Each is carried by the structured API error, and
  * clients classify on the code, never on the message. A refused request
  * changes nothing. The helpers that read each refusal's details, and the
- * details types they return, are `isOutOfUsage`, `sizeNotInPlan`,
- * `tierNotInPlan`, `sizeBelowUsage` and `spendCapReached` beside the error
- * classes.
+ * details types they return, are `isOutOfUsage`, `isAccountUnavailable`,
+ * `sizeNotInPlan`, `tierNotInPlan`, `sizeBelowUsage` and `spendCapReached`
+ * beside the error classes.
  */
 
 /**
@@ -18,6 +18,15 @@
  * start of the Account's next period lets its Computers wake again.
  */
 export const ERROR_CODE_OUT_OF_USAGE = "OUT_OF_USAGE";
+
+/**
+ * Returned with HTTP 403 when the Account is unavailable (standing
+ * `unavailable`). It refuses a plan change, a purchase and a portal session
+ * at once, before any payment is started. It refuses a session at once, and
+ * fails a wake, a pending session (reason `ACCOUNT_UNAVAILABLE`) and a
+ * notebook cell (reason `account-unavailable`). It carries no details.
+ */
+export const ERROR_CODE_ACCOUNT_UNAVAILABLE = "ACCOUNT_UNAVAILABLE";
 
 /**
  * Returned with HTTP 402 when a wake, or a change of a Computer's CPU and
@@ -152,6 +161,16 @@ export const ERROR_CODE_SPEND_CAP_REACHED = "SPEND_CAP_REACHED";
  */
 export const ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP =
   "AUTO_REFILL_NEEDS_SPEND_CAP";
+
+/**
+ * Returned with HTTP 429 and `Retry-After` when a request to start the
+ * Account's trial finds no trial free. The platform releases a set number of
+ * trials each day, evenly through the day; `Retry-After`, in whole seconds,
+ * is the wait until the next one. It carries no details, and the refused
+ * request changes nothing. Asking again once `Retry-After` has passed starts
+ * the trial, unless another Account has taken that one first.
+ */
+export const ERROR_CODE_TRIAL_LIMIT_REACHED = "TRIAL_LIMIT_REACHED";
 
 /** The details key of a `SIZE_NOT_IN_PLAN` refusal naming the size refused, a `ComputerSize` string. */
 export const SIZE_NOT_IN_PLAN_DETAIL_SIZE = "size";

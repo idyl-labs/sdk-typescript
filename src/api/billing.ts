@@ -17,9 +17,9 @@
  * Billing is read when a client starts and in the background, never on a
  * Computer's wake, session or cell. A wake, a session or a resize that the
  * Account's billing refuses is refused by that call itself, with
- * `ERROR_CODE_OUT_OF_USAGE`, `ERROR_CODE_SIZE_NOT_IN_PLAN`,
- * `ERROR_CODE_TIER_NOT_IN_PLAN` or `ERROR_CODE_VCPU_LIMIT_REACHED`, so
- * nothing has to be checked first.
+ * `ERROR_CODE_OUT_OF_USAGE`, `ERROR_CODE_ACCOUNT_UNAVAILABLE`,
+ * `ERROR_CODE_SIZE_NOT_IN_PLAN`, `ERROR_CODE_TIER_NOT_IN_PLAN` or
+ * `ERROR_CODE_VCPU_LIMIT_REACHED`, so nothing has to be checked first.
  *
  * Every amount of money is in US dollars, as a whole number of
  * micro-dollars (`MICROS_PER_DOLLAR` to the dollar), so amounts sum without
@@ -48,6 +48,7 @@ import {
   type Shape,
 } from "../internal/strictdecode.js";
 import { cpuQuantityShape, type CpuQuantity } from "../resource/cpu.js";
+import { parseEgressAllowRule } from "../resource/egress-allow-rule.js";
 import { parseSubnetSlug } from "../resource/id.js";
 import {
   memoryQuantityShape,
@@ -68,6 +69,10 @@ import {
 } from "../resource/duration.js";
 import type { Integer, JsonObject } from "../resource/json.js";
 import { timestampShape } from "../resource/shapes.js";
+import {
+  validateNetworkClass,
+  type NetworkClass,
+} from "../resource/workload-network.js";
 import {
   parseBillingPlanChangeId,
   parseBillingPurchaseId,
@@ -236,11 +241,15 @@ export function validateAccountBillingSpec(spec: AccountBillingSpec): void {
  *   asked to sleep, their files kept. It is `ok` again after a purchase, an
  *   upgrade or the start of its next period; its Computers are not woken by
  *   that.
+ * - `unavailable`: an Account that is unavailable. Its wakes, new sessions
+ *   and purchases are refused with `ERROR_CODE_ACCOUNT_UNAVAILABLE`, and its
+ *   awake Computers are asked to sleep, their files kept.
  *
  * The union is open: a token the platform reports that this SDK does not
  * know is carried as a string.
  */
-export type BillingStanding = "ok" | "out" | (string & Record<never, never>);
+export type BillingStanding =
+  "ok" | "out" | "unavailable" | (string & Record<never, never>);
 
 /**
  * Judges that the standing is one this SDK names. The empty string is
@@ -250,6 +259,7 @@ export function validateBillingStanding(standing: BillingStanding): void {
   switch (standing) {
     case "ok":
     case "out":
+    case "unavailable":
       return;
     case "":
       throw new TypeError("billing standing is required");
@@ -304,12 +314,22 @@ export function validateBillingRenewalState(state: BillingRenewalState): void {
  * - `trials_closed`: an unpaid allowance withheld because IDYL offered no
  *   trials when the Account was created. The Account may still use a paid
  *   plan.
+ * - `trial_limit`: a trial's allowance withheld because no trial was free
+ *   when the Account's trial was decided: the platform releases a set number
+ *   of trials each day, evenly through the day. The Account starts its trial
+ *   by asking again once one is free (`idyl.billing.startTrial()`); until
+ *   then it may use a paid plan. On the sign-up offer it says no trial is
+ *   free when the offer is read, and an Account created at that time starts
+ *   with its trial withheld for this reason.
  *
  * The union is open: a token the platform reports that this SDK does not
  * know is carried as a string.
  */
 export type BillingAllowanceWithheld =
-  "trial_one_per_person" | "trials_closed" | (string & Record<never, never>);
+  | "trial_one_per_person"
+  | "trials_closed"
+  | "trial_limit"
+  | (string & Record<never, never>);
 
 /**
  * Judges that the reason is one this SDK names. The empty string is
@@ -321,6 +341,7 @@ export function validateBillingAllowanceWithheld(
   switch (reason) {
     case "trial_one_per_person":
     case "trials_closed":
+    case "trial_limit":
       return;
     case "":
       throw new TypeError("billing allowance withheld reason is required");
@@ -778,6 +799,93 @@ function validateStoredData(quantity: VolumeQuantity | undefined): void {
 }
 
 /**
+ * One group of a plan's network: a label for display and the destinations
+ * it names.
+ */
+export interface BillingNetworkGroup {
+  /** Names the group for display, such as `Package registries`. Always written. */
+  readonly label: string;
+  /**
+   * The group's rules, in the grammar of a Computer's egress allow entries
+   * (`parseEgressAllowRule`), such as `tcp:443:pypi.org` or
+   * `udp:123:ntp.example.com`. A host written `*.name` covers `name` and
+   * every name below it. Always written.
+   */
+  readonly allow: readonly string[];
+}
+
+/** The wire shape of one group of a plan's network. */
+export const billingNetworkGroupShape: Shape<BillingNetworkGroup> =
+  object<BillingNetworkGroup>({
+    label: always(string()),
+    allow: always(array(string())),
+  });
+
+/**
+ * Judges the group: a label and at least one rule, each one a Computer's
+ * egress allow entry. Throws a `TypeError`.
+ */
+export function validateBillingNetworkGroup(group: BillingNetworkGroup): void {
+  if (group.label === "") throw new TypeError("label is required");
+  if (group.allow.length === 0) {
+    throw new TypeError("allow must name at least one rule");
+  }
+  group.allow.forEach((rule, index) => {
+    prefixed(`allow[${String(index)}]`, () => {
+      parseEgressAllowRule(rule);
+    });
+  });
+}
+
+/**
+ * The network a plan states for every Computer of an Account on it. A
+ * create or a change of a Computer that states another network is refused
+ * with `ERROR_CODE_NETWORK_CLASS_NOT_ADMITTED`, and a Secret attachment
+ * whose origin the network does not reach is refused when it is made.
+ */
+export interface BillingNetwork {
+  /**
+   * The network class, `restricted-egress`: the Computer reaches what
+   * `groups` name and nothing else, and never a local network. Always
+   * written.
+   */
+  readonly class: NetworkClass;
+  /**
+   * The destinations the Computer reaches, in groups a reader can follow,
+   * such as package registries. The Computer resolves the names their rules
+   * cover and no others. Besides them it reaches IDYL's own API in its
+   * Network, which its execution settings' effective network names. Always
+   * written.
+   */
+  readonly groups: readonly BillingNetworkGroup[];
+}
+
+/** The wire shape of a plan's network. */
+export const billingNetworkShape: Shape<BillingNetwork> =
+  object<BillingNetwork>({
+    class: always(string<NetworkClass>()),
+    groups: always(array(billingNetworkGroupShape)),
+  });
+
+/**
+ * Judges the network: a class this SDK names and at least one group, each
+ * valid. Throws a `TypeError`.
+ */
+export function validateBillingNetwork(network: BillingNetwork): void {
+  prefixed("class", () => {
+    validateNetworkClass(network.class);
+  });
+  if (network.groups.length === 0) {
+    throw new TypeError("groups must name at least one group");
+  }
+  network.groups.forEach((group, index) => {
+    prefixed(`groups[${String(index)}]`, () => {
+      validateBillingNetworkGroup(group);
+    });
+  });
+}
+
+/**
  * An Account's billing as the platform reports it. Usage is counted as soon
  * as it is recorded, before it is settled, so the amounts are the ones the
  * Account's standing is judged on. Instants are RFC 3339 strings.
@@ -836,6 +944,12 @@ export interface AccountBillingStatus {
    * Always written.
    */
   readonly largestSize: ComputerSize;
+  /**
+   * The network every Computer of the Account runs with under the plan in
+   * force, in place of the network its own settings state, when the plan
+   * states one. `undefined` when each Computer runs with its own.
+   */
+  readonly network?: BillingNetwork;
   /**
    * The highest machine tier a Computer of the Account may name under the plan
    * in force; a Computer that names a higher one is refused with
@@ -940,6 +1054,7 @@ export const accountBillingStatusShape: Shape<AccountBillingStatus> =
     lifecycle: always(string<BillingLifecycle>()),
     renewal: always(string<BillingRenewalState>()),
     largestSize: always(string()),
+    network: pointer(billingNetworkShape),
     highestTier: omitEmpty(string<MachineTier>()),
     storedData: omitZero(volumeQuantityShape),
     awakeVCPU: omitEmpty(integer({ unsigned: false, bits: 64 })),
@@ -962,7 +1077,8 @@ export const accountBillingStatusShape: Shape<AccountBillingStatus> =
  * stated; a period whose end follows its start; amounts and rates that are
  * not negative, with no more used than allowed; a withheld allowance with a
  * reason this SDK names and a zero amount; a valid stored-data limit when
- * one is stated; a valid scheduled change and auto-refill stop; sizes named
+ * one is stated; a valid scheduled change, auto-refill stop and network when
+ * each is stated; sizes named
  * once each in `sizePlans`; plans listed once
  * each; the plan in force and the scheduled plan among `plans`; rates for
  * sizes in identifier form, each once, that are not negative, with tier rates
@@ -1040,6 +1156,12 @@ export function validateAccountBillingStatus(
   if (stopped !== undefined) {
     prefixed("autoRefillStopped", () => {
       validateBillingAutoRefillStop(stopped);
+    });
+  }
+  const network = status.network;
+  if (network !== undefined) {
+    prefixed("network", () => {
+      validateBillingNetwork(network);
     });
   }
   const sizes = new Set<string>();
@@ -1256,6 +1378,17 @@ export interface UpdateAccountBillingResponse {
 /** The wire shape of the billing update's response. */
 export const updateAccountBillingResponseShape: Shape<UpdateAccountBillingResponse> =
   object<UpdateAccountBillingResponse>({
+    billing: always(accountBillingShape),
+  });
+
+/** Carries the billing as a request to start the Account's trial left it. */
+export interface StartBillingTrialResponse {
+  readonly billing: AccountBilling;
+}
+
+/** The wire shape of the trial start's response. */
+export const startBillingTrialResponseShape: Shape<StartBillingTrialResponse> =
+  object<StartBillingTrialResponse>({
     billing: always(accountBillingShape),
   });
 

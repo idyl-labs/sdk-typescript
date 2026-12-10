@@ -192,6 +192,43 @@ export interface BillingAutoRefillStop {
   readonly at: string;
 }
 
+/**
+ * One group of the network a plan states: a label for display and the
+ * destinations a Computer reaches through it.
+ */
+export interface BillingNetworkGroup {
+  /** The group's name for display, such as `Package registries`. */
+  readonly label: string;
+  /**
+   * The destinations, each `<protocol>:<port>:<host>`, such as
+   * `tcp:443:pypi.org` or `udp:123:ntp.example.com`, in the grammar of a
+   * Computer's egress allow entries. A host written `*.name` covers `name`
+   * and every name below it.
+   */
+  readonly allow: readonly string[];
+}
+
+/**
+ * The network a plan states for every Computer of an Account on it, in
+ * place of the network each Computer's own settings state. A create or a
+ * change of a Computer that states another network is refused with
+ * `ERROR_CODE_NETWORK_CLASS_NOT_ADMITTED`.
+ */
+export interface BillingNetwork {
+  /**
+   * The network class, `restricted-egress`: a Computer reaches what
+   * `groups` name and nothing else, and never a local network. A class this
+   * package does not name is carried as IDYL states it.
+   */
+  readonly class: string;
+  /**
+   * The destinations a Computer reaches, in groups a person can follow,
+   * such as package registries. Besides them a Computer reaches IDYL's own
+   * API, which its effective network settings name.
+   */
+  readonly groups: readonly BillingNetworkGroup[];
+}
+
 /** Names the smallest plan that includes a size. */
 export interface BillingSizePlan {
   /** A size some plan includes. */
@@ -262,7 +299,10 @@ export interface AccountBillingStatus {
    * email of the Account's owner already holds it on another Account.
    * `trials_closed` is one withheld because IDYL offered no trials when the
    * Account was created. A paid plan's allowance is never withheld for
-   * either reason.
+   * either reason. `trial_limit` is a trial's allowance withheld because no
+   * trial was free when the Account's trial was decided: IDYL releases a set
+   * number of trials each day, evenly through the day, and
+   * {@link Billing.startTrial} starts the trial once one is free.
    */
   readonly allowanceWithheld?: BillingAllowanceWithheld;
   /**
@@ -288,6 +328,9 @@ export interface AccountBillingStatus {
    * `ERROR_CODE_OUT_OF_USAGE` and its awake Computers are asked to sleep,
    * their files kept. It is `ok` again after a purchase, an upgrade or the
    * start of its next period; its Computers are not woken by that.
+   * `unavailable` is an Account whose wakes, new sessions and purchases are
+   * refused with `ERROR_CODE_ACCOUNT_UNAVAILABLE`; its awake Computers are
+   * asked to sleep, their files kept.
    */
   readonly standing: BillingStanding;
   /**
@@ -310,6 +353,12 @@ export interface AccountBillingStatus {
    * Computer to a larger size is refused with `ERROR_CODE_SIZE_NOT_IN_PLAN`.
    */
   readonly largestSize: ComputerSize;
+  /**
+   * The network every Computer of the Account runs with under the plan in
+   * force, when the plan states one. `undefined` when each Computer runs
+   * with the network its own settings state.
+   */
+  readonly network?: BillingNetwork;
   /**
    * The highest machine tier a Computer of the Account may name under the plan
    * in force, such as `standard`; a Computer that names a higher one is
@@ -702,6 +751,21 @@ export interface Billing {
    *   answer cannot be read
    */
   createPortalSession(options?: CallOptions): Promise<BillingPortalSession>;
+  /**
+   * Starts the Account's trial when its allowance was withheld with
+   * `trial_limit` and a trial is free, and returns the billing that results.
+   * In every other state it changes nothing and returns the billing, so
+   * asking again is safe.
+   *
+   * @throws {@link ApiError} IDYL refuses the request: with
+   *   `ERROR_CODE_TRIAL_LIMIT_REACHED` when no trial is free, and then
+   *   `retryAfterMs` is the wait until the next one whenever the runtime
+   *   exposes `Retry-After`; or with `ERROR_CODE_ACCOUNT_UNAVAILABLE`. A
+   *   refused request changes nothing
+   * @throws {@link TransportError} the request does not complete, or its
+   *   answer cannot be read
+   */
+  startTrial(options?: CallOptions): Promise<AccountBilling>;
   /** The Account's purchases of extra usage. */
   readonly purchases: BillingPurchases;
 }
@@ -783,6 +847,13 @@ export function billing(
         await service(options)
       ).service.createPortalSession(signalOf(options));
       return portalSessionOf(portalSession);
+    },
+    async startTrial(options: CallOptions = {}) {
+      const resolved = await service(options);
+      const { billing: record } = await resolved.service.startTrial(
+        signalOf(options),
+      );
+      return await billingOf(record, resolved.context, options);
     },
     purchases: Object.freeze({
       async create(options: CreatePurchaseOptions) {
@@ -914,6 +985,7 @@ async function billingOf(
       lifecycle: text(status["lifecycle"]),
       renewal: text(status["renewal"]),
       largestSize: text(status["largestSize"]),
+      ...networkOf(status["network"]),
       ...optionalText(status, "highestTier"),
       ...quantityText(
         "storedData",
@@ -1009,6 +1081,31 @@ async function chargedRates(
       ...(item["default"] === true ? { default: true } : {}),
     } satisfies BillingSizeRate),
   );
+}
+
+/**
+ * The served network the plan states, present only when the status carries
+ * one as an object. A rule that is not a string is left out.
+ */
+function networkOf(value: unknown): { readonly network?: BillingNetwork } {
+  if (!isRecord(value)) return {};
+  return {
+    network: Object.freeze({
+      class: text(value["class"]),
+      groups: listOf(value["groups"], (group) =>
+        Object.freeze({
+          label: text(group["label"]),
+          allow: Object.freeze(
+            Array.isArray(group["allow"])
+              ? (group["allow"] as readonly unknown[]).filter(
+                  (rule): rule is string => typeof rule === "string",
+                )
+              : [],
+          ),
+        } satisfies BillingNetworkGroup),
+      ),
+    } satisfies BillingNetwork),
+  };
 }
 
 /** A served size's tier rates, present only when it states any. */

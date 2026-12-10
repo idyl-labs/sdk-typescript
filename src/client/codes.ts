@@ -201,6 +201,15 @@ export const ERROR_CODE_RATE_LIMITED = "RATE_LIMITED";
 export const ERROR_CODE_OUT_OF_USAGE = "OUT_OF_USAGE";
 
 /**
+ * The Account is unavailable (HTTP 403, standing `unavailable`). It refuses
+ * a plan change, a purchase, a portal session and a session at once, and a
+ * wake or a session that fails later for the same cause carries it as its
+ * reason. It carries no details; `isAccountUnavailable` recognises this
+ * error.
+ */
+export const ERROR_CODE_ACCOUNT_UNAVAILABLE = "ACCOUNT_UNAVAILABLE";
+
+/**
  * A wake, or a change of a Computer's CPU and memory to a larger size,
  * names a size larger than the Account's plan includes (HTTP 402). A change to
  * a size no larger than the Computer's own is never refused with this error.
@@ -293,6 +302,16 @@ export const ERROR_CODE_SPEND_CAP_REACHED = "SPEND_CAP_REACHED";
 export const ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP =
   "AUTO_REFILL_NEEDS_SPEND_CAP";
 
+/**
+ * A request to start the Account's trial found no trial free (HTTP 429,
+ * with `Retry-After`). IDYL releases a set number of trials each day, evenly
+ * through the day, and the error's `retryAfterMs` is the wait until the next
+ * one. It carries no details, and the refused request changes nothing.
+ * Asking again once the wait has passed starts the trial, unless another
+ * Account has taken that one first.
+ */
+export const ERROR_CODE_TRIAL_LIMIT_REACHED = "TRIAL_LIMIT_REACHED";
+
 /*
  * A save or an upload refused for size carries its reason as its code:
  * `SAVE_REASON_ACCOUNT_STORAGE_LIMIT`, `SAVE_REASON_COMPUTER_SIZE` or
@@ -352,6 +371,7 @@ export type ApiErrorCode =
   | typeof ERROR_CODE_INVALID_CONTINUE
   | typeof ERROR_CODE_RATE_LIMITED
   | typeof ERROR_CODE_OUT_OF_USAGE
+  | typeof ERROR_CODE_ACCOUNT_UNAVAILABLE
   | typeof ERROR_CODE_SIZE_NOT_IN_PLAN
   | typeof ERROR_CODE_TIER_NOT_IN_PLAN
   | typeof ERROR_CODE_VCPU_LIMIT_REACHED
@@ -365,6 +385,7 @@ export type ApiErrorCode =
   | typeof ERROR_CODE_EXTRA_USAGE_NOT_IN_PLAN
   | typeof ERROR_CODE_SPEND_CAP_REACHED
   | typeof ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP
+  | typeof ERROR_CODE_TRIAL_LIMIT_REACHED
   | typeof SAVE_REASON_ACCOUNT_STORAGE_LIMIT
   | typeof SAVE_REASON_COMPUTER_SIZE
   | typeof SAVE_REASON_NAME_LIMIT

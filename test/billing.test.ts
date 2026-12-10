@@ -8,6 +8,7 @@ import {
   MICROS_PER_DOLLAR,
   TransportError,
   isBillingPlanChangeStateFinal,
+  isAccountUnavailable,
   isBillingPurchaseStateFinal,
   isOutOfUsage,
   sizeBelowUsage,
@@ -22,6 +23,7 @@ import {
   encodeUpdateAccountBillingRequest,
   updateAccountBillingRequestShape,
   validateAccountBilling,
+  validateBillingNetwork,
   validateBillingPlan,
   validateBillingPlanChange,
   validateComputerSize,
@@ -610,6 +612,93 @@ describe("idyl.billing", () => {
     expect(granted.status).not.toHaveProperty("allowanceWithheld");
   });
 
+  // Contract: a start of the trial is a POST with no body to the Account's
+  // billing trial route, and its answer is the billing it left, read as
+  // every billing read is: a trial withheld with trial_limit reads as one
+  // that is running once the platform starts it.
+  it("starts a trial withheld for the trial limit", async () => {
+    const withheld = golden("billing.trial-withheld.json");
+    const responses = [
+      json({
+        billing: {
+          ...withheld,
+          status: {
+            ...(withheld["status"] as JsonObject),
+            allowanceWithheld: "trial_limit",
+          },
+        },
+      }),
+      served("billing.trial-started.json"),
+    ];
+    const { idyl, requests, calls } = network(() => responses.shift());
+
+    const before = await idyl.billing.get();
+    expect(before.status.allowanceWithheld).toBe("trial_limit");
+    const started = await idyl.billing.startTrial();
+    expect(started.status).not.toHaveProperty("allowanceWithheld");
+    expect(started.status.lifecycle).toBe("trial");
+    expect(started.status.allowanceMicros).toBe(1_000_000);
+    expect(Object.isFrozen(started.status)).toBe(true);
+
+    expect(calls()).toEqual([
+      `GET ${billingPath}`,
+      `POST ${billingPath}/trial`,
+    ]);
+    const start = requests.find(
+      (request) => request.url.pathname === `${billingPath}/trial`,
+    );
+    expect(start?.body).toBeUndefined();
+  });
+
+  // Contract: a start refused because no trial is free rejects with the
+  // ApiError of code TRIAL_LIMIT_REACHED, whose retryAfterMs is the wait
+  // Retry-After states, as every refusal carries it.
+  it("rejects a trial start when no trial is free, with the wait", async () => {
+    const refusals = golden("billing.served-refusals.json");
+    const { idyl } = network(
+      () =>
+        new Response(JSON.stringify(refusals["trialLimitReached"]), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "754" },
+        }),
+    );
+    const error: unknown = await idyl.billing
+      .startTrial()
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(429);
+    expect((error as ApiError).code).toBe("TRIAL_LIMIT_REACHED");
+    expect((error as ApiError).retryAfterMs).toBe(754_000);
+    expect((error as ApiError).details).toBeUndefined();
+  });
+
+  // Contract: a plan that states the network its Computers run with is read
+  // with that network, its groups and rules as served; a plan that states
+  // none carries no network.
+  it("reads the network the plan states", async () => {
+    const responses = [
+      json({ billing: golden("billing.trial-network.json") }),
+      served("billing.get-response.json"),
+    ];
+    const { idyl } = network(() => responses.shift());
+
+    const trial = await idyl.billing.get();
+    expect(trial.status.network).toEqual({
+      class: "restricted-egress",
+      groups: [
+        {
+          label: "Package registries",
+          allow: ["tcp:443:registry.npmjs.org", "tcp:443:pypi.org"],
+        },
+        { label: "Time", allow: ["udp:123:ntp.example.com"] },
+      ],
+    });
+    expect(Object.isFrozen(trial.status.network?.groups[0]?.allow)).toBe(true);
+
+    const own = await idyl.billing.get();
+    expect(own.status).not.toHaveProperty("network");
+  });
+
   // Contract: each plan states the vCPU an Account on it keeps awake at
   // once, and a status under a rate card with a free trial states how long
   // files are kept and when each deletion warning goes, in milliseconds,
@@ -728,6 +817,91 @@ describe("billing contract", () => {
         validateAccountBilling(read);
       }),
     ).toBe('status: standing: unknown billing standing "frozen"');
+  });
+
+  // Contract: the reasons and standings the reference contract names
+  // validate: a trial withheld with trial_limit, and an unavailable
+  // Account.
+  it("judges trial_limit and unavailable as the reference contract does", () => {
+    const withheld = golden("billing.trial-withheld.json");
+    expect(() => {
+      validateAccountBilling(
+        decodeAccountBilling({
+          ...withheld,
+          status: {
+            ...(withheld["status"] as JsonObject),
+            allowanceWithheld: "trial_limit",
+          },
+        }),
+      );
+    }).not.toThrow();
+    const unavailable = decodeAccountBilling(
+      golden("billing.unavailable.json"),
+    );
+    expect(unavailable.status.standing).toBe("unavailable");
+    expect(() => {
+      validateAccountBilling(unavailable);
+    }).not.toThrow();
+  });
+
+  // Contract: a plan's network names a class this package names and at
+  // least one group, each with a label and at least one rule in the grammar
+  // of a Computer's egress allow entries; each refusal names its path.
+  it("judges a plan's network as the reference contract does", () => {
+    const group = { label: "Time", allow: ["udp:123:ntp.example.com"] };
+    expect(() => {
+      validateBillingNetwork({ class: "restricted-egress", groups: [group] });
+    }).not.toThrow();
+    expect(
+      refusal(() => {
+        validateBillingNetwork({ class: "open", groups: [group] });
+      }),
+    ).toBe(
+      'class: unknown network class "open" (supported: none, internet, restricted-egress, unrestricted)',
+    );
+    expect(
+      refusal(() => {
+        validateBillingNetwork({ class: "restricted-egress", groups: [] });
+      }),
+    ).toBe("groups must name at least one group");
+    expect(
+      refusal(() => {
+        validateBillingNetwork({
+          class: "restricted-egress",
+          groups: [{ label: "", allow: ["udp:123:ntp.example.com"] }],
+        });
+      }),
+    ).toBe("groups[0]: label is required");
+    expect(
+      refusal(() => {
+        validateBillingNetwork({
+          class: "restricted-egress",
+          groups: [group, { label: "Git hosts", allow: [] }],
+        });
+      }),
+    ).toBe("groups[1]: allow must name at least one rule");
+    expect(
+      refusal(() => {
+        validateBillingNetwork({
+          class: "restricted-egress",
+          groups: [{ label: "Local", allow: ["tcp:443:10.0.0.0/8"] }],
+        });
+      }),
+    ).toBe(
+      'groups[0]: allow[0]: egress host "10.0.0.0/8" is inside the local network range 10.0.0.0/8',
+    );
+    const read = decodeAccountBilling(golden("billing.trial-network.json"));
+    expect(
+      refusal(() => {
+        validateAccountBilling({
+          ...read,
+          status: {
+            ...read.status,
+            network: { class: "restricted-egress", groups: [] },
+          },
+        });
+      }),
+    ).toBe("status: network: groups must name at least one group");
   });
 
   // Contract: a size's tier rates name economy, standard and performance
@@ -923,6 +1097,9 @@ describe("billing refusal helpers", () => {
     expect(isOutOfUsage(apiError("OUT_OF_USAGE"))).toBe(true);
     expect(isOutOfUsage(apiError("SIZE_NOT_IN_PLAN"))).toBe(false);
     expect(isOutOfUsage(new Error("OUT_OF_USAGE"))).toBe(false);
+    expect(isAccountUnavailable(apiError("ACCOUNT_UNAVAILABLE"))).toBe(true);
+    expect(isAccountUnavailable(apiError("OUT_OF_USAGE"))).toBe(false);
+    expect(isAccountUnavailable(new Error("ACCOUNT_UNAVAILABLE"))).toBe(false);
 
     expect(
       sizeNotInPlan(

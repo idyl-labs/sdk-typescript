@@ -27,6 +27,7 @@ import {
   type GetBillingPlanChangeResponse,
   type GetBillingPurchaseResponse,
   type ListBillingPurchasesResponse,
+  type StartBillingTrialResponse,
   type UpdateAccountBillingRequest,
   type UpdateAccountBillingResponse,
 } from "../api/billing.js";
@@ -92,6 +93,15 @@ export interface BillingService {
   createPortalSession(
     options?: RequestOptions,
   ): Promise<CreateBillingPortalSessionResponse>;
+  /**
+   * Starts the Account's trial when its allowance was withheld because no
+   * trial was free (`trial_limit`) and one is free, and returns the billing
+   * as the request left it. In every other state it changes nothing and
+   * returns the billing, so asking again is safe. When no trial is free it
+   * rejects with an `ApiError` carrying `ERROR_CODE_TRIAL_LIMIT_REACHED`,
+   * whose `retryAfterMs` is the wait until the next one.
+   */
+  startTrial(options?: RequestOptions): Promise<StartBillingTrialResponse>;
   /** The Account's purchases of extra usage. */
   readonly purchases: BillingPurchasesService;
 }
@@ -208,6 +218,18 @@ export function billingService(
         ),
         "portalSession",
         decodeBillingPortalSession,
+      );
+    },
+    async startTrial(options: RequestOptions = {}) {
+      return readEnvelope(
+        await transport.json<unknown>(
+          "POST",
+          endpoints.api,
+          billing("trial"),
+          signalOption(options.signal),
+        ),
+        "billing",
+        decodeAccountBilling,
       );
     },
     purchases: billingPurchasesService(state, billing()),
