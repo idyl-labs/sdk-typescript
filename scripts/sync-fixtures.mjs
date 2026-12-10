@@ -60,8 +60,10 @@ export const EXCLUDED = [
   /\/computer\.fork-requests\.json$/u,
   /\/computer\.storage-(?:full|zero)\.json$/u,
   /\/computer-journal\.(?:newer-values|refusals)\.json$/u,
+  /\/computer-journal\.unsaved-work-[a-z-]+\.json$/u,
   /\/computer-session\.interrupt-request\.json$/u,
   /\/computer\.(?:awake-deleting|update-keep-request)\.json$/u,
+  /\/computer\.execution-plan-network\.json$/u,
   /\/computer-session\.(?:computer-has-run|ephemeral-request)\.json$/u,
   /\/journal\.copied-cell-(?:outside-save|unsettled-save|zero-version)\.json$/u,
 ];

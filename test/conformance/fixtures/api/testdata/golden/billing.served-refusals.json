@@ -1,4 +1,8 @@
 {
+  "accountUnavailable": {
+    "error": "This Account cannot make purchases. Contact support@idyl.dev.",
+    "code": "ACCOUNT_UNAVAILABLE"
+  },
   "autoRefillNeedsSpendCap": {
     "error": "auto-refill can be on only with a monthly spend cap set",
     "code": "AUTO_REFILL_NEEDS_SPEND_CAP"
@@ -66,5 +70,9 @@
       "planName": "Max",
       "tier": "performance"
     }
+  },
+  "trialLimitReached": {
+    "error": "none is free: try again later, or choose a paid plan",
+    "code": "TRIAL_LIMIT_REACHED"
   }
 }

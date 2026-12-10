@@ -70,6 +70,7 @@ describe("publication scan rules", () => {
     expect(isPublishableEmail("person@example.com")).toBe(true);
     expect(isPublishableEmail("person@service.test")).toBe(true);
     expect(isPublishableEmail("security@idyl.dev")).toBe(true);
+    expect(isPublishableEmail("support@idyl.dev")).toBe(true);
     expect(rulesFor("pnpm@10.26.2 and @types/node@24.13.3")).toEqual([]);
     expect(rulesFor("attach@idyl.dev")).toEqual([]);
     expect(rulesFor("shell_not_found@idyl.network")).toEqual([]);

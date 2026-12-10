@@ -89,6 +89,8 @@ export type ComputerCellState =
  *   deadline.
  * - `out-of-usage`: the Computer's Account had used its month's allowance
  *   and its extra usage, as session reason `OUT_OF_USAGE` describes.
+ * - `account-unavailable`: the Computer's Account is unavailable, as session
+ *   reason `ACCOUNT_UNAVAILABLE` describes.
  * - `isolation-class-not-admitted`: the Computer runs in an isolation class
  *   its Subnet no longer admits, as session reason
  *   `ISOLATION_CLASS_NOT_ADMITTED` describes.
@@ -125,6 +127,7 @@ export type ComputerCellErrorReason =
   | "execution-not-enabled"
   | "wake-timeout"
   | "out-of-usage"
+  | "account-unavailable"
   | "isolation-class-not-admitted"
   | "size-not-in-plan"
   | "tier-not-in-plan"
@@ -255,6 +258,7 @@ export const validateComputerCellErrorReason: (
   "execution-not-enabled",
   "wake-timeout",
   "out-of-usage",
+  "account-unavailable",
   "isolation-class-not-admitted",
   "size-not-in-plan",
   "tier-not-in-plan",

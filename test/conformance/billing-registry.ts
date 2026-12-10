@@ -19,6 +19,7 @@ import {
   getBillingPlanChangeResponseShape,
   getBillingPurchaseResponseShape,
   listBillingPurchasesResponseShape,
+  startBillingTrialResponseShape,
   updateAccountBillingRequestShape,
   updateAccountBillingResponseShape,
   validateAccountBilling,
@@ -31,6 +32,7 @@ import {
 } from "../../src/api/billing.js";
 import {
   COMPUTER_LIMIT_REACHED_DETAIL_LIMIT,
+  ERROR_CODE_ACCOUNT_UNAVAILABLE,
   ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP,
   ERROR_CODE_COMPUTER_LIMIT_REACHED,
   ERROR_CODE_EXTRA_USAGE_NOT_IN_PLAN,
@@ -39,6 +41,7 @@ import {
   ERROR_CODE_SIZE_NOT_IN_PLAN,
   ERROR_CODE_SPEND_CAP_REACHED,
   ERROR_CODE_TIER_NOT_IN_PLAN,
+  ERROR_CODE_TRIAL_LIMIT_REACHED,
 } from "../../src/api/billing-errors.js";
 import { signupOfferShape, validateSignupOffer } from "../../src/api/signup.js";
 import { ERROR_CODE_SIZE_BELOW_USAGE } from "../../src/api/storage-errors.js";
@@ -168,6 +171,7 @@ const servedErrorShape: Shape<ServedError> = object<ServedError>({
 
 /** The code each served refusal is pinned with. */
 const servedCodes: ReadonlyMap<string, string> = new Map([
+  ["accountUnavailable", ERROR_CODE_ACCOUNT_UNAVAILABLE],
   ["outOfUsage", ERROR_CODE_OUT_OF_USAGE],
   ["sizeNotInPlan", ERROR_CODE_SIZE_NOT_IN_PLAN],
   ["sizeNotInAnyPlan", ERROR_CODE_SIZE_NOT_IN_PLAN],
@@ -178,6 +182,7 @@ const servedCodes: ReadonlyMap<string, string> = new Map([
   ["planNotOffered", ERROR_CODE_PLAN_NOT_OFFERED],
   ["computerLimitReached", ERROR_CODE_COMPUTER_LIMIT_REACHED],
   ["tierNotInPlan", ERROR_CODE_TIER_NOT_IN_PLAN],
+  ["trialLimitReached", ERROR_CODE_TRIAL_LIMIT_REACHED],
 ]);
 
 /**
@@ -285,6 +290,12 @@ export const billingRegistry: ReadonlyMap<
   [
     "billing.update-response",
     codec(updateAccountBillingResponseShape, (value) => {
+      validateAccountBilling(value.billing);
+    }),
+  ],
+  [
+    "billing.trial-started",
+    codec(startBillingTrialResponseShape, (value) => {
       validateAccountBilling(value.billing);
     }),
   ],
