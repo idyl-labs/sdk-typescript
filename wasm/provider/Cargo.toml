@@ -30,7 +30,7 @@ rustls-pki-types = { workspace = true, features = ["web"] }
 ml-kem = { version = "=0.3.3", features = ["hazmat"] }
 x25519-dalek = { version = "=3.0.0", features = ["static_secrets"] }
 rcgen = { version = "=0.13.2", default-features = false, features = ["ring"] }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # rustls' aws-lc-rs X25519MLKEM768, an independent implementation of the
