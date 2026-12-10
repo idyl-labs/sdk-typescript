@@ -1,5 +1,5 @@
 {
-  "revision": "db77c3593e57d7e0bb92b1870e048a8ad2560fa6",
+  "revision": "1202e031e3fa3f9710287ba51fbd7924ce354a27",
   "files": {
     "api/testdata/golden/billing-plan-change.applied.json": "da96b96a19647c6b98ccd1a217724bb1a4623efc1cb59dca25d035637b3f4da8",
     "api/testdata/golden/billing-plan-change.create-response.json": "aa1d4e99b24cc892925dbbfb11669689250503e751d890eed33ce02b49747785",
@@ -69,6 +69,10 @@
     "api/testdata/golden/computer-journal.sleep-request-discard.json": "98ca53b7d34cc7aa008afe038ab2631fa768695db308163efd32ab801ea506b6",
     "api/testdata/golden/computer-journal.sleep-settings.json": "2e530b7288682d96492e43bfff2de976e09cd8ebf9aa7f67bb70a6048a26e17a",
     "api/testdata/golden/computer-journal.sleep.json": "af2b45e955016163a272790e4233ce2b39b25ea9743db02f7290dcb152c3311d",
+    "api/testdata/golden/computer-journal.unsaved-work-not-restored-not-taken-up.json": "277a93e8266472a48d37ce9618b8bc9e5e896411e3a9fcc48021e6c8c539bd55",
+    "api/testdata/golden/computer-journal.unsaved-work-not-restored-unknown-size.json": "c4c1ae68a684f667cced7964860def1d7a9e721658aaf29e62b9cbb9a4ac9739",
+    "api/testdata/golden/computer-journal.unsaved-work-not-restored.json": "ae54e5f199725fea4a2970084c93b5393b519c46cdb66ad1e659e468c4461931",
+    "api/testdata/golden/computer-journal.unsaved-work-partly-restored.json": "b5376d097ea1371b5db2dd96d93b9a9bfcedb3685cd6752d5f6dfc656c568711",
     "api/testdata/golden/computer-journal.wake-rescue.json": "9fbe25188b071ab9ba773d896ad2ef360d1f60a26ac591a3d3e641e0129e2aeb",
     "api/testdata/golden/computer-journal.wake-session.json": "f83907a88e2755514a0a3f0a00f58beb7146716f03b086d1f7797c5a191ad190",
     "api/testdata/golden/computer-journal.wake.json": "11b234153bc9076d4ef5752350803329b7e6488ef4714c66aa8192976eab40ab",
