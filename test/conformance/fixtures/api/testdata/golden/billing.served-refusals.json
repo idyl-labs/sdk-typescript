@@ -72,7 +72,7 @@
     }
   },
   "trialLimitReached": {
-    "error": "no free trial is available right now: try again later, or choose a paid plan",
+    "error": "none is free: try again later, or choose a paid plan",
     "code": "TRIAL_LIMIT_REACHED"
   }
 }
