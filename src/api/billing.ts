@@ -129,7 +129,7 @@ export { validateComputerSize, type ComputerSize };
  *   checkout is charged for the plan the offer names in `then`, and the
  *   Account is on that plan. It is given once per card and once per person.
  *   While it is in force, {@link AccountBillingStatus.cardTrial} states the
- *   coming charge.
+ *   charge that ends the free period.
  */
 export type BillingPlan =
   | "trial"
@@ -258,9 +258,10 @@ export function validateAccountBillingSpec(spec: AccountBillingSpec): void {
  *   asked to sleep, their files kept. It is `ok` again after a purchase, an
  *   upgrade or the start of its next period; its Computers are not woken by
  *   that.
- * - `unavailable`: an Account that is unavailable. Its wakes, new sessions
- *   and purchases are refused with `ERROR_CODE_ACCOUNT_UNAVAILABLE`, and its
- *   awake Computers are asked to sleep, their files kept.
+ * - `unavailable`: an Account that is unavailable. Its wakes, session
+ *   starts and purchases are refused with
+ *   `ERROR_CODE_ACCOUNT_UNAVAILABLE`, and its awake Computers are asked to
+ *   sleep, their files kept.
  *
  * The union is open: a token the platform reports that this SDK does not
  * know is carried as a string.
@@ -749,7 +750,7 @@ export function validateBillingSizePlan(sizePlan: BillingSizePlan): void {
 }
 
 /**
- * A card's funding type, as the card's issuer reports it. The tokens this
+ * A card's funding type, as reported by the card's issuer. The tokens this
  * SDK names are:
  *
  * - `credit`: a credit card.
@@ -800,9 +801,9 @@ function slice<T>(element: Shape<T>): Shape<readonly T[] | null> {
 /**
  * The terms of the `card_trial` offer, from which a client states the offer
  * before the card is given: how long it is free, the plan the card is
- * charged for after it, and the cards that can start it. The offer of
- * `then` in {@link AccountBillingStatus.plans} gives that plan's name and
- * price.
+ * charged for after the free period, and the cards that can start the
+ * trial. The offer of `then` in {@link AccountBillingStatus.plans} gives
+ * that plan's name and price.
  */
 export interface BillingCardTrialTerms {
   /**
@@ -993,7 +994,7 @@ export interface BillingNetworkGroup {
    * The group's rules, in the grammar of a Computer's egress allow entries
    * (`parseEgressAllowRule`), such as `tcp:443:pypi.org` or
    * `udp:123:ntp.example.com`. A host written `*.name` covers `name` and
-   * every name below it. Always written.
+   * every name below `name`. Always written.
    */
   readonly allow: readonly string[];
 }
