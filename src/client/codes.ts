@@ -313,14 +313,14 @@ export const ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP =
 export const ERROR_CODE_TRIAL_LIMIT_REACHED = "TRIAL_LIMIT_REACHED";
 
 /**
- * The free trial an Account starts by giving a card (`card_trial`) is not
- * given: it is given once per card and once per person, and the code does
- * not say which. A plan change to `card_trial` for a person who has had the
- * free trial is refused at once, before any checkout; a change whose card
- * has had the free trial fails with this code as its `reason`. The card is
- * not charged, the plan in force is unchanged, and a paid plan can still be
- * chosen. It carries no details; `isCardTrialUnavailable` recognises this
- * error.
+ * Why a plan change to `card_trial`, the free trial an Account starts by
+ * giving a card, is not made: the free trial is given once per card and
+ * once per person, and the code does not say which. A change for a person
+ * who has had the free trial is refused at once with HTTP 422, before any
+ * checkout; a change whose card has had the free trial fails with this code
+ * as its `reason`. The card is not charged, the plan in force is unchanged,
+ * and a paid plan can still be chosen. It carries no details;
+ * `isCardTrialUnavailable` recognises this error.
  */
 export const ERROR_CODE_CARD_TRIAL_UNAVAILABLE = "CARD_TRIAL_UNAVAILABLE";
 

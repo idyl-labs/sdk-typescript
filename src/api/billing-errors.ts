@@ -177,11 +177,11 @@ export const ERROR_CODE_TRIAL_LIMIT_REACHED = "TRIAL_LIMIT_REACHED";
 
 /**
  * Why a plan change to `card_trial` is not made: the free trial is given
- * once per card and once per person. It refuses the change at once when the
- * person has had the free trial, before any checkout, and it is the reason a
- * change fails with when the card given at checkout has had it. It does not
- * say which. The card is not charged, the plan in force is unchanged, and a
- * paid plan can still be chosen. It carries no details.
+ * once per card and once per person. It is returned with HTTP 422, at once
+ * and before any checkout, when the person has had the free trial, and it is
+ * the reason of a change that fails when the card given at checkout has had
+ * it. It does not say which. The card is not charged, the plan in force is
+ * unchanged, and a paid plan can still be chosen. It carries no details.
  */
 export const ERROR_CODE_CARD_TRIAL_UNAVAILABLE = "CARD_TRIAL_UNAVAILABLE";
 
