@@ -48,6 +48,8 @@ import type { UploadTransfer } from "./api/upload-transfer.js";
 import type { BillingPlan, ComputerSize } from "./api/billing.js";
 import {
   ERROR_CODE_ACCOUNT_UNAVAILABLE,
+  ERROR_CODE_CARD_TRIAL_CARD_TYPE,
+  ERROR_CODE_CARD_TRIAL_UNAVAILABLE,
   ERROR_CODE_OUT_OF_USAGE,
   ERROR_CODE_SIZE_NOT_IN_PLAN,
   ERROR_CODE_SPEND_CAP_REACHED,
@@ -367,6 +369,34 @@ export function isOutOfUsage(error: unknown): error is ApiError {
  */
 export function isAccountUnavailable(error: unknown): error is ApiError {
   return isApiCode(error, ERROR_CODE_ACCOUNT_UNAVAILABLE);
+}
+
+/**
+ * Reports whether `error` is the refusal of a plan change to `card_trial`
+ * because the free trial is given once per card and once per person: an
+ * {@link ApiError} carrying `ERROR_CODE_CARD_TRIAL_UNAVAILABLE`. A person
+ * who has had the free trial is refused this way at once, before any
+ * checkout. A change whose card has had the free trial fails later and
+ * carries the code as its `reason` instead. A paid plan can still be
+ * chosen.
+ *
+ * @param error any value a `catch` receives
+ */
+export function isCardTrialUnavailable(error: unknown): error is ApiError {
+  return isApiCode(error, ERROR_CODE_CARD_TRIAL_UNAVAILABLE);
+}
+
+/**
+ * Reports whether `error` is an {@link ApiError} carrying
+ * `ERROR_CODE_CARD_TRIAL_CARD_TYPE`: the card's funding type is not one
+ * the free trial accepts. A plan change to `card_trial` whose card is of
+ * such a type fails and carries the code as its `reason`. The same card can
+ * still pay for a paid plan.
+ *
+ * @param error any value a `catch` receives
+ */
+export function isCardTrialCardType(error: unknown): error is ApiError {
+  return isApiCode(error, ERROR_CODE_CARD_TRIAL_CARD_TYPE);
 }
 
 /**

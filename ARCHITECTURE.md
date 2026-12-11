@@ -25,7 +25,7 @@ The package keeps these properties:
 - **No runtime dependencies.** Every capability is either a web standard or
   code in this repository, so installing the package installs nothing else.
 - **Small.** The whole package, every product on the client included, fits
-  in 77 kB minified and compressed. The budget is checked on every change.
+  in 78 kB minified and compressed. The budget is checked on every change.
 - **Explicit configuration.** The package reads no file and no
   environment variable of its own, holds no default credential and
   discovers no private endpoint. What a client does follows from the
@@ -731,6 +731,17 @@ client reads that network; the public view carries the groups as served.
 billing unchanged. When no trial is free it is refused with
 `TRIAL_LIMIT_REACHED`, and the error's `retryAfterMs` is the wait until the
 next one, read from `Retry-After` as every refusal's is.
+
+The free trial an Account starts by giving a card is the plan `card_trial`,
+started, cancelled and ended by the plan change every plan uses; it has no
+route of its own. Its offer carries its terms as `cardTrial`: the length in
+hours, the plan the card is charged for after it, and the card funding
+types that can start it, an open set the package carries as served. While
+it is in force the status carries the coming charge as `cardTrial`. A start
+refused at once rejects with `CARD_TRIAL_UNAVAILABLE`, and a start whose
+card is refused fails with `CARD_TRIAL_UNAVAILABLE` or
+`CARD_TRIAL_CARD_TYPE` as its reason; `isCardTrialUnavailable` and
+`isCardTrialCardType` classify the refusals.
 
 Billing is never read before a wake, a session or a command: each of those
 answers a billing refusal itself, and `isOutOfUsage`,

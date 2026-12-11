@@ -34,6 +34,8 @@ import {
   COMPUTER_LIMIT_REACHED_DETAIL_LIMIT,
   ERROR_CODE_ACCOUNT_UNAVAILABLE,
   ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP,
+  ERROR_CODE_CARD_TRIAL_CARD_TYPE,
+  ERROR_CODE_CARD_TRIAL_UNAVAILABLE,
   ERROR_CODE_COMPUTER_LIMIT_REACHED,
   ERROR_CODE_EXTRA_USAGE_NOT_IN_PLAN,
   ERROR_CODE_OUT_OF_USAGE,
@@ -183,6 +185,8 @@ const servedCodes: ReadonlyMap<string, string> = new Map([
   ["computerLimitReached", ERROR_CODE_COMPUTER_LIMIT_REACHED],
   ["tierNotInPlan", ERROR_CODE_TIER_NOT_IN_PLAN],
   ["trialLimitReached", ERROR_CODE_TRIAL_LIMIT_REACHED],
+  ["cardTrialUnavailable", ERROR_CODE_CARD_TRIAL_UNAVAILABLE],
+  ["cardTrialCardType", ERROR_CODE_CARD_TRIAL_CARD_TYPE],
 ]);
 
 /**
@@ -394,6 +398,10 @@ const refusalTypes: ReadonlyMap<
           "allowance withheld yet granted",
           "unknown lifecycle",
           "no lifecycle",
+          "card trial offer of no length",
+          "card trial offer naming no funding type",
+          "card trial charge without its time",
+          "negative card trial charge",
         ],
         accountBillingShape,
         validateAccountBilling,

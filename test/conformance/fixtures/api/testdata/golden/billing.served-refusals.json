@@ -7,6 +7,14 @@
     "error": "auto-refill can be on only with a monthly spend cap set",
     "code": "AUTO_REFILL_NEEDS_SPEND_CAP"
   },
+  "cardTrialCardType": {
+    "error": "prepaid cards cannot start the 7-day free trial: use a credit or debit card, or choose a paid plan",
+    "code": "CARD_TRIAL_CARD_TYPE"
+  },
+  "cardTrialUnavailable": {
+    "error": "the 7-day free trial is not available: choose a paid plan",
+    "code": "CARD_TRIAL_UNAVAILABLE"
+  },
   "computerLimitReached": {
     "error": "this Account holds as many Computers as its plan allows",
     "code": "COMPUTER_LIMIT_REACHED",

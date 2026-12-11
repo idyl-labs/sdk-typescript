@@ -11,6 +11,7 @@ import type {
   BillingAction as BillingActionRecord,
   BillingActionKind,
   BillingAllowanceWithheld,
+  BillingCardFunding,
   BillingPlan,
   BillingPlanChange as BillingPlanChangeRecord,
   BillingPlanChangeState,
@@ -61,6 +62,7 @@ import { spelled } from "./records.js";
 export type {
   BillingActionKind,
   BillingAllowanceWithheld,
+  BillingCardFunding,
   BillingPlan,
   BillingPlanChangeState,
   BillingPurchaseKind,
@@ -229,6 +231,51 @@ export interface BillingNetwork {
   readonly groups: readonly BillingNetworkGroup[];
 }
 
+/**
+ * The terms of the free trial an Account starts by giving a card, carried
+ * by the `card_trial` offer. A client states the offer from them before the
+ * card is given: how long it is free, the plan the card is charged for
+ * after it, and the cards that can start it. The offer of `then` in
+ * {@link AccountBillingStatus.plans} gives that plan's name and price.
+ */
+export interface BillingCardTrialTerms {
+  /**
+   * How long the trial is free, in whole hours from when the card is
+   * accepted, such as 168 for 7 days.
+   */
+  readonly lengthHours: number;
+  /** The plan the card is charged for when the free period ends, such as `pro`. */
+  readonly then: BillingPlan;
+  /**
+   * The funding types a card can have to start the trial, such as `credit`
+   * and `debit`. A card of another type fails the plan change with
+   * `ERROR_CODE_CARD_TRIAL_CARD_TYPE`, and the same card can still pay for
+   * a paid plan. IDYL lists only the types it names, never `unknown`.
+   */
+  readonly acceptedFunding: readonly BillingCardFunding[];
+}
+
+/**
+ * The charge that ends the free period of `card_trial`: when the card given
+ * at checkout is charged, how much, and for which plan. A plan change to
+ * `none` before `chargeAt` cancels the trial at once and nothing is
+ * charged; a plan change to a paid plan charges the card at once instead.
+ */
+export interface BillingCardTrial {
+  /**
+   * When the card is charged and the free period ends, as an RFC 3339
+   * instant. It equals {@link AccountBillingStatus.periodEnd}.
+   */
+  readonly chargeAt: string;
+  /**
+   * What the card is charged at `chargeAt`: `chargePlan`'s price for one
+   * month, before tax, which Stripe adds when it charges, in micro-dollars.
+   */
+  readonly chargeMicros: number;
+  /** The plan the Account is on once the charge is paid. */
+  readonly chargePlan: BillingPlan;
+}
+
 /** Names the smallest plan that includes a size. */
 export interface BillingSizePlan {
   /** A size some plan includes. */
@@ -268,6 +315,11 @@ export interface BillingPlanOffer {
   readonly awakeVCPU?: number;
   /** Whether an Account on the plan can buy extra usage and turn on auto-refill. */
   readonly extraUsage: boolean;
+  /**
+   * The terms of the free trial an Account starts by giving a card, carried
+   * by the `card_trial` offer only. `undefined` on every other offer.
+   */
+  readonly cardTrial?: BillingCardTrialTerms;
 }
 
 /**
@@ -395,6 +447,11 @@ export interface AccountBillingStatus {
    */
   readonly scheduledChange?: BillingScheduledChange;
   /**
+   * The charge that ends the free period while the plan in force is
+   * `card_trial`; `undefined` otherwise.
+   */
+  readonly cardTrial?: BillingCardTrial;
+  /**
    * Why IDYL turned auto-refill off on its own; `undefined` when it did
    * not. It is cleared when auto-refill is turned on again.
    */
@@ -476,6 +533,21 @@ export interface BillingAction {
  *
  * - From `trial` or `none` to a paid plan, the change waits for the user in Stripe
  *   Checkout and is applied once Stripe confirms the first payment.
+ * - To `card_trial` from `trial` or `none`, the change waits for the user in
+ *   Stripe Checkout, where the card is given and nothing is charged, and is
+ *   applied once the checkout completes and the card is accepted. The
+ *   status's `plans` lists `card_trial` only while IDYL offers it and the
+ *   Account may start one. A person who has had the free trial is refused
+ *   at once with `ERROR_CODE_CARD_TRIAL_UNAVAILABLE`, before any checkout. A
+ *   card that has had the free trial fails the change with
+ *   `ERROR_CODE_CARD_TRIAL_UNAVAILABLE`, and a card of a funding type the
+ *   offer does not accept fails it with `ERROR_CODE_CARD_TRIAL_CARD_TYPE`.
+ *   Either way the card is not charged and the plan is as it was.
+ * - From `card_trial` to a paid plan, the change ends the free period and
+ *   charges the card at once, as an upgrade does, and is applied once the
+ *   payment is confirmed.
+ * - From `card_trial` to `none`, it cancels the free trial at once with no
+ *   charge: the change is applied at once and the Account is on `none`.
  * - To a plan with a higher price, it is an upgrade: it takes effect at
  *   once, a fresh period starts with the higher plan's whole allowance, what
  *   was left of the old allowance expires, and Stripe charges the saved card
@@ -505,9 +577,10 @@ export interface BillingPlanChange {
   readonly state: BillingPlanChangeState;
   /**
    * Why a failed change was not made: `ERROR_CODE_PAYMENT_DECLINED`,
-   * `ERROR_CODE_ACTION_EXPIRED`, `ERROR_CODE_PLAN_CHANGE_SUPERSEDED` or
-   * `ERROR_CODE_PLAN_CHANGE_UNAVAILABLE`.
-   * Only a failed change carries one.
+   * `ERROR_CODE_ACTION_EXPIRED`, `ERROR_CODE_PLAN_CHANGE_SUPERSEDED`,
+   * `ERROR_CODE_PLAN_CHANGE_UNAVAILABLE`,
+   * `ERROR_CODE_CARD_TRIAL_UNAVAILABLE` or
+   * `ERROR_CODE_CARD_TRIAL_CARD_TYPE`. Only a failed change carries one.
    */
   readonly reason?: string;
   /** The payment the user completes in Stripe, carried by a pending change that waits for one. */
@@ -721,7 +794,9 @@ export interface Billing {
    *   `idempotencyKey` is not a string of at most 64 bytes, before any
    *   request is sent
    * @throws {@link ApiError} IDYL refuses the change, such as with
-   *   `ERROR_CODE_PLAN_NOT_OFFERED`
+   *   `ERROR_CODE_PLAN_NOT_OFFERED`, or with
+   *   `ERROR_CODE_CARD_TRIAL_UNAVAILABLE` for a change to `card_trial` by a
+   *   person who has had the free trial
    * @throws {@link TransportError} the request does not complete, or its
    *   answer cannot be read
    */
@@ -958,6 +1033,7 @@ async function billingOf(
   const autoRefill = objectOf(spec["autoRefill"]);
   const cap = spec["spendCapMicros"];
   const scheduled = status["scheduledChange"];
+  const cardTrial = status["cardTrial"];
   const stopped = status["autoRefillStopped"];
   const withheld = status["allowanceWithheld"];
   return Object.freeze({
@@ -1002,6 +1078,15 @@ async function billingOf(
             }),
           }
         : {}),
+      ...(isRecord(cardTrial)
+        ? {
+            cardTrial: Object.freeze({
+              chargeAt: text(cardTrial["chargeAt"]),
+              chargeMicros: micros(cardTrial["chargeMicros"]),
+              chargePlan: text(cardTrial["chargePlan"]),
+            } satisfies BillingCardTrial),
+          }
+        : {}),
       ...(isRecord(stopped)
         ? {
             autoRefillStopped: Object.freeze({
@@ -1028,6 +1113,7 @@ async function billingOf(
           ),
           ...count("awakeVCPU", item["awakeVCPU"]),
           extraUsage: item["extraUsage"] === true,
+          ...cardTrialTermsOf(item["cardTrial"]),
         }),
       ),
       sizeRates: await chargedRates(record, context, options),
@@ -1105,6 +1191,31 @@ function networkOf(value: unknown): { readonly network?: BillingNetwork } {
         } satisfies BillingNetworkGroup),
       ),
     } satisfies BillingNetwork),
+  };
+}
+
+/**
+ * The served terms of the card trial's offer, present only when the offer
+ * carries them as an object. A funding type that is not a string is left
+ * out.
+ */
+function cardTrialTermsOf(value: unknown): {
+  readonly cardTrial?: BillingCardTrialTerms;
+} {
+  if (!isRecord(value)) return {};
+  const funding = value["acceptedFunding"];
+  return {
+    cardTrial: Object.freeze({
+      lengthHours: hours(value["lengthHours"]),
+      then: text(value["then"]),
+      acceptedFunding: Object.freeze(
+        Array.isArray(funding)
+          ? (funding as readonly unknown[]).filter(
+              (type): type is string => typeof type === "string",
+            )
+          : [],
+      ),
+    } satisfies BillingCardTrialTerms),
   };
 }
 
@@ -1250,6 +1361,20 @@ function optionalText<K extends string>(
   return (
     typeof value === "string" && value !== "" ? { [key]: value } : {}
   ) as Readonly<Partial<Record<K, string>>>;
+}
+
+/**
+ * A served whole number of hours. A length that is not a whole number
+ * within `Number.MAX_SAFE_INTEGER` cannot be shown as the length it is, so
+ * the response is refused rather than read as another length.
+ */
+function hours(value: unknown): number {
+  if (typeof value === "number" && Number.isSafeInteger(value)) return value;
+  if (value === undefined) return 0;
+  throw new TransportError(
+    "invalid_response",
+    "billing response carries a length that is not a safe whole number",
+  );
 }
 
 /**
