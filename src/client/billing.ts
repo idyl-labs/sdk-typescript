@@ -155,7 +155,7 @@ export interface BillingSizeRate {
 export interface BillingTierRate {
   /**
    * The machine tier: `economy`, `standard` or `performance`. A tier this
-   * package does not name is carried as IDYL states it.
+   * package does not name is carried unchanged.
    */
   readonly tier: string;
   /**
@@ -196,7 +196,7 @@ export interface BillingAutoRefillStop {
 
 /**
  * One group of the network a plan states: a label for display and the
- * destinations a Computer reaches through it.
+ * destinations a Computer reaches through the group.
  */
 export interface BillingNetworkGroup {
   /** The group's name for display, such as `Package registries`. */
@@ -205,7 +205,7 @@ export interface BillingNetworkGroup {
    * The destinations, each `<protocol>:<port>:<host>`, such as
    * `tcp:443:pypi.org` or `udp:123:ntp.example.com`, in the grammar of a
    * Computer's egress allow entries. A host written `*.name` covers `name`
-   * and every name below it.
+   * and every name below `name`.
    */
   readonly allow: readonly string[];
 }
@@ -220,7 +220,7 @@ export interface BillingNetwork {
   /**
    * The network class, `restricted-egress`: a Computer reaches what
    * `groups` name and nothing else, and never a local network. A class this
-   * package does not name is carried as IDYL states it.
+   * package does not name is carried unchanged.
    */
   readonly class: string;
   /**
@@ -235,8 +235,9 @@ export interface BillingNetwork {
  * The terms of the free trial an Account starts by giving a card, carried
  * by the `card_trial` offer. A client states the offer from them before the
  * card is given: how long it is free, the plan the card is charged for
- * after it, and the cards that can start it. The offer of `then` in
- * {@link AccountBillingStatus.plans} gives that plan's name and price.
+ * after the free period, and the cards that can start the trial. The
+ * offer of `then` in {@link AccountBillingStatus.plans} gives that plan's
+ * name and price.
  */
 export interface BillingCardTrialTerms {
   /**
@@ -380,9 +381,9 @@ export interface AccountBillingStatus {
    * `ERROR_CODE_OUT_OF_USAGE` and its awake Computers are asked to sleep,
    * their files kept. It is `ok` again after a purchase, an upgrade or the
    * start of its next period; its Computers are not woken by that.
-   * `unavailable` is an Account whose wakes, new sessions and purchases are
-   * refused with `ERROR_CODE_ACCOUNT_UNAVAILABLE`; its awake Computers are
-   * asked to sleep, their files kept.
+   * `unavailable` is an Account whose wakes, session starts and purchases
+   * are refused with `ERROR_CODE_ACCOUNT_UNAVAILABLE`; its awake Computers
+   * are asked to sleep, their files kept.
    */
   readonly standing: BillingStanding;
   /**

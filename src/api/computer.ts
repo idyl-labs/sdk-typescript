@@ -304,9 +304,9 @@ export interface ComputerExecutionSettingsStatus {
    * Whether the image the computer last started on holds a graphical
    * desktop. Each start replaces the value, which is absent before the
    * computer first starts and for an image the catalog no longer holds.
-   * Software on the computer may have changed since, so a desktop reported
-   * here is offered, not promised. `undefined` is `false`, and `false` is
-   * not written.
+   * Software on the computer may differ from that image, so a desktop
+   * reported here is offered, not promised. `undefined` is `false`, and
+   * `false` is not written.
    */
   readonly desktop?: boolean;
   /**

@@ -154,8 +154,8 @@ export interface ComputerInfo {
   /**
    * Whether the image it last started on holds a graphical desktop, which
    * {@link ComputerConnector.openDesktop} opens. `false` before it first
-   * starts. Its software may have changed since, so a desktop reported here
-   * is offered, not promised.
+   * starts. Its software may differ from that image, so a desktop reported
+   * here is offered, not promised.
    */
   readonly desktop: boolean;
   /**
@@ -373,8 +373,8 @@ export interface WakeOptions extends CallOptions {
    * shows its whole start on the System Console and gives a root shell
    * there, whatever is broken in the Computer's normal start. The rescue run
    * ends when the Computer sleeps, and the next wake is a normal start. Only
-   * a Full VM Computer that is asleep takes it. `false` or absent wakes the
-   * Computer for a normal start.
+   * a Full VM Computer that is asleep takes the option. `false` or absent
+   * wakes the Computer for a normal start.
    */
   readonly rescue?: boolean;
   /**

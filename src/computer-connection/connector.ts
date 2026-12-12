@@ -245,7 +245,7 @@ export interface SessionOpen {
    * its sessions, holds each session for at most 20 s. When the machine is
    * still not ready by then, the agent answers `machine_not_ready`, and
    * nothing has run. The open then cancels that session and at once opens
-   * a new one, with the same open and a new request ID: the agent's hold
+   * another, with the same open and a fresh request ID: the agent's hold
    * is the wait. No attempt starts more than 120 s after the first began,
    * and the open's `signal` bounds the whole wait. The open sets no time
    * limit of its own on the endpoint's answer. It opens again only after
@@ -2924,19 +2924,19 @@ class SessionStream implements ComputerSessionStream {
  * The first `replayBytes` bytes of `output` are the output the console holds
  * of the machine's current start; the console's live output follows them,
  * so a caller can tell the kept output from live output. Every session
- * of a machine sees the same console, and each may type on it. The console
- * is 80 columns by 24 rows and takes no resize.
+ * of a machine sees the same console, and each may type on that console.
+ * The console is 80 columns by 24 rows and takes no resize.
  *
  * The session ends when either side closes it: `output` closes once the
  * endpoint has ended the stream, and errors when the connection carrying it
  * is lost. A System Console session is never reattached.
  */
 export interface ComputerSystemConsoleStream {
-  /** The session's ID, as the endpoint answered it. */
+  /** The session's ID, from the endpoint's answer. */
   readonly id: string;
   /**
    * How many of the first bytes of `output` are the console's kept output
-   * of the machine's current start, as the endpoint's `opened` stated it.
+   * of the machine's current start, as stated in the endpoint's `opened`.
    * The bytes after them are live output.
    */
   readonly replayBytes: number;
@@ -2972,7 +2972,7 @@ export interface ComputerSystemConsoleStream {
  * carrying the session is lost. A desktop session is never reattached.
  */
 export interface ComputerDesktopStream {
-  /** The session's ID, as the endpoint answered it. */
+  /** The session's ID, from the endpoint's answer. */
   readonly id: string;
   /**
    * What the desktop sends, in order. It closes when the endpoint ends the
