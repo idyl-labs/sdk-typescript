@@ -636,10 +636,12 @@ export function validateBillingScheduledChange(
 
 /**
  * The charge that ends an Account's free period on `card_trial`: when the
- * card given at checkout is charged, how much, and for which plan. A plan
- * change to `none` before `chargeAt` cancels the trial at once and nothing
- * is charged; a plan change to a paid plan charges the card at once
- * instead.
+ * card given at checkout is charged, how much, and for which plan. It is
+ * absent while a cancel stands. A plan change to `none` before `chargeAt`
+ * stops the charge: nothing is charged, the trial runs to its end, and the
+ * read states the cancel as `scheduledChange`. A plan change to `card_trial`
+ * takes that cancel back. A plan change to a paid plan charges the card at
+ * once instead.
  */
 export interface BillingCardTrial {
   /**
@@ -1824,8 +1826,10 @@ export function isBillingPlanChangeStateFinal(
  *   asks the user to authenticate waits for the user (`confirm_payment`),
  *   and a declined charge fails the change with `PAYMENT_DECLINED`. It is
  *   applied once the payment is confirmed.
- * - From `card_trial` to `none`, it cancels the free trial at once with no
- *   charge: the change is applied at once and the Account is on `none`.
+ * - From `card_trial` to `none`, it stops the charge: the change is
+ *   scheduled for the trial's end, nothing is charged, and the Account stays
+ *   on `card_trial` until then. From `card_trial` to `card_trial`, it takes
+ *   that cancel back.
  * - To a plan with a higher price, it is an upgrade: it takes effect at
  *   once, a new period starts with the new plan's whole allowance, what was
  *   left of the old allowance expires, and Stripe charges the saved card the
