@@ -1180,7 +1180,7 @@ export interface AccountBillingStatus {
   readonly scheduledChange?: BillingScheduledChange;
   /**
    * The charge that ends the free period, carried while the plan in force is
-   * `card_trial`; `undefined` otherwise.
+   * `card_trial` and no cancel stands; `undefined` otherwise.
    */
   readonly cardTrial?: BillingCardTrial;
   /**
