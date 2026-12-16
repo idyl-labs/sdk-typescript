@@ -23,16 +23,15 @@ export const MAX_DATA_BYTES = 32 << 10;
  * save that covers an exec, after its exit; `reattach`, a session that
  * survives the loss of its stream and ends on purpose only with `end`,
  * which this package asks for on an exec and a shell; `raw-after-opened`,
- * raw bytes in
- * both directions from the byte after `opened`, the one feature of an
- * `ssh`, a `system-console` and a `desktop` stream, which no other mode
- * takes; and `wait-until-ready`, a session whose process starts only once
- * the Computer's machine has finished starting its services. The endpoint
- * takes it on an exec, a shell or a notebook cell, and this package asks
- * for it on an exec and a shell. The endpoint holds such a session for at
- * most 20 s before it asks the machine to start it, and ends its stream
- * with the error code `machine_not_ready` when the machine is still not
- * ready: nothing has run.
+ * raw bytes in both directions from the byte after `opened`, the one
+ * feature of an `ssh`, a `system-console` and a `desktop` stream, which no
+ * other mode takes; and `wait-until-ready`, a session whose process starts
+ * only once the Computer's machine has finished starting its services.
+ * The endpoint takes it on an exec, a shell or a notebook cell, and this
+ * package asks for it on an exec and a shell. The endpoint holds such a
+ * session for at most 20 s before it asks the machine to start it, and
+ * ends its stream with the error code `machine_not_ready` when the machine
+ * is still not ready: nothing has run.
  */
 export type SessionFeature =
   "save-result" | "reattach" | "raw-after-opened" | "wait-until-ready";

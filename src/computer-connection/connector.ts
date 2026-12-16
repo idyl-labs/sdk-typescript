@@ -666,14 +666,16 @@ export interface ComputerConnector {
    * lease from the loss. A reattach resumes the same session under a grant
    * of its own and never starts another process: a command never runs
    * twice. Any end of the stream before the session's last frame starts
-   * it; when it fails, `output` ends as that loss would have ended it. A session without a terminal
-   * whose stream carried standard input is not reattached, since some of
-   * that input may not have arrived: its process is ended, at the latest
-   * when its lease lapses. `close`, cancelling `output`, and a running
-   * command's signal end such a session on purpose: the endpoint is told
-   * to end it. One whose client goes away without ending it, as when a
-   * page or a process is closed, runs until its lease lapses, up to three
-   * minutes, and keeps its Computer awake that long.
+   * it; when it fails, `output` ends as that loss would have ended it. A
+   * session without a terminal whose stream carried standard input is not
+   * reattached, since some of that input may not have arrived: its process
+   * is ended, at the latest when its lease lapses.
+   *
+   * `close`, cancelling `output`, and a running command's signal end a
+   * `shell` or `exec` session on purpose: the endpoint is told to end it.
+   * One whose client goes away without ending it, as when a page or a
+   * process is closed, runs until its lease lapses, up to three minutes,
+   * and keeps its Computer awake that long.
    *
    * @param computer the Computer's ID
    * @param open what the session runs
@@ -2202,7 +2204,8 @@ class Connector implements ComputerConnector {
    * is tried again for {@link REATTACH_CREATE_EVERY_MS} before another is
    * created; a stream on a connection to where the grant is installed opens
    * the session in mode `reattach` from `cursor`; and the session continues
-   * on that stream once the endpoint answers it `opened`. The grant names
+   * on that stream once the endpoint answers it `opened`. A grant that
+   * served a reattach is not used again. The grant names
    * the session and starts no process, so a command never runs twice.
    *
    * Rejects with a {@link ReattachRefusal} when the endpoint answers the
@@ -2295,6 +2298,9 @@ class Connector implements ComputerConnector {
         deadline,
         halt,
       );
+      // A grant serves one reattach: the next loss creates another, so no
+      // request ID is sent twice.
+      if (grant.answered === answered) grant.answered = undefined;
     } catch (error) {
       if (
         error instanceof CreateFailure ||

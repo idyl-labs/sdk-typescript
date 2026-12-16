@@ -4258,6 +4258,152 @@ describe("a lost session's reattach, case by case", () => {
     h.connector.close();
   });
 
+  /** The opens of mode `reattach` the endpoint was sent, in order. */
+  function reattachOpens(
+    h: Harness,
+  ): { readonly mode?: string; readonly requestID?: string }[] {
+    return [...h.worker.sent.values()]
+      .map((frames) => frames[0] as { mode?: string; requestID?: string })
+      .filter((open) => open.mode === "reattach");
+  }
+
+  /** Advances fake timers in steps until `done`, for at most `ms`. */
+  async function stepUntil(done: () => boolean, ms = 2_000): Promise<void> {
+    for (let spent = 0; spent < ms && !done(); spent += 50) {
+      await vi.advanceTimersByTimeAsync(50);
+    }
+  }
+
+  // Contract: a grant serves one reattach. A session lost again after it was
+  // reattached is reattached under a new grant, and its stream names the new
+  // grant's request ID, never one already sent.
+  it("creates a new grant for each loss after a reattach", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(reattachOpens(h)).toHaveLength(1);
+    });
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(reattachOpens(h)).toHaveLength(2);
+    });
+    expect(h.creates.map((c) => c.endpoint?.mode)).toEqual([
+      "shell",
+      "reattach",
+      "reattach",
+    ]);
+    const [once, again] = reattachOpens(h);
+    expect(once?.requestID).toBe(h.creates[1]?.idempotencyKey);
+    expect(again?.requestID).toBe(h.creates[2]?.idempotencyKey);
+    expect(again?.requestID).not.toBe(once?.requestID);
+    session.write(enc.encode("on"));
+    expect(await first(session.output, 1)).toEqual([
+      { type: "stdout", data: enc.encode("on") },
+    ]);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: one grant is tried for 30 s while the Computer cannot be
+  // reached, with no create for each attempt, and is then created again.
+  it("tries one grant for 30 s, then creates another", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    for (let i = 0; i < 200; i++) h.worker.next.push({ failed: "transport" });
+    h.worker.endDock();
+    await stepUntil(() => h.creates.length === 2);
+    expect(h.creates).toHaveLength(2);
+    const reached = (): number =>
+      h.worker.requests.filter((r) => r.type === "open-computer").length;
+    const before = reached();
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(h.creates).toHaveLength(2);
+    expect(reached() - before).toBeGreaterThan(3);
+    await stepUntil(() => h.creates.length === 3, 10_000);
+    expect(h.creates.map((c) => c.endpoint?.mode)).toEqual([
+      "shell",
+      "reattach",
+      "reattach",
+    ]);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: a create IDYL refuses with HTTP 429 is followed by the next no
+  // earlier than its Retry-After, and no later than 30 s however long it
+  // asks.
+  it("waits as IDYL asks before the next create, at most 30 s", async () => {
+    for (const [asked, waits] of [
+      [5_000, 5_000],
+      [120_000, 30_000],
+    ] as const) {
+      const h = await harness({
+        refuseCreateAt: {
+          n: 2,
+          error: new ApiError({
+            status: 429,
+            code: "RATE_LIMITED",
+            message: "slow down",
+            retryAfterMs: asked,
+          }),
+        },
+      });
+      const session = await h.connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      expect(await first(session.output, 1)).toEqual([OPENED]);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      h.worker.answers.push({ frame: ATTACHED });
+      h.worker.endDock();
+      await stepUntil(() => h.creates.length === 2);
+      expect(h.creates).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(waits - 200);
+      expect(h.creates).toHaveLength(2);
+      await stepUntil(() => h.creates.length === 3, 1_000);
+      expect(h.creates).toHaveLength(3);
+      session.close();
+      h.connector.close();
+      vi.useRealTimers();
+    }
+  });
+
+  // Contract: a reattach after a dock the edge ended with a retry-after
+  // docks again, and creates its grant, no earlier than the edge allows.
+  it("docks again no earlier than the edge asks", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const docks = (): number =>
+      h.worker.requests.filter((r) => r.type === "dock").length;
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock(5_000);
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(docks()).toBe(1);
+    expect(h.creates).toHaveLength(1);
+    await stepUntil(() => docks() === 2 && h.creates.length === 2, 1_000);
+    expect(docks()).toBe(2);
+    expect(h.creates).toHaveLength(2);
+    session.close();
+    h.connector.close();
+  });
+
   // Contract: the connector's close stops a reattach under way: the
   // session's output ends as broken and nothing is attempted after it.
   it("stops a reattach when the connector closes", async () => {
