@@ -258,9 +258,12 @@ export interface BillingCardTrialTerms {
 
 /**
  * The charge that ends the free period of `card_trial`: when the card given
- * at checkout is charged, how much, and for which plan. A plan change to
- * `none` before `chargeAt` cancels the trial at once and nothing is
- * charged; a plan change to a paid plan charges the card at once instead.
+ * at checkout is charged, how much, and for which plan. It is absent while a
+ * cancel stands. A plan change to `none` before `chargeAt` stops the charge:
+ * nothing is charged, the trial runs to its end, and the read states the
+ * cancel as `scheduledChange`. A plan change to `card_trial` takes that
+ * cancel back. A plan change to a paid plan charges the card at once
+ * instead.
  */
 export interface BillingCardTrial {
   /**
@@ -449,7 +452,7 @@ export interface AccountBillingStatus {
   readonly scheduledChange?: BillingScheduledChange;
   /**
    * The charge that ends the free period while the plan in force is
-   * `card_trial`; `undefined` otherwise.
+   * `card_trial` and no cancel stands; `undefined` otherwise.
    */
   readonly cardTrial?: BillingCardTrial;
   /**
@@ -547,8 +550,10 @@ export interface BillingAction {
  * - From `card_trial` to a paid plan, the change ends the free period and
  *   charges the card at once, as an upgrade does, and is applied once the
  *   payment is confirmed.
- * - From `card_trial` to `none`, it cancels the free trial at once with no
- *   charge: the change is applied at once and the Account is on `none`.
+ * - From `card_trial` to `none`, it stops the charge: the change is
+ *   scheduled for the trial's end, nothing is charged, and the Account stays
+ *   on `card_trial` until then. From `card_trial` to `card_trial`, it takes
+ *   that cancel back.
  * - To a plan with a higher price, it is an upgrade: it takes effect at
  *   once, a fresh period starts with the higher plan's whole allowance, what
  *   was left of the old allowance expires, and Stripe charges the saved card

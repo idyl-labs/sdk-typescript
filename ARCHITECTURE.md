@@ -737,9 +737,9 @@ started, cancelled and ended by the plan change every plan uses; it has no
 route of its own. Its offer carries its terms as `cardTrial`: the length in
 hours, the plan the card is charged for after it, and the card funding
 types that can start it, an open set the package carries as served. While
-it is in force the status carries the coming charge as `cardTrial`. A start
-refused at once rejects with `CARD_TRIAL_UNAVAILABLE`, and a start whose
-card is refused fails with `CARD_TRIAL_UNAVAILABLE` or
+it is in force and no cancel stands the status carries the coming charge as
+`cardTrial`. A start refused at once rejects with `CARD_TRIAL_UNAVAILABLE`,
+and a start whose card is refused fails with `CARD_TRIAL_UNAVAILABLE` or
 `CARD_TRIAL_CARD_TYPE` as its reason; `isCardTrialUnavailable` and
 `isCardTrialCardType` classify the refusals.
 
