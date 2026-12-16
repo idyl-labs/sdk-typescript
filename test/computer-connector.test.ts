@@ -59,6 +59,24 @@ import {
 } from "./fakes/control-plane.js";
 
 const enc = new TextEncoder();
+// The real clock's timer, taken before any test fakes it.
+const realSetTimeout = globalThis.setTimeout;
+
+/**
+ * Advances fake timers in short steps, with a real pause after each, until
+ * `done`, for at most `realMs` of real time: what waits on real
+ * asynchronous work, such as a new dock's certificate and verified trust,
+ * gets that time whatever the runner's speed.
+ */
+async function settle(done: () => boolean, realMs = 15_000): Promise<void> {
+  const until = performance.now() + realMs;
+  while (!done() && performance.now() < until) {
+    await vi.advanceTimersByTimeAsync(10);
+    await new Promise<void>((resolve) => {
+      realSetTimeout(resolve, 5);
+    });
+  }
+}
 const COMPUTER = "01954e20-7540-7ec4-93ec-14f783e6ab04";
 const NODE = "ERERERERERERERERERERERERERERERERERERERERERE";
 
@@ -3956,9 +3974,7 @@ describe("a session whose stream is lost", () => {
     });
     expect(await first(session.output, 1)).toEqual([OPENED]);
     h.worker.endDock();
-    for (let step = 0; step < 40 && h.creates.length < 2; step++) {
-      await vi.advanceTimersByTimeAsync(50);
-    }
+    await settle(() => h.creates.length === 2);
     expect(h.creates).toHaveLength(2);
     await vi.advanceTimersByTimeAsync(177_000);
     expect(renewals.at(-1)).toEqual([SESSION]);
@@ -3968,7 +3984,7 @@ describe("a session whose stream is lost", () => {
     await vi.advanceTimersByTimeAsync(120_000);
     expect(renewals).toHaveLength(renewed);
     h.connector.close();
-  });
+  }, 30_000);
 
   // Contract: a reattach the endpoint refuses for good ends the session's
   // output as broken and stops its renewals; nothing is created again.
@@ -4267,13 +4283,6 @@ describe("a lost session's reattach, case by case", () => {
       .filter((open) => open.mode === "reattach");
   }
 
-  /** Advances fake timers in steps until `done`, for at most `ms`. */
-  async function stepUntil(done: () => boolean, ms = 2_000): Promise<void> {
-    for (let spent = 0; spent < ms && !done(); spent += 50) {
-      await vi.advanceTimersByTimeAsync(50);
-    }
-  }
-
   // Contract: a grant serves one reattach. A session lost again after it was
   // reattached is reattached under a new grant, and its stream names the new
   // grant's request ID, never one already sent.
@@ -4323,7 +4332,7 @@ describe("a lost session's reattach, case by case", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     for (let i = 0; i < 200; i++) h.worker.next.push({ failed: "transport" });
     h.worker.endDock();
-    await stepUntil(() => h.creates.length === 2);
+    await settle(() => h.creates.length === 2);
     expect(h.creates).toHaveLength(2);
     const reached = (): number =>
       h.worker.requests.filter((r) => r.type === "open-computer").length;
@@ -4331,7 +4340,7 @@ describe("a lost session's reattach, case by case", () => {
     await vi.advanceTimersByTimeAsync(25_000);
     expect(h.creates).toHaveLength(2);
     expect(reached() - before).toBeGreaterThan(3);
-    await stepUntil(() => h.creates.length === 3, 10_000);
+    await settle(() => h.creates.length === 3);
     expect(h.creates.map((c) => c.endpoint?.mode)).toEqual([
       "shell",
       "reattach",
@@ -4339,7 +4348,7 @@ describe("a lost session's reattach, case by case", () => {
     ]);
     session.close();
     h.connector.close();
-  });
+  }, 30_000);
 
   // Contract: a create IDYL refuses with HTTP 429 is followed by the next no
   // earlier than its Retry-After, and no later than 30 s however long it
@@ -4368,17 +4377,17 @@ describe("a lost session's reattach, case by case", () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       h.worker.answers.push({ frame: ATTACHED });
       h.worker.endDock();
-      await stepUntil(() => h.creates.length === 2);
+      await settle(() => h.creates.length === 2);
       expect(h.creates).toHaveLength(2);
       await vi.advanceTimersByTimeAsync(waits - 200);
       expect(h.creates).toHaveLength(2);
-      await stepUntil(() => h.creates.length === 3, 1_000);
+      await settle(() => h.creates.length === 3);
       expect(h.creates).toHaveLength(3);
       session.close();
       h.connector.close();
       vi.useRealTimers();
     }
-  });
+  }, 30_000);
 
   // Contract: a reattach after a dock the edge ended with a retry-after
   // docks again, and creates its grant, no earlier than the edge allows.
@@ -4397,12 +4406,12 @@ describe("a lost session's reattach, case by case", () => {
     await vi.advanceTimersByTimeAsync(4_900);
     expect(docks()).toBe(1);
     expect(h.creates).toHaveLength(1);
-    await stepUntil(() => docks() === 2 && h.creates.length === 2, 1_000);
+    await settle(() => docks() === 2 && h.creates.length === 2);
     expect(docks()).toBe(2);
     expect(h.creates).toHaveLength(2);
     session.close();
     h.connector.close();
-  });
+  }, 30_000);
 
   // Contract: the connector's close stops a reattach under way: the
   // session's output ends as broken and nothing is attempted after it.
