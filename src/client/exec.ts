@@ -165,9 +165,13 @@ export async function runCommand(
   const session = await openSession(connector, computer, open, signal);
   const stdout = new Collected();
   const stderr = new Collected();
+  // Set once the session reports output it no longer held when it was
+  // reattached.
+  let outputLost = false;
   const output = (): CommandOutput => ({
     stdout: stdout.text,
     stderr: stderr.text,
+    ...(outputLost ? { outputLost: true as const } : {}),
   });
   const reader = session.output.getReader();
   let id = session.id;
@@ -180,6 +184,7 @@ export async function runCommand(
       switch (frame.type) {
         case "opened":
           id = frame.session;
+          if (frame.dropped === true) outputLost = true;
           break;
         case "stdout":
         case "stderr":

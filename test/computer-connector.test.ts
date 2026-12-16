@@ -59,6 +59,24 @@ import {
 } from "./fakes/control-plane.js";
 
 const enc = new TextEncoder();
+// The real clock's timer, taken before any test fakes it.
+const realSetTimeout = globalThis.setTimeout;
+
+/**
+ * Advances fake timers in short steps, with a real pause after each, until
+ * `done`, for at most `realMs` of real time: what waits on real
+ * asynchronous work, such as a new dock's certificate and verified trust,
+ * gets that time whatever the runner's speed.
+ */
+async function settle(done: () => boolean, realMs = 15_000): Promise<void> {
+  const until = performance.now() + realMs;
+  while (!done() && performance.now() < until) {
+    await vi.advanceTimersByTimeAsync(10);
+    await new Promise<void>((resolve) => {
+      realSetTimeout(resolve, 5);
+    });
+  }
+}
 const COMPUTER = "01954e20-7540-7ec4-93ec-14f783e6ab04";
 const NODE = "ERERERERERERERERERERERERERERERERERERERERERE";
 
@@ -231,9 +249,37 @@ class FakeWorker implements WorkerPort {
     }
   }
 
-  /** Ends the current dock, as a closed WebSocket does. */
-  endDock(retryAfterMs?: number): void {
+  /** Requests the Worker refused because they named a dock that had ended. */
+  deadDock = 0;
+
+  /**
+   * Ends the current dock, as a closed WebSocket does. With `asWorker`, it
+   * first ends each Computer connection and lane on it, in the order the
+   * Worker reports them, then the dock.
+   */
+  endDock(retryAfterMs?: number, asWorker = false): void {
     this.#ended.add(this.#dock);
+    if (asWorker) {
+      for (const [computer, lane] of this.#computersOn) {
+        if (this.#endedLanes.has(lane)) continue;
+        this.#emit({
+          type: "computer-ended",
+          dock: this.#dock,
+          computer,
+          reason: "transport",
+        });
+      }
+      for (const lane of this.lanes) {
+        if (this.#endedLanes.has(lane)) continue;
+        this.#endedLanes.add(lane);
+        this.#emit({
+          type: "lane-ended",
+          dock: this.#dock,
+          lane,
+          reason: "closed",
+        });
+      }
+    }
     this.#emit({
       type: "dock-ended",
       dock: this.#dock,
@@ -265,6 +311,7 @@ class FakeWorker implements WorkerPort {
       this.#emit({ type: "reply", ref: m.ref, value });
     };
     if ("dock" in m && this.#ended.has(m.dock)) {
+      this.deadDock++;
       this.#emit({ type: "reply", ref: m.ref, error: "no such dock" });
       return;
     }
@@ -472,6 +519,10 @@ async function harness(
     refuseCreate?: Error;
     /** Refuses only the nth create, counted from 1, with this error. */
     refuseCreateAt?: { readonly n: number; readonly error: Error };
+    /** Holds only the nth create, counted from 1, until `release`. */
+    holdCreateAt?: number;
+    /** How often the connector renews its sessions, in milliseconds. */
+    renewEveryMs?: number;
     renewals?: string[][];
     renew?: ConnectorApi["renewSessions"];
     /** Records each cancel as [computer, session]. */
@@ -527,7 +578,9 @@ async function harness(
         return Promise.reject(options.refuseCreateAt.error);
       }
       const answer = (options.answer ?? ((s) => s))(served(request));
-      if (!options.holdCreate) return Promise.resolve(answer);
+      if (!options.holdCreate && options.holdCreateAt !== h.creates.length) {
+        return Promise.resolve(answer);
+      }
       return new Promise((resolve) => {
         h.release = () => {
           resolve(answer);
@@ -570,6 +623,9 @@ async function harness(
     account: () => Promise.resolve("550000000001"),
     api,
     ...(options.client === undefined ? {} : { client: options.client }),
+    ...(options.renewEveryMs === undefined
+      ? {}
+      : { renewEveryMs: options.renewEveryMs }),
     edgeUrl: (zone) =>
       `wss://edge.${zone}.zone.example.test/hyperplane/fallback/1`,
     ...(known === undefined
@@ -719,6 +775,8 @@ describe("computer connector", () => {
     });
     const reader = session.output.getReader();
     expect((await reader.read()).value).toMatchObject({ type: "opened" });
+    worker.deliver({ type: "exit", code: 0 });
+    expect((await reader.read()).value).toEqual({ type: "exit", code: 0 });
     worker.endStream();
     expect(await reader.read()).toEqual({ done: true, value: undefined });
     expect(() => {
@@ -859,8 +917,8 @@ describe("computer connector", () => {
       features.set(mode, (JSON.parse(text) as { features?: unknown }).features);
     }
     expect(Object.fromEntries(features)).toEqual({
-      shell: undefined,
-      exec: ["save-result"],
+      shell: ["reattach"],
+      exec: ["reattach", "save-result"],
     });
   });
 
@@ -909,9 +967,9 @@ describe("computer connector", () => {
     ]);
   });
 
-  // Contract: when the dock ends, its sessions end as broken, and the next
-  // session docks again with a new certificate and opens its own lane and
-  // connection instead of using the ended dock.
+  // Contract: when the dock ends, a terminal on it is reattached on a new
+  // dock, docked with a new certificate, and the next session opens on that
+  // dock with its own lane and connection instead of using the ended dock.
   it("docks again for the next session after the dock ends", async () => {
     const { connector, worker } = await harness();
     const before = await connector.open(COMPUTER, {
@@ -921,8 +979,20 @@ describe("computer connector", () => {
     expect(await first(before.output, 1)).toEqual([
       { type: "opened", session: "s-1" },
     ]);
+    worker.answers.push({
+      frame: {
+        type: "opened",
+        session: "01954e20-7540-7ec4-93ec-14f783e6ab20",
+      },
+    });
     worker.endDock();
-    expect(await first(before.output, 2)).toEqual([{ type: "broken" }]);
+    await vi.waitFor(() => {
+      expect(worker.requests.filter((r) => r.type === "dock")).toHaveLength(2);
+    });
+    before.write(enc.encode("on"));
+    expect(await first(before.output, 1)).toEqual([
+      { type: "stdout", data: enc.encode("on") },
+    ]);
     const after = await connector.open(COMPUTER, {
       mode: "shell",
       ...TERMINAL,
@@ -938,7 +1008,8 @@ describe("computer connector", () => {
     const lanes = worker.requests.filter((r) => r.type === "open-lane");
     expect(lanes.map((r) => (r as { dock: number }).dock)).toEqual([1, 2]);
     const streams = worker.requests.filter((r) => r.type === "open-stream");
-    expect(streams.map((r) => (r as { dock: number }).dock)).toEqual([1, 2]);
+    expect(streams.map((r) => (r as { dock: number }).dock)).toEqual([1, 2, 2]);
+    before.close();
   });
 
   it("opens on the replacement dock if its dock ends as the session is requested", async () => {
@@ -2443,7 +2514,8 @@ describe("a stream sent to an Activation the create moved past", () => {
   });
 
   // Contract: a stream the endpoint answered is never sent again, even when
-  // the create then answers a later Activation.
+  // the create then answers a later Activation: the session is reattached
+  // instead, and one closed while it is reattached ends broken.
   it("never sends again a stream that ended after its first frame", async () => {
     const h = await heldConnection(nextActivation);
     h.worker.answerOpen = { type: "opened", session: "s-1" };
@@ -2453,6 +2525,7 @@ describe("a stream sent to an Activation the create moved past", () => {
     ]);
     h.worker.endStream(true);
     h.release?.();
+    session.close();
     expect(await first(session.output, 2)).toEqual([{ type: "broken" }]);
     expect(streamsOf(h, session.requestId)).toHaveLength(1);
     expect(connections(h)).toHaveLength(1);
@@ -2584,6 +2657,7 @@ describe("a stream sent to an Activation the create moved past", () => {
     session.close();
     expect(h.worker.requests.slice(before).map((r) => r.type)).toEqual([
       "open-stream",
+      "write",
       "write",
       "finish",
     ]);
@@ -2851,6 +2925,8 @@ describe("an endpoint that never answered", () => {
       ...TERMINAL,
     });
     const [handle] = [...worker.streamsOn.values()];
+    // The session's reattach is refused, so the lost connection ends it.
+    worker.answerOpen = { type: "error", code: "ended" };
     worker.endLane(worker.lanes[0] ?? 0);
     expect(handle).toBeDefined();
     const seen = await first(session.output, 3);
@@ -3104,8 +3180,8 @@ describe("an open that waits until the machine is ready", () => {
       waitUntilReady: true,
     });
     expect(opens(h.worker).map((o) => o.features)).toEqual([
-      ["save-result", "wait-until-ready"],
-      ["wait-until-ready"],
+      ["reattach", "save-result", "wait-until-ready"],
+      ["reattach", "wait-until-ready"],
     ]);
     const sent = h.worker.requests.length;
     await expect(
@@ -3151,8 +3227,8 @@ describe("an open that waits until the machine is ready", () => {
     );
     const [exec, shell] = opens(h.worker);
     expect(texts).toEqual([
-      `{"type":"open","profile":"workload-session/json-v2","requestID":"${String(exec?.requestID)}","mode":"exec","command":["echo","READY"],"tty":false,"features":["save-result"]}`,
-      `{"type":"open","profile":"workload-session/json-v2","requestID":"${String(shell?.requestID)}","mode":"shell","tty":true,"size":{"cols":80,"rows":24},"term":"xterm"}`,
+      `{"type":"open","profile":"workload-session/json-v2","requestID":"${String(exec?.requestID)}","mode":"exec","command":["echo","READY"],"tty":false,"features":["reattach","save-result"]}`,
+      `{"type":"open","profile":"workload-session/json-v2","requestID":"${String(shell?.requestID)}","mode":"shell","tty":true,"size":{"cols":80,"rows":24},"term":"xterm","features":["reattach"]}`,
     ]);
     h.connector.close();
   });
@@ -3197,7 +3273,11 @@ describe("an open that waits until the machine is ready", () => {
       sent.map((o) => o.requestID),
     );
     for (const open of sent) {
-      expect(open.features).toEqual(["save-result", "wait-until-ready"]);
+      expect(open.features).toEqual([
+        "reattach",
+        "save-result",
+        "wait-until-ready",
+      ]);
     }
     await vi.waitFor(() => {
       expect(h.cancels).toEqual([
@@ -3306,6 +3386,7 @@ describe("an open that waits until the machine is ready", () => {
     expect(String(error)).not.toContain("profile");
     expect(opens(h.worker)).toHaveLength(1);
     expect(opens(h.worker)[0]?.features).toEqual([
+      "reattach",
       "save-result",
       "wait-until-ready",
     ]);
@@ -3410,6 +3491,7 @@ describe("an open that waits until the machine is ready", () => {
     expect((ranOut as CommandSessionError).code).toBe("machine_not_ready");
     expect(h.creates).toHaveLength(6);
     expect(opens(h.worker)[0]?.features).toEqual([
+      "reattach",
       "save-result",
       "wait-until-ready",
     ]);
@@ -3483,7 +3565,10 @@ describe("an open that waits until the machine is ready", () => {
     const terminal = await opening;
     expect(await first(terminal.output, 1)).toEqual([NOT_READY]);
     expect(h.creates).toHaveLength(6);
-    expect(opens(h.worker)[0]?.features).toEqual(["wait-until-ready"]);
+    expect(opens(h.worker)[0]?.features).toEqual([
+      "reattach",
+      "wait-until-ready",
+    ]);
     terminal.close();
 
     h.worker.answers.length = 0;
@@ -3519,6 +3604,863 @@ describe("an open that waits until the machine is ready", () => {
     expect(h.worker.requests.some((r) => r.type === "finish")).toBe(false);
     expect(h.cancels).toEqual([]);
     session.close();
+    h.connector.close();
+  });
+});
+
+describe("a session whose stream is lost", () => {
+  /** The session ID every create of the harness answers. */
+  const SESSION = "01954e20-7540-7ec4-93ec-14f783e6ab20";
+  const OPENED = { type: "opened", session: "s-1" } as const;
+  /** The endpoint's answer to a reattach: an `opened` naming the session. */
+  const ATTACHED = { type: "opened", session: SESSION } as const;
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** The frames sent on the last stream opened, as JSON. */
+  function lastStream(h: Harness): unknown[] {
+    return [...h.worker.sent.values()].at(-1) ?? [];
+  }
+
+  /** The open of a stream that reattaches the session from `cursor`. */
+  function reattachOpen(
+    h: Harness,
+    cursor: number,
+    features: readonly string[],
+  ): unknown {
+    return {
+      type: "open",
+      profile: "workload-session/json-v2",
+      requestID: h.creates.at(-1)?.idempotencyKey,
+      mode: "reattach",
+      tty: false,
+      session: SESSION,
+      cursor,
+      features,
+    };
+  }
+
+  // Contract: a terminal whose dock ends is reattached on a new dock. The
+  // reattach's create names the same session in mode `reattach`, so no
+  // session is created and nothing runs twice; its stream opens from the
+  // output already delivered; and input written meanwhile is sent once the
+  // session is reattached, its output following in order with no break.
+  it("carries a terminal on after its dock ends", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    session.write(enc.encode("ab"));
+    expect(await first(session.output, 2)).toEqual([
+      OPENED,
+      { type: "stdout", data: enc.encode("ab") },
+    ]);
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(h.creates).toHaveLength(2);
+    });
+    session.write(enc.encode("cd"));
+    expect(await first(session.output, 1)).toEqual([
+      { type: "stdout", data: enc.encode("cd") },
+    ]);
+    expect(h.creates.map((c) => c.endpoint)).toEqual([
+      { mode: "shell" },
+      { mode: "reattach", session: SESSION },
+    ]);
+    expect(lastStream(h)).toEqual([
+      reattachOpen(h, 2, ["reattach"]),
+      { type: "stdin", data: encodeBase64(enc.encode("cd")) },
+    ]);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: an exec that was sent no input is reattached, and the end of
+  // its input, sent before the loss, is sent again before any other frame;
+  // its exit and save result then arrive on the reattached stream.
+  it("carries an exec sent no input on and sends its input's end again", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["cat"],
+    });
+    session.closeInput();
+    h.worker.deliver({ type: "stdout", data: encodeBase64(enc.encode("x")) });
+    expect(await first(session.output, 2)).toEqual([
+      OPENED,
+      { type: "stdout", data: enc.encode("x") },
+    ]);
+    h.worker.answers.push({ frame: { ...ATTACHED, cursor: 1 } });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(lastStream(h)[0]).toMatchObject({ mode: "reattach" });
+      expect(lastStream(h)).toHaveLength(2);
+    });
+    expect(lastStream(h)).toEqual([
+      reattachOpen(h, 1, ["reattach", "save-result"]),
+      { type: "close_input" },
+    ]);
+    h.worker.deliver({ type: "exit", code: 0 });
+    h.worker.deliver({ type: "saved", outcome: "published", revision: 3 });
+    expect(await first(session.output, 2)).toEqual([
+      { type: "exit", code: 0 },
+      { type: "saved", outcome: "published", revision: 3 },
+    ]);
+    expect(h.creates).toHaveLength(2);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: an exec that was sent input is not reattached when its stream
+  // is lost, since some of that input may not have reached the process: its
+  // output ends as broken with `inputLost`, and its process is ended over an
+  // attachment made solely to end it, which asks for no feature, sends no
+  // input, and sends `end` once the endpoint answers.
+  it("ends an exec sent input with its input lost", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["cat"],
+    });
+    session.write(enc.encode("in"));
+    expect(await first(session.output, 2)).toEqual([
+      OPENED,
+      { type: "stdout", data: enc.encode("in") },
+    ]);
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock();
+    expect(await first(session.output, 2)).toEqual([
+      { type: "broken", inputLost: true },
+    ]);
+    await vi.waitFor(() => {
+      expect(h.creates).toHaveLength(2);
+      expect(lastStream(h)).toHaveLength(2);
+      expect(lastStream(h)[0]).toMatchObject({ mode: "reattach" });
+    });
+    expect(h.creates.map((c) => c.endpoint)).toEqual([
+      { mode: "exec" },
+      { mode: "reattach", session: SESSION },
+    ]);
+    expect(lastStream(h)).toEqual([
+      {
+        type: "open",
+        profile: "workload-session/json-v2",
+        requestID: h.creates.at(-1)?.idempotencyKey,
+        mode: "reattach",
+        tty: false,
+        session: SESSION,
+        cursor: 0,
+      },
+      { type: "end" },
+    ]);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: a session the caller gives up on purpose is sent `end` before
+  // its stream is finished: by close, by cancelling its output, and by the
+  // signal of the command it runs.
+  it("sends end when the caller closes a live session", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    session.close();
+    await vi.waitFor(() => {
+      expect(lastStream(h).at(-1)).toEqual({ type: "end" });
+    });
+    await vi.waitFor(() => {
+      expect(h.worker.requests.at(-1)?.type).toBe("finish");
+    });
+    h.connector.close();
+  });
+
+  it("sends end when the caller cancels a live session's output", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    await session.output.cancel();
+    await vi.waitFor(() => {
+      expect(lastStream(h).at(-1)).toEqual({ type: "end" });
+    });
+    await vi.waitFor(() => {
+      expect(h.worker.requests.at(-1)?.type).toBe("finish");
+    });
+    h.connector.close();
+  });
+
+  it("sends end when a command's signal aborts", async () => {
+    const h = await harness();
+    const controller = new AbortController();
+    const reason = new Error("stopped");
+    const running = runCommand(
+      h.connector,
+      COMPUTER,
+      { mode: "exec", command: ["sleep", "60"] },
+      () => Promise.reject(new Error("the session was read")),
+      controller.signal,
+    ).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    await vi.waitFor(() => {
+      expect(lastStream(h)).toHaveLength(1);
+    });
+    controller.abort(reason);
+    expect(await running).toBe(reason);
+    await vi.waitFor(() => {
+      expect(lastStream(h).at(-1)).toEqual({ type: "end" });
+    });
+    h.connector.close();
+  });
+
+  // Contract: an open the endpoint refuses before the session starts, as an
+  // endpoint that does not take a feature does, behaves as it always has:
+  // closing it sends no `end`, and the session is cancelled once.
+  it("sends no end to a session the endpoint refused", async () => {
+    const cancels: string[][] = [];
+    const h = await harness({ cancels });
+    h.worker.answerOpen = { type: "error", code: "unsupported" };
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([
+      { type: "error", code: "unsupported" },
+    ]);
+    session.close();
+    expect(lastStream(h).map((f) => (f as { type: string }).type)).toEqual([
+      "open",
+    ]);
+    await vi.waitFor(() => {
+      expect(cancels).toEqual([[COMPUTER, SESSION]]);
+    });
+    h.connector.close();
+  });
+
+  // Contract: a session closed after its stream ended before its first
+  // frame, with no stream left to send `end` on, is cancelled once its
+  // create answers.
+  it("cancels a session closed with no stream left", async () => {
+    const cancels: string[][] = [];
+    const h = await harness({
+      holdCreate: true,
+      known: { epoch: 12, sequence: 3 },
+      cancels,
+    });
+    h.worker.answerOpen = undefined;
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    h.worker.endStream(true);
+    session.close();
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    h.release?.();
+    await vi.waitFor(() => {
+      expect(cancels).toEqual([[COMPUTER, SESSION]]);
+    });
+    expect(lastStream(h).map((f) => (f as { type: string }).type)).toEqual([
+      "open",
+    ]);
+    h.connector.close();
+  });
+
+  // Contract: output the endpoint no longer held when the session was
+  // reattached is reported by an `opened` with `dropped` set and `cursor`
+  // at the output that follows, before that output.
+  it("reports output lost while the session was reattached", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    session.write(enc.encode("ab"));
+    expect(await first(session.output, 2)).toEqual([
+      OPENED,
+      { type: "stdout", data: enc.encode("ab") },
+    ]);
+    h.worker.answers.push({ frame: { ...ATTACHED, cursor: 5, dropped: true } });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(h.creates).toHaveLength(2);
+    });
+    session.write(enc.encode("z"));
+    expect(await first(session.output, 2)).toEqual([
+      { ...ATTACHED, cursor: 5, dropped: true },
+      { type: "stdout", data: enc.encode("z") },
+    ]);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: a session the caller closes while it is reattached is not
+  // reattached: its output ends as broken, and no stream is opened for it
+  // once its reattach's grant arrives.
+  it("does not reattach a session closed while it is reattached", async () => {
+    const h = await harness({ holdCreateAt: 2 });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(h.creates).toHaveLength(2);
+    });
+    const streams = (): number =>
+      h.worker.requests.filter((r) => r.type === "open-stream").length;
+    const before = streams();
+    session.close();
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    h.release?.();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(streams()).toBe(before);
+    h.connector.close();
+  });
+
+  // Contract: a session is renewed while it is reattached; once a renewal
+  // answers that the platform no longer holds it, its reattach is given up,
+  // its output ends as broken, and it is never renewed again.
+  it("ends a session the platform no longer holds and stops renewing it", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const renewals: string[][] = [];
+    let over: string[] = [];
+    const h = await harness({
+      holdCreateAt: 2,
+      renewals,
+      renew: () => Promise.resolve(over),
+    });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(h.creates).toHaveLength(2);
+    });
+    vi.advanceTimersByTime(60_000);
+    expect(renewals).toEqual([[SESSION]]);
+    over = [SESSION];
+    vi.advanceTimersByTime(60_000);
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    vi.advanceTimersByTime(60_000);
+    expect(renewals).toEqual([[SESSION], [SESSION]]);
+    h.connector.close();
+  });
+
+  // Contract: a session that cannot be reattached within its lease of three
+  // minutes from the loss is given up at that bound, whatever its attempt
+  // waits for: its output ends as broken and it is no longer renewed.
+  it("gives a session up at the bound of its lease", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    const renewals: string[][] = [];
+    const h = await harness({ holdCreateAt: 2, renewals });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.endDock();
+    await settle(() => h.creates.length === 2);
+    expect(h.creates).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(177_000);
+    expect(renewals.at(-1)).toEqual([SESSION]);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    const renewed = renewals.length;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(renewals).toHaveLength(renewed);
+    h.connector.close();
+  }, 30_000);
+
+  // Contract: a reattach the endpoint refuses for good ends the session's
+  // output as broken and stops its renewals; nothing is created again.
+  it("ends a session whose reattach the endpoint refuses", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const renewals: string[][] = [];
+    const h = await harness({ renewals });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.answers.push({ frame: { type: "error", code: "ended" } });
+    h.worker.endDock();
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    vi.advanceTimersByTime(60_000);
+    expect(renewals).toEqual([]);
+    expect(h.creates.map((c) => c.endpoint?.mode)).toEqual([
+      "shell",
+      "reattach",
+    ]);
+    h.connector.close();
+  });
+});
+
+describe("a lost session's reattach, case by case", () => {
+  const SESSION = "01954e20-7540-7ec4-93ec-14f783e6ab20";
+  const OPENED = { type: "opened", session: "s-1" } as const;
+  const ATTACHED = { type: "opened", session: SESSION } as const;
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function lastStream(h: Harness): unknown[] {
+    return [...h.worker.sent.values()].at(-1) ?? [];
+  }
+
+  function types(frames: unknown[]): string[] {
+    return frames.map((f) => (f as { type: string }).type);
+  }
+
+  // Contract: what is written to a terminal while it is reattached waits and
+  // is sent in order on the reattached stream, after its open.
+  it("sends what was typed while a terminal reattached, in order", async () => {
+    const h = await harness({ holdCreateAt: 2 });
+    h.worker.echo = false;
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(h.creates).toHaveLength(2);
+    });
+    session.write(enc.encode("1"));
+    session.resize({ cols: 100, rows: 30 });
+    session.write(enc.encode("2"));
+    h.worker.answers.push({ frame: ATTACHED });
+    h.release?.();
+    await vi.waitFor(() => {
+      expect(lastStream(h)).toHaveLength(4);
+    });
+    expect(lastStream(h).slice(1)).toEqual([
+      { type: "stdin", data: encodeBase64(enc.encode("1")) },
+      { type: "resize", size: { cols: 100, rows: 30 } },
+      { type: "stdin", data: encodeBase64(enc.encode("2")) },
+    ]);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: the input's end of a session without a terminal, given while
+  // it is reattached, is sent once, first, on the reattached stream.
+  it("sends the input's end once when it is given while reattaching", async () => {
+    const h = await harness({ holdCreateAt: 2 });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["cat"],
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(h.creates).toHaveLength(2);
+    });
+    session.closeInput();
+    h.worker.answers.push({ frame: ATTACHED });
+    h.release?.();
+    await vi.waitFor(() => {
+      expect(types(lastStream(h))).toEqual(["open", "close_input"]);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(types(lastStream(h))).toEqual(["open", "close_input"]);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: input written to a session without a terminal while it is
+  // reattached is not sent: the reattached stream is sent `end`, and the
+  // output ends as broken with `inputLost`.
+  it("ends as input lost when input is written while it reattaches", async () => {
+    const h = await harness({ holdCreateAt: 2 });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["cat"],
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(h.creates).toHaveLength(2);
+    });
+    session.write(enc.encode("x"));
+    h.worker.answers.push({ frame: ATTACHED });
+    h.release?.();
+    expect(await first(session.output, 1)).toEqual([
+      { type: "broken", inputLost: true },
+    ]);
+    await vi.waitFor(() => {
+      expect(types(lastStream(h))).toEqual(["open", "end"]);
+    });
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: a reattach IDYL refuses for good ends the session as broken at
+  // once, with no attempt after it.
+  it("ends when IDYL refuses the reattach", async () => {
+    const h = await harness({
+      refuseCreateAt: {
+        n: 2,
+        error: new ApiError({
+          status: 404,
+          code: "COMPUTER_SESSION_NOT_FOUND",
+          message: "gone",
+        }),
+      },
+    });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.endDock();
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(h.creates).toHaveLength(2);
+    h.connector.close();
+  });
+
+  // Contract: an endpoint that holds no grant for the reattach is answered
+  // by a new grant, and the session carries on.
+  it("creates again when the endpoint holds no grant", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.answers.push({ frame: { type: "error", code: "not_granted" } });
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(h.creates).toHaveLength(3);
+    });
+    expect(h.creates.slice(1).map((c) => c.endpoint)).toEqual([
+      { mode: "reattach", session: SESSION },
+      { mode: "reattach", session: SESSION },
+    ]);
+    await vi.waitFor(() => {
+      expect(lastStream(h)[0]).toMatchObject({ mode: "reattach" });
+    });
+    session.write(enc.encode("on"));
+    expect(await first(session.output, 1)).toEqual([
+      { type: "stdout", data: enc.encode("on") },
+    ]);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: a reattached `opened` that names another session fails the
+  // reattach for good.
+  it("ends when the reattached opened names another session", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.endDock();
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    expect(h.creates).toHaveLength(2);
+    h.connector.close();
+  });
+
+  // Contract: a loss after a session's last frame ends it as before: a
+  // shell after its exit; an exec between its exit and its save result is
+  // reattached and its save result arrives.
+  it("does not reattach after the last frame", async () => {
+    const shell = await harness();
+    const done = await shell.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    shell.worker.deliver({ type: "exit", code: 0 });
+    expect(await first(done.output, 2)).toEqual([
+      OPENED,
+      { type: "exit", code: 0 },
+    ]);
+    shell.worker.endDock();
+    expect(await first(done.output, 1)).toEqual([{ type: "broken" }]);
+    expect(shell.creates).toHaveLength(1);
+    shell.connector.close();
+
+    const exec = await harness();
+    const saving = await exec.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["true"],
+    });
+    exec.worker.deliver({ type: "exit", code: 0 });
+    expect(await first(saving.output, 2)).toEqual([
+      OPENED,
+      { type: "exit", code: 0 },
+    ]);
+    exec.worker.answers.push({ frame: ATTACHED });
+    exec.worker.endDock();
+    await vi.waitFor(() => {
+      expect(lastStream(exec)[0]).toMatchObject({ mode: "reattach" });
+    });
+    exec.worker.deliver({ type: "saved", outcome: "published", revision: 2 });
+    expect(await first(saving.output, 1)).toEqual([
+      { type: "saved", outcome: "published", revision: 2 },
+    ]);
+    saving.close();
+    exec.connector.close();
+  });
+
+  // Contract: a stream lost before its first frame, whose session the
+  // caller never closes, leaves the renewals at once.
+  it("stops renewing a session whose output ends broken", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const renewals: string[][] = [];
+    const h = await harness({ renewals });
+    h.worker.answerOpen = undefined;
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    await vi.waitFor(() => {
+      expect(session.id).toBe(SESSION);
+    });
+    h.worker.endStream(true);
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    vi.advanceTimersByTime(60_000);
+    expect(renewals).toEqual([]);
+    h.connector.close();
+  });
+
+  // Contract: a dock that ends as the Worker reports it, its Computer
+  // connections and lanes first and then the dock, costs a reattach no
+  // attempt: one grant, made once the dock's end is known, and one stream on
+  // the new dock; no request names the dock that ended.
+  it("reattaches at the first attempt when the Worker ends a dock", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock(undefined, true);
+    await vi.waitFor(() => {
+      expect(lastStream(h)[0]).toMatchObject({ mode: "reattach" });
+    });
+    expect(h.creates.map((c) => c.endpoint?.mode)).toEqual([
+      "shell",
+      "reattach",
+    ]);
+    expect(h.worker.deadDock).toBe(0);
+    const streams = h.worker.requests.filter((r) => r.type === "open-stream");
+    expect(streams.map((r) => (r as { dock: number }).dock)).toEqual([1, 2]);
+    session.write(enc.encode("on"));
+    expect(await first(session.output, 1)).toEqual([
+      { type: "stdout", data: enc.encode("on") },
+    ]);
+    session.close();
+    h.connector.close();
+  });
+
+  /** The opens of mode `reattach` the endpoint was sent, in order. */
+  function reattachOpens(
+    h: Harness,
+  ): { readonly mode?: string; readonly requestID?: string }[] {
+    return [...h.worker.sent.values()]
+      .map((frames) => frames[0] as { mode?: string; requestID?: string })
+      .filter((open) => open.mode === "reattach");
+  }
+
+  // Contract: a grant serves one reattach. A session lost again after it was
+  // reattached is reattached under a new grant, and its stream names the new
+  // grant's request ID, never one already sent.
+  it("creates a new grant for each loss after a reattach", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(reattachOpens(h)).toHaveLength(1);
+    });
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(reattachOpens(h)).toHaveLength(2);
+    });
+    expect(h.creates.map((c) => c.endpoint?.mode)).toEqual([
+      "shell",
+      "reattach",
+      "reattach",
+    ]);
+    const [once, again] = reattachOpens(h);
+    expect(once?.requestID).toBe(h.creates[1]?.idempotencyKey);
+    expect(again?.requestID).toBe(h.creates[2]?.idempotencyKey);
+    expect(again?.requestID).not.toBe(once?.requestID);
+    session.write(enc.encode("on"));
+    expect(await first(session.output, 1)).toEqual([
+      { type: "stdout", data: enc.encode("on") },
+    ]);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: one grant is tried for 30 s while the Computer cannot be
+  // reached, with no create for each attempt, and is then created again.
+  it("tries one grant for 30 s, then creates another", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    for (let i = 0; i < 200; i++) h.worker.next.push({ failed: "transport" });
+    h.worker.endDock();
+    await settle(() => h.creates.length === 2);
+    expect(h.creates).toHaveLength(2);
+    const reached = (): number =>
+      h.worker.requests.filter((r) => r.type === "open-computer").length;
+    const before = reached();
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(h.creates).toHaveLength(2);
+    expect(reached() - before).toBeGreaterThan(3);
+    await settle(() => h.creates.length === 3);
+    expect(h.creates.map((c) => c.endpoint?.mode)).toEqual([
+      "shell",
+      "reattach",
+      "reattach",
+    ]);
+    session.close();
+    h.connector.close();
+  }, 30_000);
+
+  // Contract: a create IDYL refuses with HTTP 429 is followed by the next no
+  // earlier than its Retry-After, and no later than 30 s however long it
+  // asks.
+  it("waits as IDYL asks before the next create, at most 30 s", async () => {
+    for (const [asked, waits] of [
+      [5_000, 5_000],
+      [120_000, 30_000],
+    ] as const) {
+      const h = await harness({
+        refuseCreateAt: {
+          n: 2,
+          error: new ApiError({
+            status: 429,
+            code: "RATE_LIMITED",
+            message: "slow down",
+            retryAfterMs: asked,
+          }),
+        },
+      });
+      const session = await h.connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      expect(await first(session.output, 1)).toEqual([OPENED]);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      h.worker.answers.push({ frame: ATTACHED });
+      h.worker.endDock();
+      await settle(() => h.creates.length === 2);
+      expect(h.creates).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(waits - 200);
+      expect(h.creates).toHaveLength(2);
+      await settle(() => h.creates.length === 3);
+      expect(h.creates).toHaveLength(3);
+      session.close();
+      h.connector.close();
+      vi.useRealTimers();
+    }
+  }, 30_000);
+
+  // Contract: a reattach after a dock the edge ended with a retry-after
+  // docks again, and creates its grant, no earlier than the edge allows.
+  it("docks again no earlier than the edge asks", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const docks = (): number =>
+      h.worker.requests.filter((r) => r.type === "dock").length;
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock(5_000);
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(docks()).toBe(1);
+    expect(h.creates).toHaveLength(1);
+    await settle(() => docks() === 2 && h.creates.length === 2);
+    expect(docks()).toBe(2);
+    expect(h.creates).toHaveLength(2);
+    session.close();
+    h.connector.close();
+  }, 30_000);
+
+  // Contract: the connector's close stops a reattach under way: the
+  // session's output ends as broken and nothing is attempted after it.
+  it("stops a reattach when the connector closes", async () => {
+    const h = await harness({ holdCreateAt: 2 });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(h.creates).toHaveLength(2);
+    });
+    h.connector.close();
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    h.release?.();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(h.creates).toHaveLength(2);
+  });
+
+  // Contract: a command whose output the endpoint no longer held when it was
+  // reattached resolves with `outputLost`.
+  it("marks a command's output as lost", async () => {
+    const h = await harness();
+    const running = runCommand(
+      h.connector,
+      COMPUTER,
+      { mode: "exec", command: ["seq", "100"] },
+      () => Promise.reject(new Error("the session was read")),
+      undefined,
+    );
+    await vi.waitFor(() => {
+      expect(lastStream(h)).toHaveLength(1);
+    });
+    h.worker.deliver({ type: "stdout", data: encodeBase64(enc.encode("1")) });
+    h.worker.answers.push({ frame: { ...ATTACHED, cursor: 9, dropped: true } });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(lastStream(h)[0]).toMatchObject({ mode: "reattach" });
+    });
+    h.worker.deliver({ type: "stdout", data: encodeBase64(enc.encode("9")) });
+    h.worker.deliver({ type: "exit", code: 0 });
+    h.worker.deliver({ type: "saved", outcome: "published", revision: 4 });
+    expect(await running).toMatchObject({
+      exitCode: 0,
+      stdout: "19",
+      outputLost: true,
+    });
     h.connector.close();
   });
 });
