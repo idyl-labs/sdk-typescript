@@ -230,6 +230,14 @@ impl WorkerClient {
                     ComputerEnd::Link(why) => {
                         set(&o, "reason", &JsValue::from_str(&format!("{why:?}")))
                     }
+                    ComputerEnd::Reset { code } => {
+                        set(&o, "reason", &JsValue::from_str("transport"));
+                        // A code past 32 bits names no lane code this
+                        // client acts on, and is carried as a transport end.
+                        if let Ok(code) = u32::try_from(code) {
+                            set(&o, "reset", &JsValue::from(code));
+                        }
+                    }
                     ComputerEnd::Transport => set(&o, "reason", &JsValue::from_str("transport")),
                     ComputerEnd::Closed => set(&o, "reason", &JsValue::from_str("closed")),
                 }

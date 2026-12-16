@@ -20,6 +20,7 @@ use crate::dock::LaneCloseCause;
 use crate::edge::{EdgeConfig, EdgeEnded, EdgeEvent, EdgeLink};
 use crate::identity::{ClientKey, ServerIdentity};
 use crate::lane::{self, DataDockReply, LaneAnswer};
+use crate::mux::StreamEnded;
 use crate::service::{ServiceConfig, ServiceEnded, ServiceEvent, ServiceLink};
 
 /// Something the caller acts on. Handles name lanes and Computer
@@ -79,6 +80,10 @@ pub enum ComputerEnd {
     /// The data dock refused the stream: `stale-epoch`, `not-here` and the
     /// other reasons of `data-dock-stream/1`.
     Refused { code: u8, reason: String },
+    /// The edge reset its lane stream with this application code before
+    /// the data dock answered it. [`lane::LANE_CODE_DRAINING`] means
+    /// the lane accepts no more streams.
+    Reset { code: u64 },
     /// TLS, yamux or the endpoint ended it.
     Link(ComputerEnded),
     /// Its lane or the dock ended.
@@ -598,17 +603,14 @@ impl Client {
         let mut ended = Vec::new();
         for (&handle, c) in self.computers.iter_mut() {
             let mut incoming = Vec::new();
-            let mut broken = false;
-            loop {
+            let end = loop {
                 match self.edge.mux().read(c.sid, usize::MAX) {
-                    Ok(Some(bytes)) if bytes.is_empty() => break,
+                    Ok(Some(bytes)) if bytes.is_empty() => break None,
                     Ok(Some(bytes)) => incoming.extend(bytes),
-                    Ok(None) | Err(_) => {
-                        broken = true;
-                        break;
-                    }
+                    Ok(None) => break Some(StreamEnded::Connection),
+                    Err(why) => break Some(why),
                 }
-            }
+            };
             if let Reply::Awaiting(buffer) = &mut c.reply {
                 buffer.extend_from_slice(&incoming);
                 match lane::read_data_dock_reply(buffer) {
@@ -637,8 +639,18 @@ impl Client {
                     ComputerEvent::Ended(why) => ended.push((handle, ComputerEnd::Link(why))),
                 }
             }
-            if broken && !c.link.ended() {
-                ended.push((handle, ComputerEnd::Transport));
+            if let Some(end) = end
+                && !c.link.ended()
+            {
+                // A reset is a lane refusal only until the data dock links
+                // the stream. After that it ends the endpoint's transport.
+                let reason = match (end, &c.reply) {
+                    (StreamEnded::Reset { code, remote: true }, Reply::Awaiting(_)) => {
+                        ComputerEnd::Reset { code }
+                    }
+                    _ => ComputerEnd::Transport,
+                };
+                ended.push((handle, reason));
             }
         }
         for (handle, reason) in ended {
@@ -663,10 +675,27 @@ impl Client {
             .map(|(&h, _)| h)
             .collect();
         for computer in computers {
-            self.computers.remove(&computer);
+            let Some(c) = self.computers.remove(&computer) else {
+                continue;
+            };
+            // A control frame can close the lane in the same receive as
+            // a stream reset. The mux reports a queued reset before any
+            // bytes, so a zero-length read preserves the refusal without
+            // taking data or granting credit. A lane close alone never
+            // indicates a refusal.
+            let end = if matches!(reason, LaneEnd::Closed(_))
+                && self.edge.docked()
+                && matches!(c.reply, Reply::Awaiting(_))
+                && let Err(StreamEnded::Reset { code, remote: true }) =
+                    self.edge.mux().read(c.sid, 0)
+            {
+                ComputerEnd::Reset { code }
+            } else {
+                ComputerEnd::Transport
+            };
             self.events.push_back(Event::ComputerEnded {
                 computer,
-                reason: ComputerEnd::Transport,
+                reason: end,
             });
         }
         let services: Vec<u32> = self

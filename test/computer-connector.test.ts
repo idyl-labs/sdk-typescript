@@ -154,6 +154,7 @@ class FakeWorker implements WorkerPort {
     | { epoch: number }
     | { refuse: string; code?: number }
     | { failed: string }
+    | { holdReset: (release: () => void) => void }
     | { silent: true }
   )[] = [];
   /** The frames each stream was sent, as JSON, by stream handle. */
@@ -195,6 +196,13 @@ class FakeWorker implements WorkerPort {
   readonly raw = new Map<number, Uint8Array[]>();
   /** The lanes opened, in order, and those the edge has ended. */
   readonly lanes: number[] = [];
+  /**
+   * Draining lanes reset further connections with `drainCode`. With
+   * `drainEvery` the edge drains even the replacement lanes.
+   */
+  readonly draining = new Set<number>();
+  drainEvery = false;
+  drainCode = 0x20;
   readonly #endedLanes = new Set<number>();
   /** The lane each Computer connection was opened on, by handle. */
   readonly #computersOn = new Map<number, number>();
@@ -224,6 +232,13 @@ class FakeWorker implements WorkerPort {
     if (this.#last === undefined) throw new Error("no stream is open");
     this.#endedStreams.add(this.#last.stream);
     this.#emit({ type: "stream-ended", ...this.#last, broken });
+  }
+
+  /** Ends the last stream's connection without ending its lane or dock. */
+  endComputer(): void {
+    if (this.#last === undefined) throw new Error("no stream is open");
+    const { dock, computer } = this.#last;
+    this.#emit({ type: "computer-ended", dock, computer, reason: "transport" });
   }
 
   /**
@@ -345,7 +360,24 @@ class FakeWorker implements WorkerPort {
         const computer = this.#handle++;
         this.#computersOn.set(computer, m.lane);
         reply(computer);
+        const reset = (): void => {
+          this.#emit({
+            type: "computer-ended",
+            dock: m.dock,
+            computer,
+            reason: "transport",
+            reset: this.drainCode,
+          });
+        };
+        if (this.drainEvery || this.draining.has(m.lane)) {
+          reset();
+          return;
+        }
         const next = this.next.shift() ?? { epoch: 12 };
+        if ("holdReset" in next) {
+          next.holdReset(reset);
+          return;
+        }
         if ("silent" in next) return;
         if ("failed" in next) {
           this.#emit({
@@ -1468,6 +1500,167 @@ describe("a pending answer without its endpoint", () => {
     ).rejects.toThrow(
       "read computer session response names a different session",
     );
+  });
+});
+
+describe("a lane being replaced", () => {
+  const OTHER = "01954e20-7540-7ec4-93ec-14f783e6ab05";
+
+  /** The worker's requests of `type`. */
+  function requests(h: Harness, type: PageToWorker["type"]): PageToWorker[] {
+    return h.worker.requests.filter((r) => r.type === type);
+  }
+
+  // A reset at stream open costs one more lane and one more connection.
+  // The first connection keeps carrying traffic on the draining lane.
+  it("opens a refused connection on another lane once", async () => {
+    const h = await harness();
+    const a = await h.connector.open(COMPUTER, { mode: "shell", ...TERMINAL });
+    expect(await first(a.output, 1)).toEqual([
+      { type: "opened", session: "s-1" },
+    ]);
+    const [kept] = h.worker.lanes;
+    h.worker.draining.add(kept ?? 0);
+
+    const b = await h.connector.open(OTHER, { mode: "shell", ...TERMINAL });
+    expect(await first(b.output, 1)).toEqual([
+      { type: "opened", session: "s-1" },
+    ]);
+    expect(h.worker.lanes).toHaveLength(2);
+    expect(requests(h, "open-lane")).toHaveLength(2);
+    const opens = requests(h, "open-computer");
+    expect(opens.map((r) => (r as { lane: number }).lane)).toEqual([
+      kept,
+      kept,
+      h.worker.lanes[1],
+    ]);
+    expect(requests(h, "open-stream")).toHaveLength(2);
+
+    a.write(enc.encode("still"));
+    expect(await first(a.output, 1)).toEqual([
+      { type: "stdout", data: enc.encode("still") },
+    ]);
+    h.connector.close();
+  });
+
+  // While the first connection awaits the data dock's reply, another
+  // connection can replace its lane. A late reset uses that replacement.
+  it("redials once on a reset while reading the data dock reply", async () => {
+    const h = await harness();
+    const held = new Promise<() => void>((resolve) => {
+      h.worker.next.push({ holdReset: resolve });
+    });
+    const run = { mode: "exec", command: ["true"] } as const;
+    const opening = h.connector.open(COMPUTER, run);
+    try {
+      const reset = await held;
+      expect(requests(h, "open-stream")).toHaveLength(0);
+      const [kept] = h.worker.lanes;
+      h.worker.draining.add(kept ?? 0);
+      const other = await h.connector.open(OTHER, run);
+      expect(await first(other.output, 1)).toMatchObject([{ type: "opened" }]);
+      reset();
+      const command = await opening;
+      expect(await first(command.output, 1)).toMatchObject([
+        { type: "opened" },
+      ]);
+      expect(h.worker.lanes).toHaveLength(2);
+      const replacement = h.worker.lanes[1];
+      expect(requests(h, "open-computer")).toMatchObject([
+        { computer: COMPUTER, lane: kept },
+        { computer: OTHER, lane: kept },
+        { computer: OTHER, lane: replacement },
+        { computer: COMPUTER, lane: replacement },
+      ]);
+      expect(h.creates).toHaveLength(2);
+      expect(h.reads).toHaveLength(0);
+      expect(requests(h, "open-stream")).toHaveLength(2);
+      expect(requests(h, "write")).toHaveLength(2);
+    } finally {
+      h.connector.close();
+    }
+  });
+
+  // Contract: a reset and a close delivered together leave no live dock
+  // on which to replace the lane.
+  it.each(["dock", "connector"])(
+    "does not redial after the %s closes",
+    async (owner) => {
+      const h = await harness();
+      const held = new Promise<() => void>((resolve) => {
+        h.worker.next.push({ holdReset: resolve });
+      });
+      const opening = h.connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      try {
+        const reset = await held;
+        reset();
+        if (owner === "dock") h.worker.endDock();
+        else h.connector.close();
+        expect(await refusal(opening)).toBeInstanceOf(Error);
+        expect(requests(h, "open-lane")).toHaveLength(1);
+        expect(requests(h, "open-computer")).toHaveLength(1);
+        expect(requests(h, "open-stream")).toHaveLength(0);
+      } finally {
+        h.connector.close();
+      }
+    },
+  );
+
+  // A second refusal ends the attempt. The next command gets its own lane.
+  it("reports a second refusal without a third try", async () => {
+    const h = await harness();
+    const a = await h.connector.open(COMPUTER, { mode: "shell", ...TERMINAL });
+    await first(a.output, 1);
+    h.worker.drainEvery = true;
+    const error = await refusal(
+      h.connector.open(OTHER, { mode: "shell", ...TERMINAL }),
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(
+      "the Computer connection ended: transport",
+    );
+    expect(requests(h, "open-lane")).toHaveLength(2);
+    expect(requests(h, "open-computer")).toHaveLength(3);
+    h.worker.drainEvery = false;
+    await h.connector.open(OTHER, { mode: "shell", ...TERMINAL });
+    expect(requests(h, "open-lane")).toHaveLength(3);
+    expect(requests(h, "open-computer")).toHaveLength(4);
+    h.connector.close();
+  });
+
+  // A reset with any other code ends the attempt on its first lane.
+  it("does not open again after a reset with another code", async () => {
+    const h = await harness();
+    const a = await h.connector.open(COMPUTER, { mode: "shell", ...TERMINAL });
+    await first(a.output, 1);
+    h.worker.drainEvery = true;
+    h.worker.drainCode = 0x21;
+    const error = await refusal(
+      h.connector.open(OTHER, { mode: "shell", ...TERMINAL }),
+    );
+    expect((error as Error).message).toBe(
+      "the Computer connection ended: transport",
+    );
+    expect(requests(h, "open-lane")).toHaveLength(1);
+    expect(requests(h, "open-computer")).toHaveLength(2);
+    h.connector.close();
+  });
+
+  // Contract: on a lane that refuses nothing, a second Computer on the same
+  // machine shares the lane: one lane and one connection request each.
+  it("opens no more lanes or connections on the good path", async () => {
+    const h = await harness();
+    const a = await h.connector.open(COMPUTER, { mode: "shell", ...TERMINAL });
+    await first(a.output, 1);
+    const b = await h.connector.open(OTHER, { mode: "shell", ...TERMINAL });
+    await first(b.output, 1);
+    expect(requests(h, "open-lane")).toHaveLength(1);
+    expect(requests(h, "open-computer")).toHaveLength(2);
+    expect(requests(h, "open-stream")).toHaveLength(2);
+    h.connector.close();
   });
 });
 
@@ -3677,6 +3870,88 @@ describe("a session whose stream is lost", () => {
     ]);
     session.close();
     h.connector.close();
+  });
+
+  // Contract: a draining lane costs the reattach one immediate redial.
+  // The same grant serves the same session from its output cursor, and
+  // input queued during the redial reaches that session once.
+  it("reattaches on another lane when the first lane drains", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    try {
+      session.write(enc.encode("ab"));
+      expect(await first(session.output, 2)).toEqual([
+        OPENED,
+        { type: "stdout", data: enc.encode("ab") },
+      ]);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      const [lane] = h.worker.lanes;
+      h.worker.draining.add(lane ?? 0);
+      h.worker.answers.push({ frame: { ...ATTACHED, cursor: 2 } });
+      h.worker.endComputer();
+      session.write(enc.encode("cd"));
+      await vi.advanceTimersByTimeAsync(0);
+
+      const { requests, lanes } = h.worker;
+      expect(requests.filter((r) => r.type === "dock")).toHaveLength(1);
+      expect(lanes).toHaveLength(2);
+      expect(requests.filter((r) => r.type === "open-computer")).toMatchObject([
+        { computer: COMPUTER, lane },
+        { computer: COMPUTER, lane },
+        { computer: COMPUTER, lane: lanes[1] },
+      ]);
+      expect(requests.filter((r) => r.type === "open-stream")).toHaveLength(2);
+      expect(h.creates.map((c) => c.endpoint)).toEqual([
+        { mode: "shell" },
+        { mode: "reattach", session: SESSION },
+      ]);
+      expect(lastStream(h)).toEqual([
+        reattachOpen(h, 2, ["reattach"]),
+        { type: "stdin", data: encodeBase64(enc.encode("cd")) },
+      ]);
+      expect(await first(session.output, 1)).toEqual([
+        { type: "stdout", data: enc.encode("cd") },
+      ]);
+    } finally {
+      session.close();
+      h.connector.close();
+    }
+  });
+
+  // Contract: a second drain returns control to the session's reattach
+  // schedule. Only a later attempt opens a third lane, with the same grant.
+  it("waits for the next reattach attempt after two refusals", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    try {
+      expect(await first(session.output, 1)).toEqual([OPENED]);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      h.worker.drainEvery = true;
+      h.worker.answers.push({ frame: ATTACHED });
+      h.worker.endComputer();
+      await vi.advanceTimersByTimeAsync(0);
+      const { requests, lanes } = h.worker;
+      expect(lanes).toHaveLength(2);
+      expect(requests.filter((r) => r.type === "open-computer")).toHaveLength(
+        3,
+      );
+      expect(requests.filter((r) => r.type === "open-stream")).toHaveLength(1);
+
+      h.worker.drainEvery = false;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(lanes).toHaveLength(3);
+      expect(h.creates).toHaveLength(2);
+      expect(lastStream(h)).toEqual([reattachOpen(h, 0, ["reattach"])]);
+    } finally {
+      session.close();
+      h.connector.close();
+    }
   });
 
   // Contract: an exec that was sent no input is reattached, and the end of

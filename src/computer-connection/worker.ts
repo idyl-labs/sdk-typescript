@@ -214,12 +214,14 @@ export function serveComputerConnections(scope: WorkerScope): void {
         const computer = num(event["computer"]);
         dock.streams.delete(computer);
         const refusal = event["refusal"];
+        const reset = event["reset"];
         post({
           type: "computer-ended",
           dock: id,
           computer,
           reason: text(event["reason"]),
           ...(typeof refusal === "number" ? { refusal } : {}),
+          ...(typeof reset === "number" ? { reset } : {}),
         });
         return;
       }

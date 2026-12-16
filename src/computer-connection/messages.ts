@@ -183,6 +183,10 @@ export type WorkerToPage =
       readonly computer: number;
       readonly reason: string;
       readonly refusal?: number;
+      /**
+       * The edge's 32-bit reset code before the data dock's reply, if any.
+       */
+      readonly reset?: number;
     }
   | {
       readonly type: "service-established";
