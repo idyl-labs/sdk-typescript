@@ -21,7 +21,9 @@ export const MAX_DATA_BYTES = 32 << 10;
 /**
  * The additions a client asks for in `open.features`: `save-result`, the
  * save that covers an exec, after its exit; `reattach`, a session that
- * survives the loss of its stream; `raw-after-opened`, raw bytes in
+ * survives the loss of its stream and ends on purpose only with `end`,
+ * which this package asks for on an exec and a shell; `raw-after-opened`,
+ * raw bytes in
  * both directions from the byte after `opened`, the one feature of an
  * `ssh`, a `system-console` and a `desktop` stream, which no other mode
  * takes; and `wait-until-ready`, a session whose process starts only once

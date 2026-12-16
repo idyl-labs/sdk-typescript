@@ -625,6 +625,12 @@ export interface CommandOutput {
   readonly stdout: string;
   /** Its standard error, decoded as UTF-8. */
   readonly stderr: string;
+  /**
+   * Present and true when part of its output was lost: the connection to
+   * the Computer was lost while it ran, and output the Computer no longer
+   * held when it was reattached is missing from `stdout` and `stderr`.
+   */
+  readonly outputLost?: true;
 }
 
 /**
@@ -640,6 +646,8 @@ export class ExitError extends Error implements CommandOutput {
   readonly stdout: string;
   /** Its standard error, decoded as UTF-8. */
   readonly stderr: string;
+  /** Present and true when part of its output was lost. */
+  declare readonly outputLost?: true;
 
   /**
    * Builds the error from how the command ended. The package builds every
@@ -665,6 +673,7 @@ export class ExitError extends Error implements CommandOutput {
     if (signal !== undefined) this.signal = signal;
     this.stdout = output.stdout;
     this.stderr = output.stderr;
+    if (output.outputLost === true) this.outputLost = true;
   }
 }
 
@@ -684,6 +693,8 @@ export class CommandSaveError extends Error implements CommandOutput {
   readonly stdout: string;
   /** Its standard error, decoded as UTF-8. */
   readonly stderr: string;
+  /** Present and true when part of its output was lost. */
+  declare readonly outputLost?: true;
 
   /**
    * Builds the error from the save's outcome. The package builds every
@@ -706,6 +717,7 @@ export class CommandSaveError extends Error implements CommandOutput {
     if (exitCode !== undefined) this.exitCode = exitCode;
     this.stdout = output.stdout;
     this.stderr = output.stderr;
+    if (output.outputLost === true) this.outputLost = true;
   }
 }
 
@@ -725,6 +737,8 @@ export class CommandSessionError extends Error implements CommandOutput {
   readonly stdout: string;
   /** Its standard error so far, decoded as UTF-8. */
   readonly stderr: string;
+  /** Present and true when part of its output was lost. */
+  declare readonly outputLost?: true;
 
   /**
    * Builds the error from the session's failure. The package builds every
@@ -743,6 +757,7 @@ export class CommandSessionError extends Error implements CommandOutput {
     this.code = code;
     this.stdout = output.stdout;
     this.stderr = output.stderr;
+    if (output.outputLost === true) this.outputLost = true;
   }
 }
 

@@ -19,6 +19,7 @@
 // frame, is sent once more, at the answered endpoint.
 
 import {
+  COMPUTER_SESSION_LEASE_MS,
   isComputerSessionPhaseTerminal,
   isZeroInstant,
   validateComputerSessionReason,
@@ -29,7 +30,7 @@ import {
 } from "../api/computer-session.js";
 import { validateWorkloadSessionTerminalProfile } from "../api/workload-session.js";
 import { ApiError, TransportError } from "../errors.js";
-import { abortable, delay } from "../internal/abort.js";
+import { abortReason, abortable, delay } from "../internal/abort.js";
 import {
   isComputerSessionId,
   type ComputerSessionId,
@@ -453,15 +454,19 @@ function validateCommand(command: readonly string[]): void {
 }
 
 /**
- * The features an open asks for, by mode: an exec asks for its save result
- * after exit, and a System Console and a desktop each for raw bytes after
- * `opened`, the one feature they take. The endpoint refuses a feature its mode does not take:
- * a shell takes no save result, and a files stream takes no feature.
+ * The features an open asks for, by mode: a shell and an exec ask for a
+ * session that survives the loss of its stream, and an exec also for its
+ * save result after exit; a System Console and a desktop each ask for raw
+ * bytes after `opened`, the one feature they take. The endpoint refuses a
+ * feature its mode does not take: a shell takes no save result, and a
+ * files stream takes no feature.
  */
 function featuresFor(mode: StreamOpen["mode"]): readonly SessionFeature[] {
   switch (mode) {
+    case "shell":
+      return ["reattach"];
     case "exec":
-      return ["save-result"];
+      return ["reattach", "save-result"];
     case "system-console":
     case "desktop":
       return ["raw-after-opened"];
@@ -514,6 +519,21 @@ function openFrame(requestID: string, open: StreamOpen): OpenFrame {
   };
 }
 const RENEW_EVERY_MS = 60_000;
+/**
+ * The bounds of the pause between attempts to reattach, in milliseconds:
+ * the first, doubled after each attempt up to the longest; each pause is
+ * drawn from the upper half of its bound, and raised to the pause the
+ * platform asks for, at most {@link REATTACH_ASKED_MAX_MS}.
+ */
+const REATTACH_PAUSE_MS = 100;
+const REATTACH_PAUSE_MAX_MS = 2_000;
+const REATTACH_ASKED_MAX_MS = 30_000;
+/**
+ * How long one reattach's grant is tried before another is created, in
+ * milliseconds, so a Computer placed anew is found while an endpoint that
+ * cannot be reached costs no create per attempt.
+ */
+const REATTACH_CREATE_EVERY_MS = 30_000;
 const KEEPALIVE_MS = 20_000;
 /**
  * The least time an open reads a session its create answered pending
@@ -637,6 +657,23 @@ export interface ComputerConnector {
    * answered its stream, and has no 30 s limit on that answer: it waits
    * until the Computer's machine is ready, as
    * {@link SessionOpen.waitUntilReady} describes, within `options.signal`.
+   *
+   * A `shell` or `exec` session survives the loss of its stream, as when
+   * the connection or the dock carrying it ends: it is reattached on a new
+   * connection, docking again when its dock ended, and its output resumes
+   * after the last byte delivered, as {@link SessionOutput} describes. Its
+   * renewals carry on meanwhile, for at most the session's three-minute
+   * lease from the loss. A reattach resumes the same session under a grant
+   * of its own and never starts another process: a command never runs
+   * twice. Any end of the stream before the session's last frame starts
+   * it; when it fails, `output` ends as that loss would have ended it. A session without a terminal
+   * whose stream carried standard input is not reattached, since some of
+   * that input may not have arrived: its process is ended, at the latest
+   * when its lease lapses. `close`, cancelling `output`, and a running
+   * command's signal end such a session on purpose: the endpoint is told
+   * to end it. One whose client goes away without ending it, as when a
+   * page or a process is closed, runs until its lease lapses, up to three
+   * minutes, and keeps its Computer awake that long.
    *
    * @param computer the Computer's ID
    * @param open what the session runs
@@ -825,6 +862,9 @@ class Connector implements ComputerConnector {
   readonly #connections = new Map<string, Promise<Connection>>();
   readonly #known = new Map<string, ComputerSessionEndpoint>();
   readonly #sessions = new Map<string, Set<string>>();
+  // The sessions being reattached, keyed by Computer and session ID: each
+  // is told when a renewal answers that the platform no longer holds it.
+  readonly #reattaching = new Map<string, () => void>();
   // Recent events, so a wait that starts after its request was sent still
   // sees an event the Worker sent with the reply.
   readonly #log: { readonly seq: number; readonly message: WorkerToPage }[] =
@@ -1130,22 +1170,7 @@ class Connector implements ComputerConnector {
     };
     validateCreateComputerSessionRequest(request);
     const closing = this.#closing.signal;
-    let ready: Promise<void>;
-    for (let attempt = 0; ; attempt++) {
-      const startup = this.#startup();
-      ready = this.ready();
-      await abortable(startup.canCreate, closing);
-      closing.throwIfAborted();
-      if (this.#ready === startup) break;
-
-      // A dock that was admitted and then ended can be replaced once before
-      // requesting a grant. A failed admission keeps its original error.
-      await ready;
-      closing.throwIfAborted();
-      if (attempt === 1) {
-        throw new Error("the dock ended before the session was requested");
-      }
-    }
+    const { ready } = await this.#admission();
     // A desktop's stream opens only once its session is created, so a
     // desktop that IDYL refuses never reaches the endpoint. It waits for the
     // create as an open with no remembered placement does.
@@ -1315,6 +1340,28 @@ class Connector implements ComputerConnector {
       },
     );
     return session;
+  }
+
+  /**
+   * Waits until the dock admits a session's create, docking again when the
+   * dock ended, and returns `ready`, the wait for the dock itself. A dock
+   * that was admitted and then ended is replaced once before a create is
+   * sent; a failed admission keeps its own error.
+   */
+  async #admission(): Promise<{ readonly ready: Promise<void> }> {
+    const closing = this.#closing.signal;
+    for (let attempt = 0; ; attempt++) {
+      const startup = this.#startup();
+      const ready = this.ready();
+      await abortable(startup.canCreate, closing);
+      closing.throwIfAborted();
+      if (this.#ready === startup) return { ready };
+      await ready;
+      closing.throwIfAborted();
+      if (attempt === 1) {
+        throw new Error("the dock ended before the session was requested");
+      }
+    }
   }
 
   /**
@@ -1856,7 +1903,8 @@ class Connector implements ComputerConnector {
   /**
    * Forgets a dock that ended, its lanes and its Computer connections, and
    * ends their streams as broken: the Worker no longer holds any of them.
-   * The next session docks again, no earlier than the edge asked.
+   * A `shell` or `exec` session among them is reattached. The next session,
+   * and a reattach, docks again no earlier than the edge asked.
    */
   #ended(m: Extract<WorkerToPage, { type: "dock-ended" }>): void {
     if (m.retryAfterMs !== undefined) {
@@ -1913,14 +1961,18 @@ class Connector implements ComputerConnector {
    * the endpoint, which ends it when its permit runs out, so output still
    * on the way, such as a command's exit and save result, is not cut off. A
    * session whose renewal failed for any other reason is renewed at the
-   * next interval.
+   * next interval. A session being reattached is renewed as any other, and
+   * its reattach is given up once the platform no longer holds it.
    */
   #renew(): void {
     for (const [computer, sessions] of this.#sessions) {
       if (sessions.size === 0) continue;
       void this.#o.api.renewSessions(computer, [...sessions]).then(
         (over) => {
-          for (const session of over) sessions.delete(session);
+          for (const session of over) {
+            sessions.delete(session);
+            this.#reattaching.get(`${computer} ${session}`)?.();
+          }
         },
         () => undefined,
       );
@@ -2112,9 +2164,232 @@ class Connector implements ComputerConnector {
         signal,
       ),
     );
+    if (open.mode === "shell" || open.mode === "exec") {
+      const grant: ReattachGrant = { answered: undefined, at: 0 };
+      session.reattachable(
+        open.tty === true,
+        (cursor, signal) =>
+          this.#reattach(
+            computer,
+            target,
+            open,
+            session,
+            grant,
+            cursor,
+            signal,
+          ),
+        (lapsed) => {
+          const key = `${computer} ${session.id ?? ""}`;
+          this.#reattaching.set(key, lapsed);
+          return () => {
+            if (this.#reattaching.get(key) === lapsed) {
+              this.#reattaching.delete(key);
+            }
+          };
+        },
+        () => this.#endLostInput(computer, target, session.id ?? ""),
+      );
+    }
     connection.streams.set(path.stream, session);
     path.send(encodeFrame({ type: "open", ...openFrame(requestID, open) }));
     return session;
+  }
+
+  /**
+   * Reattaches `session`, whose stream was lost, from `cursor`, the bytes
+   * of output it has delivered: a grant for the same session is created on
+   * the dock the connector holds, or on a new one when that dock ended, and
+   * is tried again for {@link REATTACH_CREATE_EVERY_MS} before another is
+   * created; a stream on a connection to where the grant is installed opens
+   * the session in mode `reattach` from `cursor`; and the session continues
+   * on that stream once the endpoint answers it `opened`. The grant names
+   * the session and starts no process, so a command never runs twice.
+   *
+   * Rejects with a {@link ReattachRefusal} when the endpoint answers the
+   * stream with an error frame, and with the failure of the step that
+   * failed otherwise; a grant whose create failed, or that the endpoint no
+   * longer holds, is created anew by the next call. `signal` aborts it.
+   */
+  async #reattach(
+    computer: string,
+    target: ConnectionTarget,
+    open: StreamOpen,
+    session: SessionStream,
+    grant: ReattachGrant,
+    cursor: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const id = session.id;
+    if (id === undefined || !isComputerSessionId(id)) {
+      throw new Error("the session has no ID to reattach");
+    }
+    const halt = AbortSignal.any([signal, this.#closing.signal]);
+    if (
+      grant.answered === undefined ||
+      Date.now() - grant.at > REATTACH_CREATE_EVERY_MS
+    ) {
+      const requestID = crypto.randomUUID();
+      const request: CreateComputerSessionRequest = {
+        operation: "shell",
+        attachment: "endpoint",
+        endpoint: { mode: "reattach", session: id },
+        idempotencyKey: requestID,
+        client: this.#o.client ?? "sdk",
+      };
+      validateCreateComputerSessionRequest(request);
+      const { ready } = await abortable(this.#admission(), halt);
+      const created = this.#o.api.createSession(computer, request);
+      const answered = (async (): Promise<GrantAnswer> => {
+        try {
+          await ready;
+          const first = await created;
+          const bound = unbound(first)
+            ? await this.#bound(computer, first)
+            : first;
+          const endpoint = bound.status.endpoint;
+          if (endpoint === undefined) {
+            const phase = bound.status.phase;
+            if (isEndedPhase(phase)) {
+              throw new ComputerSessionEndedError({
+                session: bound.id,
+                phase,
+                ...(bound.status.reason === undefined
+                  ? {}
+                  : { reason: bound.status.reason }),
+              });
+            }
+            throw new Error("the session was created without its endpoint");
+          }
+          this.#remember(computer, endpoint);
+          return { requestID, endpoint };
+        } catch (cause) {
+          throw new CreateFailure(cause);
+        }
+      })();
+      answered.catch(() => undefined);
+      grant.answered = answered;
+      grant.at = Date.now();
+    }
+    const answered = grant.answered;
+    try {
+      const { requestID, endpoint } = await abortable(answered, halt);
+      const deadline = Date.now() + OPEN_WAIT_MS;
+      const connection = await abortable(
+        this.#establish(
+          computer,
+          target,
+          endpoint,
+          answered.then((a) => a.endpoint),
+          deadline,
+        ),
+        halt,
+      );
+      const path = await abortable(this.#openPath(connection), halt);
+      connection.streams.set(path.stream, session);
+      await session.resumeOn(
+        path,
+        encodeFrame({
+          type: "open",
+          ...reattachFrame(requestID, open.mode, id, cursor),
+        }),
+        deadline,
+        halt,
+      );
+    } catch (error) {
+      if (
+        error instanceof CreateFailure ||
+        (error instanceof ReattachRefusal && error.code === "not_granted")
+      ) {
+        if (grant.answered === answered) grant.answered = undefined;
+      }
+      // The connector was closed: nothing is reattached after that.
+      if (halt.aborted && !signal.aborted) throw new ConnectorClosed();
+      throw error instanceof CreateFailure ? asCause(error) : error;
+    }
+  }
+
+  /**
+   * Ends the process of the session `id` over an attachment made solely to
+   * end it, as the reference contract does once a session's input may have
+   * been lost: a grant for the same session in mode `reattach`, one stream
+   * that asks for no feature and sends no input, its `end` once the
+   * endpoint answers `opened`, and the stream finished. The attachment is
+   * never renewed. Any failure leaves the process to end when the
+   * session's lease lapses.
+   */
+  async #endLostInput(
+    computer: string,
+    target: ConnectionTarget,
+    id: string,
+  ): Promise<void> {
+    if (!isComputerSessionId(id)) return;
+    const closing = this.#closing.signal;
+    const requestID = crypto.randomUUID();
+    const request: CreateComputerSessionRequest = {
+      operation: "shell",
+      attachment: "endpoint",
+      endpoint: { mode: "reattach", session: id },
+      idempotencyKey: requestID,
+      client: this.#o.client ?? "sdk",
+    };
+    validateCreateComputerSessionRequest(request);
+    const { ready } = await this.#admission();
+    const created = this.#o.api.createSession(computer, request);
+    await abortable(Promise.all([ready, created]), closing);
+    const first = await created;
+    const bound = unbound(first) ? await this.#bound(computer, first) : first;
+    const endpoint = bound.status.endpoint;
+    if (endpoint === undefined) return;
+    const deadline = Date.now() + OPEN_WAIT_MS;
+    const connection = await this.#establish(
+      computer,
+      target,
+      endpoint,
+      Promise.resolve(endpoint),
+      deadline,
+    );
+    const path = await this.#openPath(connection);
+    const ender = new SessionStream(
+      requestID,
+      "reattach",
+      path,
+      () => undefined,
+      () => undefined,
+    );
+    connection.streams.set(path.stream, ender);
+    path.send(
+      encodeFrame({
+        type: "open",
+        requestID,
+        mode: "reattach",
+        tty: false,
+        session: id,
+        cursor: 0,
+        features: [],
+      }),
+    );
+    const waited = new AbortController();
+    try {
+      const answer = await abortable(
+        Promise.race([
+          ender.answer(),
+          delay(
+            Math.max(0, deadline - Date.now()),
+            AbortSignal.any([closing, waited.signal]),
+          ).then(
+            () => undefined,
+            () => undefined,
+          ),
+        ]),
+        closing,
+      );
+      if (answer?.type === "opened" && answer.session === id) {
+        path.send(encodeFrame({ type: "end" }));
+      }
+    } finally {
+      waited.abort();
+      ender.close();
+    }
   }
 
   /** Opens a stream on `connection`. */
@@ -2237,6 +2512,102 @@ function rfc3339Seconds(ms: number): string {
  * connection was being established: the open ends with `cause`, the
  * create's own failure.
  */
+/**
+ * A session's reattach grant, kept between the attempts of one reattach:
+ * the create's answer and when it was sent, in milliseconds since the epoch.
+ */
+interface ReattachGrant {
+  answered: Promise<GrantAnswer> | undefined;
+  at: number;
+}
+
+/** Where a reattach grant is installed, and the request ID it admits. */
+interface GrantAnswer {
+  readonly requestID: string;
+  readonly endpoint: ComputerSessionEndpoint;
+}
+
+/**
+ * The open frame of a stream that reattaches the session `session`, opened
+ * in `mode`, from `cursor`: the bytes of output already delivered. It asks
+ * for the features the session's own open asked for, as its mode's, and no
+ * wait for the machine: the session's process has started.
+ */
+function reattachFrame(
+  requestID: string,
+  mode: StreamOpen["mode"],
+  session: string,
+  cursor: number,
+): OpenFrame {
+  return {
+    requestID,
+    mode: "reattach",
+    tty: false,
+    session,
+    cursor,
+    features: featuresFor(mode),
+  };
+}
+
+/**
+ * The error frame an endpoint answered a reattach's stream with, by its
+ * code. The code is the contract; its message is not kept.
+ */
+class ReattachRefusal extends Error {
+  readonly code: string;
+  constructor(code: string) {
+    super("the endpoint refused the session's reattach");
+    this.name = "ReattachRefusal";
+    this.code = code;
+  }
+}
+
+/** A reattach stopped by the connector's close. */
+class ConnectorClosed extends Error {
+  constructor() {
+    super("the connector was closed");
+    this.name = "ConnectorClosed";
+  }
+}
+
+/** The failure a {@link CreateFailure} carries. */
+function asCause(error: CreateFailure): unknown {
+  let cause: unknown = error;
+  while (cause instanceof CreateFailure) cause = cause.cause;
+  return cause;
+}
+
+/**
+ * Whether a failed reattach cannot succeed by trying again: the endpoint
+ * refused it with an error frame other than `not_granted`, which a new
+ * grant answers; the session ended; the platform refused the grant other
+ * than in passing; or the session trust or a frame failed its check. Any
+ * other failure, as a lost dock or connection, is tried again.
+ */
+function reattachFinal(error: unknown): boolean {
+  if (error instanceof ConnectorClosed) return true;
+  if (error instanceof ReattachRefusal) return error.code !== "not_granted";
+  if (error instanceof ApiError) {
+    return !(error.status === 408 || passing(error));
+  }
+  return (
+    error instanceof ComputerSessionEndedError ||
+    error instanceof SessionTrustError ||
+    error instanceof FrameError
+  );
+}
+
+/**
+ * The pause before the next attempt to reattach, in milliseconds: drawn
+ * from the upper half of `bound`, and raised to the pause the platform
+ * asked for with `error`, at most {@link REATTACH_ASKED_MAX_MS}.
+ */
+function reattachPause(bound: number, error: unknown): number {
+  const drawn = bound / 2 + Math.random() * (bound / 2);
+  const asked = error instanceof ApiError ? (error.retryAfterMs ?? 0) : 0;
+  return asked > drawn ? Math.min(asked, REATTACH_ASKED_MAX_MS) : drawn;
+}
+
 class CreateFailure extends Error {
   constructor(cause: unknown) {
     super("the session's create failed", { cause });
@@ -2413,19 +2784,41 @@ function knownReason(reason: string): boolean {
   }
 }
 
-/** What a session's output carries: the endpoint's frames, as read. */
-export type SessionOutput = EndpointFrame | { readonly type: "broken" };
+/**
+ * What a session's output carries: the endpoint's frames, as read, then
+ * `broken` when the stream was lost and the session was not reattached.
+ * `inputLost` is set on it when the session has no terminal and its stream
+ * was lost after it carried standard input: some of that input may not
+ * have reached the process, so the session was not reattached.
+ *
+ * A shell or an exec survives the loss of its stream: it is reattached on
+ * a new connection, docking again when the connection's dock ended, and its
+ * output resumes after the last byte delivered. When output the endpoint
+ * no longer held was lost meanwhile, an `opened` frame with `dropped` set
+ * comes before the output that follows: the output between the last byte
+ * delivered and its `cursor` is gone.
+ */
+export type SessionOutput =
+  EndpointFrame | { readonly type: "broken"; readonly inputLost?: true };
 
 /** One session on a Computer connection. */
 export interface ComputerSessionStream {
   /** The request ID the session's grant and stream name. */
   readonly requestId: string;
-  /** The endpoint's frames, in order; it closes after the stream ends. */
+  /**
+   * The endpoint's frames, in order; it closes after the stream ends. A
+   * `shell` or `exec` stream that is lost is reattached first, as
+   * {@link SessionOutput} describes.
+   */
   readonly output: ReadableStream<SessionOutput>;
   /** The session's ID, once its create has answered. */
   readonly id: string | undefined;
   /**
-   * Sends input to the process, in order.
+   * Sends input to the process, in order. While a terminal's session is
+   * reattached, what is written waits, up to 1 MiB, and is sent once it
+   * is; past that the session ends as `broken`. Input written while a
+   * session without a terminal is reattached is not sent, and ends it as
+   * `broken` with `inputLost`.
    *
    * @param data the bytes to send to its standard input
    */
@@ -2439,7 +2832,11 @@ export interface ComputerSessionStream {
   resize(size: TerminalSize): void;
   /** Ends the input; the process sees end of file. */
   closeInput(): void;
-  /** Ends the session on purpose. */
+  /**
+   * Ends the session on purpose. A `shell` or `exec` that has not exited
+   * is sent `end`, which ends its process; closed while it is reattached,
+   * its process runs on until its lease lapses.
+   */
   close(): void;
 }
 
@@ -2470,7 +2867,7 @@ class SessionStream implements ComputerSessionStream {
   #path: StreamPath;
   readonly #forget: () => void;
   readonly #abandon: (id: string) => void;
-  readonly #reader: FrameReader;
+  #reader: FrameReader;
   // A raw stream's `opened` has been read: every byte after it is raw, read
   // as stdout and written as is.
   #raw = false;
@@ -2517,6 +2914,49 @@ class SessionStream implements ComputerSessionStream {
   #firstFrame: SessionOutput | undefined;
   // Resolves the wait of `answer`, while one is pending.
   #answerWaiter: ((frame: SessionOutput | undefined) => void) | undefined;
+  // Reattaches the session from a cursor; set for a shell or an exec,
+  // whose open asked for a session that survives the loss of its stream.
+  #reattach:
+    ((cursor: number, signal: AbortSignal) => Promise<void>) | undefined;
+  // Tells the connector, while the session is being reattached, what to
+  // call when the platform no longer holds the session; returns its undoing.
+  #watchLapse: ((lapsed: () => void) => () => void) | undefined;
+  // Ends the session's process over an attachment of its own, solely to
+  // end it, once its input may have been lost.
+  #endLost: (() => Promise<void>) | undefined;
+  // The session has no terminal: a command may read its input to its end.
+  #piped = false;
+  // Standard input was sent to a session without a terminal.
+  #stdinSent = false;
+  // The input's end was sent.
+  #inputClosed = false;
+  // The session's last frame arrived: its exit, its save result after it
+  // when the exec asked for one, or an error.
+  #finished = false;
+  // The bytes of stdout and stderr delivered, in the order the endpoint
+  // sent them.
+  #cursor = 0;
+  // Bytes of output a reattached stream sends again that were delivered.
+  #skip = 0;
+  // Aborted when the session's reattach is no longer wanted; set while
+  // the session is being reattached.
+  #resuming: AbortController | undefined;
+  // The frames written while the session is being reattached.
+  #queued: Uint8Array[] = [];
+  // Settles the reattach whose stream waits for its first frame.
+  #resumeAnswer:
+    | {
+        readonly resolve: () => void;
+        readonly reject: (error: unknown) => void;
+      }
+    | undefined;
+  // The session's `exit` was read.
+  #exited = false;
+  // Whether the loss that started the reattach under way was reported
+  // broken; the output ends so when the reattach fails.
+  #lossBroken = true;
+  // The bytes of the frames written while the session is reattached.
+  #queuedBytes = 0;
 
   /**
    * `abandon` cancels the session by its ID, once, when the endpoint
@@ -2543,8 +2983,11 @@ class SessionStream implements ComputerSessionStream {
         this.#controller = controller;
       },
       // A reader that cancels ends the output: nothing more may reach it.
+      // A session that survives the loss of its stream is given up on
+      // purpose then, as close does, so its process is ended.
       cancel: () => {
         this.#done = true;
+        if (this.#reattach !== undefined) this.close();
       },
     });
   }
@@ -2560,6 +3003,7 @@ class SessionStream implements ComputerSessionStream {
       if (data.length > 0) this.#send(data.slice());
       return;
     }
+    if (this.#piped && data.length > 0) this.#stdinSent = true;
     for (const frame of stdinFrames(data)) this.#send(frame);
   }
 
@@ -2571,18 +3015,44 @@ class SessionStream implements ComputerSessionStream {
 
   /** Ends the input; the process sees end of file. */
   closeInput(): void {
+    this.#inputClosed = true;
     this.#send(encodeFrame({ type: "close_input" }));
   }
 
   /**
-   * Ends the session on purpose: its stream is finished, unless it has
-   * ended, and the session is no longer renewed. A stream that ended before
-   * its first frame, or was being sent again, ends its output.
+   * Ends the session on purpose: a session that survives the loss of its
+   * stream is sent `end` while its last frame has not arrived, its stream
+   * is finished, unless it has ended, and the session is no longer renewed.
+   * A stream that ended before its first frame, was being sent again, or is
+   * being reattached ends its output.
    */
   close(): void {
     this.#stopAnswerTimer();
+    const resuming = this.#resuming !== undefined;
+    this.#stopResume();
+    if (
+      this.#reattach !== undefined &&
+      !this.#exited &&
+      !this.#finished &&
+      !this.#closed &&
+      !this.#released &&
+      this.#moving === undefined
+    ) {
+      this.#path.send(encodeFrame({ type: "end" }));
+    }
     this.#closed = true;
-    const lost = this.#moving === undefined ? this.#lost : true;
+    const lost = resuming
+      ? this.#lossBroken
+      : this.#moving !== undefined
+        ? true
+        : this.#lost;
+    // A session that asked to survive its stream's loss and never opened,
+    // whose stream ended before its first frame, is cancelled once its
+    // create has answered: no stream is left to send it `end` on.
+    if (this.#reattach !== undefined && this.#lost !== undefined) {
+      this.#unstarted = true;
+      this.#abandonUnstarted();
+    }
     this.#stopMove();
     this.#release();
     this.#forget();
@@ -2601,6 +3071,22 @@ class SessionStream implements ComputerSessionStream {
    * then not sent again.
    */
   #send(frame: Uint8Array): void {
+    const resuming = this.#resuming;
+    if (resuming !== undefined) {
+      // A session without a terminal holds nothing while no stream carries
+      // it: its input was marked sent, and its input's end is sent again
+      // first on the stream that carries it next. A terminal's frames wait,
+      // up to {@link MAX_RESEND_BYTES}, and past it the session ends.
+      if (this.#piped) return;
+      this.#queuedBytes += frame.byteLength;
+      if (this.#queuedBytes > MAX_RESEND_BYTES) {
+        this.#lossBroken = true;
+        this.#giveUp(resuming);
+        return;
+      }
+      this.#queued.push(frame.slice());
+      return;
+    }
     const kept = this.#kept;
     if (kept !== undefined) {
       this.#keptBytes += frame.byteLength;
@@ -2796,6 +3282,316 @@ class SessionStream implements ComputerSessionStream {
     this.#answerTimer = undefined;
   }
 
+  /**
+   * @internal Lets the session be reattached when its stream is lost:
+   * `reattach` opens it again from a cursor, and `watchLapse` tells the
+   * connector what to call, while it is reattached, when the platform no
+   * longer holds the session. `tty` says whether it has a terminal.
+   */
+  reattachable(
+    tty: boolean,
+    reattach: (cursor: number, signal: AbortSignal) => Promise<void>,
+    watchLapse: (lapsed: () => void) => () => void,
+    endLost: () => Promise<void>,
+  ): void {
+    this.#piped = !tty;
+    this.#reattach = reattach;
+    this.#watchLapse = watchLapse;
+    this.#endLost = endLost;
+  }
+
+  /**
+   * Ends a session without a terminal whose input may have been lost: its
+   * output ends as broken with `inputLost`, it is no longer renewed, and
+   * its process is ended over an attachment of its own, as the reference
+   * contract does. When that attachment cannot be made, the process ends
+   * at the latest when the session's lease lapses.
+   */
+  #inputLost(): void {
+    this.#closed = true;
+    this.#forget();
+    this.#end(true, true);
+    void this.#endLost?.().catch(() => undefined);
+  }
+
+  /**
+   * Whether the stream just lost may be reattached: the session asked for
+   * it, its first frame was `opened` and its last has not arrived, the
+   * caller has not closed it or cancelled its output, and no reattach is
+   * under way.
+   */
+  #mayReattach(): boolean {
+    return (
+      this.#reattach !== undefined &&
+      this.#id !== undefined &&
+      this.#firstFrame?.type === "opened" &&
+      !this.#finished &&
+      !this.#closed &&
+      !this.#done &&
+      !this.#gaveUp &&
+      this.#resuming === undefined
+    );
+  }
+
+  /**
+   * Reattaches the session after its stream was lost, as the reference
+   * contract does. A session without a terminal whose stream carried
+   * standard input is not reattached, since some of it may not have
+   * arrived: its output ends as broken with `inputLost`. Any other session
+   * is opened again from its cursor, at once and then after pauses whose
+   * bound doubles from {@link REATTACH_PAUSE_MS} to
+   * {@link REATTACH_PAUSE_MAX_MS}, or longer when the platform asks for a
+   * longer one, for at most {@link COMPUTER_SESSION_LEASE_MS} from the
+   * loss. Its renewals carry on meanwhile. It is given up, its renewals
+   * stopped and its output ended as the loss would have ended it, when an
+   * attempt fails in a way another cannot get past, when the platform no
+   * longer holds the session, or at the bound.
+   */
+  async #resume(): Promise<void> {
+    const reattach = this.#reattach;
+    if (reattach === undefined) return;
+    if (this.#piped && this.#stdinSent) {
+      this.#inputLost();
+      return;
+    }
+    const resuming = new AbortController();
+    this.#resuming = resuming;
+    const signal = resuming.signal;
+    const unwatch = this.#watchLapse?.(() => {
+      this.#giveUp(resuming);
+    });
+    // The bound holds whatever an attempt waits for, such as a new dock
+    // held back by the edge: the session is never renewed past it without
+    // a stream.
+    const bound = setTimeout(() => {
+      this.#giveUp(resuming);
+    }, COMPUTER_SESSION_LEASE_MS);
+    const until = Date.now() + COMPUTER_SESSION_LEASE_MS;
+    let pause = REATTACH_PAUSE_MS;
+    try {
+      for (;;) {
+        try {
+          await reattach(this.#cursor, signal);
+          return;
+        } catch (error) {
+          if (signal.aborted) return;
+          const wait = reattachPause(pause, error);
+          if (reattachFinal(error) || Date.now() + wait > until) {
+            this.#giveUp(resuming);
+            return;
+          }
+          await delay(wait, signal);
+          pause = Math.min(2 * pause, REATTACH_PAUSE_MAX_MS);
+        }
+      }
+    } catch {
+      // The reattach was stopped: the session was closed or given up.
+    } finally {
+      clearTimeout(bound);
+      unwatch?.();
+    }
+  }
+
+  /**
+   * Gives up the reattach `resuming`: the session is no longer renewed,
+   * since no stream carries it, and its output ends as the loss that
+   * started the reattach would have ended it.
+   */
+  #giveUp(resuming: AbortController): void {
+    if (this.#resuming !== resuming) return;
+    this.#stopResume();
+    this.#closed = true;
+    this.#forget();
+    this.#end(this.#lossBroken);
+  }
+
+  /** Stops a reattach under way; the frames written meanwhile are dropped. */
+  #stopResume(): void {
+    const resuming = this.#resuming;
+    this.#resuming = undefined;
+    this.#queued = [];
+    this.#queuedBytes = 0;
+    resuming?.abort();
+  }
+
+  /**
+   * @internal Sends `open`, a stream's open in mode `reattach`, on `path`,
+   * which then carries the session, and resolves once the endpoint answers
+   * it `opened`. Rejects with a {@link ReattachRefusal} when the endpoint
+   * answers it with an error frame, a `FrameError` when its answer is not
+   * an `opened` that answers the session's mode, a `TimeoutError`
+   * `DOMException` when no answer arrives by `deadline`, in milliseconds
+   * since the epoch, an `Error` when the stream ends first, and `signal`'s
+   * reason when it aborts; `path` is then finished and carries nothing
+   * more.
+   */
+  resumeOn(
+    path: StreamPath,
+    open: Uint8Array,
+    deadline: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const finish = (): void => {
+      path.detach();
+      path.finish();
+    };
+    if (this.#resuming === undefined || signal.aborted) {
+      finish();
+      return Promise.reject(
+        signal.aborted
+          ? abortReason(signal)
+          : new Error("the session's reattach was stopped"),
+      );
+    }
+    this.#path = path;
+    this.#released = false;
+    this.#reader = new FrameReader(false);
+    return new Promise<void>((resolve, reject) => {
+      const settle = (): void => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        this.#resumeAnswer = undefined;
+      };
+      const fail = (error: unknown): void => {
+        settle();
+        if (this.#path === path) this.#released = true;
+        finish();
+        // Every caller passes an Error: a refusal, a timeout, the signal's.
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+        reject(error);
+      };
+      const onAbort = (): void => {
+        fail(abortReason(signal));
+      };
+      const timer = setTimeout(
+        () => {
+          fail(
+            new DOMException(
+              "the reattached stream was not answered in time",
+              "TimeoutError",
+            ),
+          );
+        },
+        Math.max(0, deadline - Date.now()),
+      );
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.#resumeAnswer = {
+        resolve: () => {
+          settle();
+          resolve();
+        },
+        reject: fail,
+      };
+      path.send(open);
+    });
+  }
+
+  /**
+   * Judges the first frame of a reattached stream: an `opened` that
+   * answers the session's mode lets the session continue on the stream,
+   * as {@link #adopt} does; anything else fails the reattach. Returns
+   * whether the frames after it are the session's.
+   */
+  #answerResume(frame: SessionOutput): boolean {
+    const answer = this.#resumeAnswer;
+    if (answer === undefined) return true;
+    if (frame.type === "error") {
+      answer.reject(new ReattachRefusal(frame.code));
+      return false;
+    }
+    if (frame.type !== "opened" || frame.session !== this.#id) {
+      answer.reject(
+        new FrameError(
+          "the reattached stream's first frame is not the session's opened",
+        ),
+      );
+      return false;
+    }
+    try {
+      validateOpenedFor(frame, this.#mode);
+    } catch (cause) {
+      answer.reject(
+        new FrameError(
+          "the endpoint's opened does not answer the stream's mode",
+          {
+            cause,
+          },
+        ),
+      );
+      return false;
+    }
+    answer.resolve();
+    return this.#adopt(frame);
+  }
+
+  /**
+   * The session continues on its reattached stream, whose `opened` is
+   * `opened`. Output the endpoint no longer held is reported by an
+   * `opened` with `dropped` set and `cursor` at the output that follows,
+   * as the reference contract does; output it sends again that was
+   * delivered is skipped. A session without a terminal that was sent
+   * standard input while it was reattached is ended, as its input may not
+   * have arrived whole, and its output ends as broken with `inputLost`.
+   * Otherwise the input's end is sent again when it was sent, then the
+   * frames written meanwhile. Returns whether the session goes on.
+   */
+  #adopt(opened: Extract<SessionOutput, { type: "opened" }>): boolean {
+    const queued = this.#queued;
+    this.#stopResume();
+    if (this.#piped && this.#stdinSent) {
+      this.#path.send(encodeFrame({ type: "end" }));
+      this.#release();
+      this.#closed = true;
+      this.#forget();
+      this.#end(true, true);
+      return false;
+    }
+    const resumed = opened.cursor;
+    if (resumed !== undefined) {
+      if (opened.dropped === true || resumed > this.#cursor) {
+        const at = Math.max(resumed, this.#cursor);
+        this.#cursor = at;
+        this.#controller.enqueue({
+          type: "opened",
+          session: opened.session,
+          cursor: at,
+          dropped: true,
+        });
+      } else if (resumed < this.#cursor) {
+        this.#skip = this.#cursor - resumed;
+      }
+    }
+    if (this.#piped && this.#inputClosed) {
+      this.#path.send(encodeFrame({ type: "close_input" }));
+    }
+    for (const frame of queued) this.#path.send(frame);
+    return true;
+  }
+
+  /**
+   * Delivers one frame of the session's output: output a reattached stream
+   * sends again is skipped, the cursor counts stdout and stderr, and the
+   * session's last frame is noted.
+   */
+  #deliver(frame: SessionOutput): void {
+    let out = frame;
+    if (out.type === "stdout" || out.type === "stderr") {
+      if (this.#skip > 0) {
+        const n = Math.min(this.#skip, out.data.length);
+        this.#skip -= n;
+        if (n === out.data.length) return;
+        out = { type: out.type, data: out.data.subarray(n) };
+      }
+      this.#cursor += out.data.length;
+    } else if (out.type === "exit") {
+      this.#exited = true;
+      this.#finished = this.#mode !== "exec";
+    } else if (out.type === "saved" || out.type === "error") {
+      this.#finished = true;
+    }
+    this.#controller.enqueue(out);
+  }
+
   /** @internal The session's create answered. */
   served(id: string): void {
     this.#id = id;
@@ -2848,6 +3644,7 @@ class SessionStream implements ComputerSessionStream {
   fail(error: unknown): void {
     this.#stopAnswerTimer();
     this.#stopMove();
+    this.#stopResume();
     this.#answerWith(undefined);
     if (this.#done) return;
     this.#done = true;
@@ -2868,8 +3665,12 @@ class SessionStream implements ComputerSessionStream {
     }
     try {
       for (const frame of this.#reader.push(bytes)) {
+        if (this.#resumeAnswer !== undefined) {
+          if (!this.#answerResume(frame)) return;
+          continue;
+        }
         this.#first(frame);
-        this.#controller.enqueue(frame);
+        this.#deliver(frame);
       }
       if (this.#reader.raw) {
         this.#raw = true;
@@ -2895,22 +3696,47 @@ class SessionStream implements ComputerSessionStream {
    */
   ended(broken: boolean): void {
     this.#released = true;
+    const answer = this.#resumeAnswer;
+    if (answer !== undefined) {
+      answer.reject(
+        new Error("the reattached stream ended before it was answered"),
+      );
+      return;
+    }
     if (!this.#answered && this.#resend !== undefined && !this.#done) {
       this.#lost = broken;
+      return;
+    }
+    if (this.#mayReattach()) {
+      this.#lossBroken = broken;
+      void this.#resume();
       return;
     }
     this.#end(broken);
   }
 
-  /** Ends the output: as broken when `broken`. */
-  #end(broken: boolean): void {
+  /**
+   * Ends the output: as broken when `broken`, and with `inputLost` when
+   * input a session without a terminal was sent may not have arrived.
+   */
+  #end(broken: boolean, inputLost = false): void {
     this.#stopAnswerTimer();
     this.#answerWith(undefined);
     this.#released = true;
+    // A session whose output ends broken is carried by no stream: it
+    // leaves the renewals at once, so its lease ends it.
+    if (broken && !this.#closed) {
+      this.#closed = true;
+      this.#forget();
+    }
     // An open given up on fails with its reason once the read settles.
     if (this.#done || this.#gaveUp) return;
     this.#done = true;
-    if (broken) this.#controller.enqueue({ type: "broken" });
+    if (broken) {
+      this.#controller.enqueue(
+        inputLost ? { type: "broken", inputLost: true } : { type: "broken" },
+      );
+    }
     this.#controller.close();
   }
 }

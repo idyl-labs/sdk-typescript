@@ -25,7 +25,7 @@ The package keeps these properties:
 - **No runtime dependencies.** Every capability is either a web standard or
   code in this repository, so installing the package installs nothing else.
 - **Small.** The whole package, every product on the client included, fits
-  in 78 kB minified and compressed. The budget is checked on every change.
+  in 80 kB minified and compressed. The budget is checked on every change.
 - **Explicit configuration.** The package reads no file and no
   environment variable of its own, holds no default credential and
   discovers no private endpoint. What a client does follows from the
@@ -375,8 +375,21 @@ answer the open's mode: one carrying a host key on a stream that is not
 `ssh` fails the stream, which is finished, and its session is no longer
 renewed. The connector never
 opens an `ssh` session, whose stream carries raw SSH bytes after `opened`
-rather than frames and opens with OpenSSH, and never reattaches a
-session: an open of either mode is refused before anything is sent.
+rather than frames and opens with OpenSSH, and a caller never opens one of
+mode `reattach`: an open of either mode is refused before anything is
+sent. A `shell` or `exec` session asks for `reattach`, and when its stream
+ends before the session's last frame, as when its connection or dock ends,
+the connector reattaches it: a grant of mode `reattach` for the same
+session, which starts no process, then a stream of mode `reattach` from
+the bytes of output already delivered. Output the endpoint no longer held
+is reported by an `opened` frame with `dropped` set. A terminal's input
+written meanwhile waits, up to 1 MiB; a session without a terminal whose
+stream carried input is not reattached, ends `broken` with `inputLost`,
+and its process is ended over an attachment of its own. Renewals carry on
+while it is reattached, for at most the session's lease from the loss, and
+stop when it gives up. `close` sends `end` to a session that has not
+exited; with `reattach`, a session whose client goes away without it runs
+until its lease lapses.
 `openSystemConsole` opens a `system-console` session, with `quietBoot` on
 its create only when asked for; its stream asks for `raw-after-opened`
 alone, and its `opened` must carry its session and its replay length and
