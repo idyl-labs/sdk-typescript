@@ -35,6 +35,9 @@ pub const LANE_CLASS_STREAM: u64 = 1 << 2;
 /// The stream class of a stream whose bytes are an end-to-end mTLS
 /// connection (`wire.LaneStreamClassE2EMTLS`).
 pub const STREAM_CLASS_E2E_MTLS: u8 = 0x01;
+/// A draining lane refuses further streams with this application code
+/// (`wire.LaneCodeDraining`) while it serves those it carries.
+pub const LANE_CODE_DRAINING: u64 = 0x20;
 /// The `RequesterToEdge` field of the data dock lane verb.
 pub const OPEN_DATA_DOCK_LANE_FIELD: u32 = 7;
 /// The `RequesterToEdge` field of the client service lane verb.

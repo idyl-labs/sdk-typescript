@@ -570,7 +570,8 @@ interface Docked {
 }
 
 interface Connection {
-  readonly handle: number;
+  /** The Worker's handle, replaced once if the first lane is draining. */
+  handle: number;
   readonly dock: number;
   readonly node: string;
   readonly established: Promise<number>;
@@ -583,6 +584,17 @@ interface Connection {
   epoch: number;
   /** The connection ended or was closed: no stream opens on it. */
   closed: boolean;
+}
+
+/** A lane to a machine's data dock, as the connector keeps it. */
+interface Lane {
+  /** The Worker's handle for the lane. */
+  readonly handle: number;
+  /**
+   * Drops the lane from the connector, without closing it, while it is still
+   * the lane kept for its machine.
+   */
+  readonly forget: () => void;
 }
 
 /** One stream of a Computer connection, as a session uses it. */
@@ -858,7 +870,7 @@ class Connector implements ComputerConnector {
   readonly #floor: TrustFloor;
   readonly #pending = new Map<number, Pending>();
   readonly #listeners = new Set<(m: WorkerToPage) => void>();
-  readonly #lanes = new Map<string, Promise<number>>();
+  readonly #lanes = new Map<string, Promise<Lane>>();
   // Keyed by connectionKey: a Computer's session endpoint and its System
   // Console endpoint each have a connection of their own.
   readonly #connections = new Map<string, Promise<Connection>>();
@@ -1981,8 +1993,11 @@ class Connector implements ComputerConnector {
     }
   }
 
-  async #lane(node: string): Promise<number> {
-    const { dock, trust } = await this.#state();
+  /**
+   * Connections to the same machine share a lane until it drains or ends.
+   * Each lane belongs to the dock that opened it.
+   */
+  #lane({ dock, trust }: Docked, node: string): Promise<Lane> {
     const principal = `spiffe://${trust.zone}.zone.${this.#o.network}/node/${node}/data-dock`;
     // Lanes are the dock's: keyed by it, so a later dock opens its own.
     const key = `${String(dock)} ${principal}`;
@@ -2025,7 +2040,7 @@ class Connector implements ComputerConnector {
         };
         this.#listeners.add(watch);
         if (this.#log.some((e) => e.seq > since && gone(e.message))) forget();
-        return handle;
+        return { handle, forget };
       })();
       this.#lanes.set(key, lane);
       lane.catch(() => this.#lanes.delete(key));
@@ -2043,34 +2058,42 @@ class Connector implements ComputerConnector {
     const current = this.#connections.get(key);
     if (current !== undefined && !fresh) return current;
     const opened = (async () => {
-      const { dock, trust, chain } = await this.#state();
-      const lane = await this.#lane(at.placement.node);
+      const closing = this.#closing.signal;
+      const owner = this.#startup();
+      const state = await owner.docked;
+      const { dock, trust, chain } = state;
+      const node = at.placement.node;
+      const openOn = (lane: number): Promise<number> =>
+        this.#request({
+          type: "open-computer",
+          dock,
+          lane,
+          hostPod: at.placement.hostPod,
+          sequence: String(at.placement.sequence),
+          epoch: String(at.epoch),
+          roots: trust.podRoots,
+          chain,
+          trustDomain: `${trust.zone}.zone.${this.#o.network}`,
+          account: this.#account,
+          computer,
+          minEpoch: String(at.epoch),
+          target,
+        }) as Promise<number>;
+      const outcome = (handle: number, since: number): Promise<WorkerToPage> =>
+        this.#event(
+          (m) =>
+            onDock(m, dock) &&
+            (((m.type === "computer-established" ||
+              m.type === "computer-ended") &&
+              m.computer === handle) ||
+              m.type === "dock-ended"),
+          since,
+        );
+      const lane = await this.#lane(state, node);
       const since = this.#mark();
-      const handle = (await this.#request({
-        type: "open-computer",
-        dock,
-        lane,
-        hostPod: at.placement.hostPod,
-        sequence: String(at.placement.sequence),
-        epoch: String(at.epoch),
-        roots: trust.podRoots,
-        chain,
-        trustDomain: `${trust.zone}.zone.${this.#o.network}`,
-        account: this.#account,
-        computer: computer,
-        minEpoch: String(at.epoch),
-        target,
-      })) as number;
+      const handle = await openOn(lane.handle);
       const streams = new Map<number, SessionStream>();
-      const established = this.#event(
-        (m) =>
-          onDock(m, dock) &&
-          (((m.type === "computer-established" ||
-            m.type === "computer-ended") &&
-            m.computer === handle) ||
-            m.type === "dock-ended"),
-        since,
-      ).then((m) => {
+      const result = (m: WorkerToPage): number => {
         if (
           m.type === "computer-ended" &&
           m.refusal === DATA_DOCK_ENDPOINT_UNAVAILABLE
@@ -2083,32 +2106,68 @@ class Connector implements ComputerConnector {
         const epoch = Number(m.type === "computer-established" ? m.epoch : 0);
         connection.epoch = epoch;
         return epoch;
-      });
-      // A connection readied ahead may end unawaited (the Computer left
-      // its place); a session that waits on it still sees why.
-      established.catch(() => undefined);
+      };
+      // A draining lane still serves its open connections. Only the
+      // refused connection moves, before it carries any command.
+      const redial = async (): Promise<number> => {
+        lane.forget();
+        // The dock or connector can end in the same turn as the reset,
+        // before the connection itself is marked closed.
+        const closed = (): boolean =>
+          connection.closed || closing.aborted || this.#ready !== owner;
+        if (closed()) throw new Error("the Computer connection was closed");
+        const next = await this.#lane(state, node);
+        if (closed()) throw new Error("the Computer connection was closed");
+        const from = this.#mark();
+        const again = await openOn(next.handle);
+        if (closed()) {
+          void this.#request({
+            type: "close-computer",
+            dock,
+            computer: again,
+          }).catch(() => undefined);
+          throw new Error("the Computer connection was closed");
+        }
+        connection.handle = again;
+        const second = await outcome(again, from);
+        if (drained(second)) next.forget();
+        return result(second);
+      };
+      const established = outcome(handle, since).then((m) =>
+        drained(m) ? redial() : result(m),
+      );
+      const forget = (): void => {
+        connection.closed = true;
+        this.#listeners.delete(listener);
+        if (this.#connections.get(key) === opened) {
+          this.#connections.delete(key);
+        }
+      };
+      // A failed preparation must leave the next open free to connect.
+      established.catch(forget);
       // A handle is unique only within its dock.
       const listener = (m: WorkerToPage): void => {
         if (!onDock(m, dock)) return;
-        if (m.type === "data" && m.computer === handle) {
+        const current = connection.handle;
+        if (m.type === "data" && m.computer === current) {
           streams.get(m.stream)?.receive(m.bytes);
-        } else if (m.type === "stream-ended" && m.computer === handle) {
+        } else if (m.type === "stream-ended" && m.computer === current) {
           streams.get(m.stream)?.ended(m.broken);
           streams.delete(m.stream);
-        } else if (m.type === "computer-ended" && m.computer === handle) {
-          connection.closed = true;
-          this.#listeners.delete(listener);
+        } else if (
+          m.type === "computer-ended" &&
+          m.computer === current &&
+          !(current === handle && drained(m))
+        ) {
+          forget();
           for (const s of streams.values()) s.ended(true);
           streams.clear();
-          if (this.#connections.get(key) === opened) {
-            this.#connections.delete(key);
-          }
         }
       };
       const connection: Connection = {
         handle,
         dock,
-        node: at.placement.node,
+        node,
         established,
         streams,
         listener,
@@ -2699,6 +2758,17 @@ export class ComputerSessionEndedError extends Error {
  * (`endpoint-unavailable`).
  */
 const DATA_DOCK_ENDPOINT_UNAVAILABLE = 4;
+
+/** The reset code for a lane that accepts no more streams. */
+const LANE_CODE_DRAINING = 0x20;
+
+/**
+ * Whether `m` ends a Computer connection whose lane stream a draining lane
+ * refused before the data dock answered it.
+ */
+function drained(m: WorkerToPage): boolean {
+  return m.type === "computer-ended" && m.reset === LANE_CODE_DRAINING;
+}
 
 /**
  * An open whose Computer started but whose endpoint never answered: the

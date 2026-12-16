@@ -4,12 +4,13 @@
 //! client certificate and `idyl-fallback/1`, the dock/3 welcome, the data
 //! dock lane verb and `LaneAttached`), a data dock that links each lane
 //! stream after checking its header, and a Computer endpoint (rustls with
-//! aws-lc-rs and yamux) that echoes each session stream.
+//! aws-lc-rs and yamux) for each linked stream. A draining lane resets
+//! further streams and continues to serve established connections.
 
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -18,11 +19,12 @@ use std::task::{Context, Poll};
 
 use futures::io::{AsyncRead, AsyncWrite};
 use futures::task::noop_waker;
-use idyl_computer_connection::client::{Client, ComputerEnd, Event};
+use idyl_computer_connection::client::{Client, ComputerEnd, Event, LaneEnd};
 use idyl_computer_connection::computer::{ComputerConfig, StreamRead};
-use idyl_computer_connection::dock::{DockGen, EdgeTag, Opening};
+use idyl_computer_connection::dock::{DockGen, EdgeTag, LaneCloseCause, Opening};
 use idyl_computer_connection::edge::EdgeConfig;
 use idyl_computer_connection::identity::{ClientKey, ServerIdentity};
+use idyl_computer_connection::lane::LANE_CODE_DRAINING;
 use idyl_computer_connection::mux::INITIAL_WINDOW;
 use idyl_computer_connection::service::ServiceConfig;
 use prost::Message;
@@ -235,11 +237,20 @@ struct LaneAttached {
     lane_class: u64,
 }
 #[derive(Clone, PartialEq, Message)]
+struct LaneClosed {
+    #[prost(uint64, tag = "1")]
+    lane_id: u64,
+    #[prost(int32, tag = "2")]
+    cause: i32,
+}
+#[derive(Clone, PartialEq, Message)]
 struct EdgeToClient {
     #[prost(message, optional, tag = "1")]
     welcome: Option<Welcome>,
     #[prost(message, optional, tag = "4")]
     lane_attached: Option<LaneAttached>,
+    #[prost(message, optional, tag = "5")]
+    lane_closed: Option<LaneClosed>,
 }
 #[derive(Clone, PartialEq, Message)]
 struct Confirm {
@@ -331,11 +342,7 @@ struct Edge {
     tls: ServerConnection,
     input: Vec<u8>,
     streams: BTreeMap<u32, StreamIn>,
-    endpoint: Endpoint,
-    // The header each lane stream named.
-    headers: Vec<Vec<u8>>,
-    // The reply the data dock gives: 0 links.
-    reply_code: u8,
+    dock: DataDock,
     // The client service lane profile the welcome names.
     profile: String,
     service: Option<FakeService>,
@@ -392,14 +399,7 @@ impl Edge {
                         self.service_backlog.extend(back);
                         continue;
                     }
-                    out.extend(Self::stream_work(
-                        sid,
-                        s,
-                        &mut self.endpoint,
-                        &mut self.headers,
-                        self.reply_code,
-                        &self.profile,
-                    ));
+                    out.extend(Self::stream_work(sid, s, &mut self.dock, &self.profile));
                 }
                 0x06 if self.service_sid == Some(sid) => {
                     self.service_credit +=
@@ -431,14 +431,7 @@ impl Edge {
     }
 
     /// Acts on what a stream has carried so far; returns frames to send.
-    fn stream_work(
-        sid: u32,
-        s: &mut StreamIn,
-        endpoint: &mut Endpoint,
-        headers: &mut Vec<Vec<u8>>,
-        reply_code: u8,
-        profile: &str,
-    ) -> Vec<u8> {
+    fn stream_work(sid: u32, s: &mut StreamIn, dd: &mut DataDock, profile: &str) -> Vec<u8> {
         let mut out = Vec::new();
         if sid == 1 {
             // Control: the hello; answer with the welcome.
@@ -461,6 +454,7 @@ impl Edge {
                             service_lane_profile: profile.into(),
                         }),
                         lane_attached: None,
+                        lane_closed: None,
                     };
                     out.extend(frame(0x03, 1, &prefixed(&welcome.encode_to_vec())));
                 }
@@ -489,7 +483,10 @@ impl Edge {
                             ..
                         } => {
                             assert_eq!(dock.target_principal, DATA_DOCK);
-                            (LANE_ID, DATA_DOCK)
+                            let lane_id = dd.next_lane_id;
+                            dd.next_lane_id += 2;
+                            dd.lane_ids.insert(lane_id);
+                            (lane_id, DATA_DOCK)
                         }
                         _ => panic!("unknown verb"),
                     };
@@ -505,6 +502,7 @@ impl Edge {
                     out.extend(frame(0x04, sid, &[]));
                     let attached = EdgeToClient {
                         welcome: None,
+                        lane_closed: None,
                         lane_attached: Some(LaneAttached {
                             lane_id,
                             peer_principal: principal.into(),
@@ -516,16 +514,34 @@ impl Edge {
             }
             Some(0x03) => {
                 if !s.done {
-                    // 0x03, varint 5, class 1, u16 33, 33 header bytes.
+                    // 0x03, one-byte lane id, class 1, u16 33, 33 header bytes.
                     if s.bytes.len() < 1 + 1 + 1 + 2 + 33 {
                         return out;
                     }
-                    assert_eq!(s.bytes[1], LANE_ID as u8);
+                    let lane_id = u64::from(s.bytes[1]);
+                    assert!(dd.lane_ids.contains(&lane_id), "lane {lane_id}");
                     assert_eq!(s.bytes[2], 0x01);
                     assert_eq!(u16::from_be_bytes([s.bytes[3], s.bytes[4]]), 33);
-                    headers.push(s.bytes[5..38].to_vec());
-                    s.bytes.drain(..38);
+                    dd.lane_streams += 1;
                     s.done = true;
+                    if dd.draining.contains(&lane_id) {
+                        // The draining lane refuses the stream: nothing
+                        // reaches the data dock, and later bytes are dropped.
+                        s.kind = Some(0);
+                        s.bytes.clear();
+                        out.extend(frame(0x05, sid, &dd.drain_code.to_be_bytes()));
+                        return out;
+                    }
+                    dd.headers.push((sid, s.bytes[5..38].to_vec()));
+                    s.bytes.drain(..38);
+                    let Some(reply_code) = dd.reply_code else {
+                        // Send just the first byte of the reply. The client's
+                        // handshake waits for the rest.
+                        out.extend(frame(0x03, sid, &[0]));
+                        s.kind = Some(0);
+                        s.bytes.clear();
+                        return out;
+                    };
                     out.extend(frame(0x03, sid, &[reply_code, 0]));
                     if reply_code != 0 {
                         out.extend(frame(0x04, sid, &[]));
@@ -535,6 +551,7 @@ impl Edge {
                 }
                 if !s.bytes.is_empty() {
                     let to_endpoint = std::mem::take(&mut s.bytes);
+                    let endpoint = dd.endpoints.entry(sid).or_insert_with(&dd.make_endpoint);
                     let back = endpoint.exchange(&to_endpoint);
                     if !back.is_empty() {
                         out.extend(frame(0x03, sid, &back));
@@ -545,6 +562,20 @@ impl Edge {
         }
         out
     }
+}
+
+/// The data dock lanes on the edge and the endpoints their streams reach.
+struct DataDock {
+    endpoints: BTreeMap<u32, Endpoint>,
+    make_endpoint: Box<dyn Fn() -> Endpoint>,
+    next_lane_id: u64,
+    lane_ids: BTreeSet<u64>,
+    draining: BTreeSet<u64>,
+    drain_code: u64,
+    lane_streams: usize,
+    headers: Vec<(u32, Vec<u8>)>,
+    // Zero links the stream. None leaves the reply incomplete.
+    reply_code: Option<u8>,
 }
 
 struct World {
@@ -568,7 +599,7 @@ fn world_with(
     with_service: bool,
 ) -> (World, Vec<CertificateDer<'static>>, CertificateDer<'static>) {
     let edge_ca = ca("edge ca");
-    let pod_ca = ca("pod ca");
+    let pod_ca = Rc::new(ca("pod ca"));
     let key = Arc::new(ClientKey::generate().unwrap());
     let mut spki = vec![
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
@@ -598,27 +629,30 @@ fn world_with(
         &endpoint_key,
     );
 
-    let endpoint_tls = Rc::new(RefCell::new(EndpointTls {
-        conn: server(
-            rustls::crypto::CryptoProvider {
-                kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
-                ..rustls::crypto::aws_lc_rs::default_provider()
-            },
-            endpoint_leaf,
-            &endpoint_key,
-            &pod_ca,
-            None,
-        ),
-        plain: Vec::new(),
-    }));
-    let endpoint = Endpoint {
-        yamux: yamux::Connection::new(
-            Plain(endpoint_tls.clone()),
-            yamux::Config::default(),
-            yamux::Mode::Server,
-        ),
-        tls: endpoint_tls,
-        streams: Vec::new(),
+    let endpoint_ca = pod_ca.clone();
+    let make_endpoint = move || {
+        let endpoint_tls = Rc::new(RefCell::new(EndpointTls {
+            conn: server(
+                rustls::crypto::CryptoProvider {
+                    kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+                    ..rustls::crypto::aws_lc_rs::default_provider()
+                },
+                endpoint_leaf.clone(),
+                &endpoint_key,
+                &endpoint_ca,
+                None,
+            ),
+            plain: Vec::new(),
+        }));
+        Endpoint {
+            yamux: yamux::Connection::new(
+                Plain(endpoint_tls.clone()),
+                yamux::Config::default(),
+                yamux::Mode::Server,
+            ),
+            tls: endpoint_tls,
+            streams: Vec::new(),
+        }
     };
     let service_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
     let service_leaf = leaf(
@@ -653,9 +687,17 @@ fn world_with(
         ),
         input: Vec::new(),
         streams: BTreeMap::new(),
-        endpoint,
-        headers: Vec::new(),
-        reply_code,
+        dock: DataDock {
+            endpoints: BTreeMap::new(),
+            make_endpoint: Box::new(make_endpoint),
+            next_lane_id: LANE_ID,
+            lane_ids: BTreeSet::new(),
+            draining: BTreeSet::new(),
+            drain_code: LANE_CODE_DRAINING,
+            lane_streams: 0,
+            headers: Vec::new(),
+            reply_code: Some(reply_code),
+        },
         profile: if with_service {
             "client-service-lanes/1".into()
         } else {
@@ -694,6 +736,18 @@ fn world_with(
 }
 
 impl World {
+    /// Delivers the draining reset in its own transport turn.
+    fn reset_stream(&mut self, sid: u32) -> Vec<Event> {
+        self.deliver(&frame(0x05, sid, &LANE_CODE_DRAINING.to_be_bytes()))
+    }
+
+    fn deliver(&mut self, frames: &[u8]) -> Vec<Event> {
+        self.edge.tls.writer().write_all(frames).unwrap();
+        let back = self.edge.exchange(&[]);
+        self.client.receive(&back, self.now);
+        self.pump()
+    }
+
     fn pump(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
         for _ in 0..64 {
@@ -779,7 +833,7 @@ fn a_session_reaches_the_endpoint_through_the_edge_and_the_data_dock() {
     }
     assert_eq!(got, marker);
 
-    let header = &w.edge.headers[0];
+    let (_, header) = &w.edge.dock.headers[0];
     assert_eq!(header[0], 1);
     assert_eq!(&header[17..25], &3u64.to_be_bytes());
     assert_eq!(&header[25..33], &12u64.to_be_bytes());
@@ -818,6 +872,253 @@ fn a_data_dock_refusal_ends_only_that_computer_connection() {
         w.client
             .open_computer(lane, HOST_POD, 3, 12, computer_config(pod_roots, chain, 12))
             .is_ok()
+    );
+}
+
+/// Returns the endpoint's echo of `marker` over a separate stream.
+fn echo(w: &mut World, computer: u32, marker: &[u8]) -> Vec<u8> {
+    let stream = w.client.open_stream(computer).unwrap();
+    w.client.write(computer, stream, marker).unwrap();
+    w.client.finish(computer, stream).unwrap();
+    w.pump();
+    let mut got = Vec::new();
+    for _ in 0..50 {
+        match w.client.read(computer, stream) {
+            StreamRead::Data(d) => got.extend(d),
+            StreamRead::End => break,
+            StreamRead::Empty => {
+                w.pump();
+            }
+            StreamRead::Broken => panic!("broken"),
+        }
+    }
+    got
+}
+
+// The edge refuses a second connection at stream open. The first connection
+// keeps working alongside the second once it opens on another lane.
+#[test]
+fn a_draining_lane_refuses_a_new_computer_connection_with_its_code() {
+    let (mut w, pod_roots, chain) = world(12, 0);
+    w.pump();
+    let lane = w.client.open_lane(DATA_DOCK).unwrap();
+    assert_eq!(w.pump(), vec![Event::LaneReady { lane }]);
+    let a = w
+        .client
+        .open_computer(
+            lane,
+            HOST_POD,
+            3,
+            12,
+            computer_config(pod_roots.clone(), chain.clone(), 12),
+        )
+        .unwrap();
+    let events = w.pump();
+    assert!(
+        events.contains(&Event::ComputerEstablished {
+            computer: a,
+            epoch: 12
+        }),
+        "{events:?}"
+    );
+
+    w.edge.dock.draining.insert(LANE_ID);
+    let b = w
+        .client
+        .open_computer(
+            lane,
+            HOST_POD,
+            3,
+            12,
+            computer_config(pod_roots.clone(), chain.clone(), 12),
+        )
+        .unwrap();
+    let events = w.pump();
+    assert_eq!(
+        events,
+        vec![Event::ComputerEnded {
+            computer: b,
+            reason: ComputerEnd::Reset {
+                code: LANE_CODE_DRAINING
+            }
+        }]
+    );
+
+    let second = w.client.open_lane(DATA_DOCK).unwrap();
+    assert_eq!(w.pump(), vec![Event::LaneReady { lane: second }]);
+    let b = w
+        .client
+        .open_computer(
+            second,
+            HOST_POD,
+            3,
+            12,
+            computer_config(pod_roots, chain, 12),
+        )
+        .unwrap();
+    let events = w.pump();
+    assert!(
+        events.contains(&Event::ComputerEstablished {
+            computer: b,
+            epoch: 12
+        }),
+        "{events:?}"
+    );
+
+    assert_eq!(echo(&mut w, a, b"still-served"), b"still-served");
+    assert_eq!(
+        echo(&mut w, b, b"on-the-second-lane"),
+        b"on-the-second-lane"
+    );
+    assert_eq!(w.edge.dock.lane_ids.len(), 2);
+    assert_eq!(w.edge.dock.lane_streams, 3);
+}
+
+// The reset retains its code when it interrupts the first read of the
+// data dock's reply, after the client sends its TLS ClientHello.
+#[test]
+fn a_draining_reset_during_the_data_dock_reply_carries_its_code() {
+    let (mut w, roots, chain) = world(12, 0);
+    w.pump();
+    let lane = w.client.open_lane(DATA_DOCK).unwrap();
+    w.pump();
+    w.edge.dock.reply_code = None;
+    let computer = w
+        .client
+        .open_computer(lane, HOST_POD, 3, 12, computer_config(roots, chain, 12))
+        .unwrap();
+    assert!(w.pump().is_empty());
+    let sid = w.edge.dock.headers[0].0;
+    assert_eq!(
+        w.reset_stream(sid),
+        vec![Event::ComputerEnded {
+            computer,
+            reason: ComputerEnd::Reset {
+                code: LANE_CODE_DRAINING
+            }
+        }]
+    );
+    assert!(w.edge.dock.endpoints.is_empty());
+}
+
+// A lane close and stream resets can share a receive. Only a stream with
+// a reset and an incomplete reply carries the refusal.
+#[test]
+fn a_lane_close_preserves_a_simultaneous_reset_before_the_dock_reply() {
+    let (mut w, roots, chain) = world(12, 0);
+    w.pump();
+    let lane = w.client.open_lane(DATA_DOCK).unwrap();
+    w.pump();
+    let open = |client: &mut Client| {
+        client
+            .open_computer(
+                lane,
+                HOST_POD,
+                3,
+                12,
+                computer_config(roots.clone(), chain.clone(), 12),
+            )
+            .unwrap()
+    };
+    let linked = open(&mut w.client);
+    assert_eq!(
+        w.pump(),
+        vec![Event::ComputerEstablished {
+            computer: linked,
+            epoch: 12
+        }]
+    );
+    w.edge.dock.reply_code = None;
+    let refused = open(&mut w.client);
+    assert!(w.pump().is_empty());
+    let pending = open(&mut w.client);
+    assert!(w.pump().is_empty());
+
+    let reset = |sid| frame(0x05, sid, &LANE_CODE_DRAINING.to_be_bytes());
+    let mut frames = reset(w.edge.dock.headers[0].0);
+    frames.extend(reset(w.edge.dock.headers[1].0));
+    let closed = EdgeToClient {
+        welcome: None,
+        lane_attached: None,
+        lane_closed: Some(LaneClosed {
+            lane_id: LANE_ID,
+            cause: 7,
+        }),
+    };
+    frames.extend(frame(0x03, 1, &prefixed(&closed.encode_to_vec())));
+    assert_eq!(
+        w.deliver(&frames),
+        vec![
+            Event::ComputerEnded {
+                computer: linked,
+                reason: ComputerEnd::Transport
+            },
+            Event::ComputerEnded {
+                computer: refused,
+                reason: ComputerEnd::Reset {
+                    code: LANE_CODE_DRAINING
+                }
+            },
+            Event::ComputerEnded {
+                computer: pending,
+                reason: ComputerEnd::Transport
+            },
+            Event::LaneEnded {
+                lane,
+                reason: LaneEnd::Closed(LaneCloseCause::Drained)
+            },
+        ]
+    );
+}
+
+// After a successful reply, even this code denotes an ordinary transport
+// end. The endpoint can already have received application bytes.
+#[test]
+fn a_draining_reset_after_the_data_dock_links_is_a_transport_end() {
+    let (mut w, roots, chain) = world(12, 0);
+    w.pump();
+    let lane = w.client.open_lane(DATA_DOCK).unwrap();
+    w.pump();
+    let computer = w
+        .client
+        .open_computer(lane, HOST_POD, 3, 12, computer_config(roots, chain, 12))
+        .unwrap();
+    assert_eq!(
+        w.pump(),
+        vec![Event::ComputerEstablished {
+            computer,
+            epoch: 12
+        }]
+    );
+    let sid = w.edge.dock.headers[0].0;
+    assert_eq!(
+        w.reset_stream(sid),
+        vec![Event::ComputerEnded {
+            computer,
+            reason: ComputerEnd::Transport
+        }]
+    );
+}
+
+// A reset with another code carries that distinct code.
+#[test]
+fn a_lane_stream_reset_before_the_reply_carries_its_code() {
+    let (mut w, pod_roots, chain) = world(12, 0);
+    w.pump();
+    let lane = w.client.open_lane(DATA_DOCK).unwrap();
+    w.pump();
+    w.edge.dock.draining.insert(LANE_ID);
+    w.edge.dock.drain_code = 0x21;
+    let computer = w
+        .client
+        .open_computer(lane, HOST_POD, 3, 12, computer_config(pod_roots, chain, 12))
+        .unwrap();
+    assert_eq!(
+        w.pump(),
+        vec![Event::ComputerEnded {
+            computer,
+            reason: ComputerEnd::Reset { code: 0x21 }
+        }]
     );
 }
 
