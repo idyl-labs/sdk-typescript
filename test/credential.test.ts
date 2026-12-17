@@ -1,6 +1,6 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   credentialSourceFunc,
   keyThumbprint,
@@ -101,6 +101,20 @@ describe("credential sources", () => {
 });
 
 describe("keyThumbprint", () => {
+  it("reports a missing public key without an unhandled rejection", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      await expect(keyThumbprint(undefined as never)).rejects.toThrow(
+        TypeError,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
   // Contract: the thumbprint is RFC 7638's over the required members in
   // lexicographic order: the Ed25519 key of RFC 8037 appendix A.3 has the
   // thumbprint printed there.
