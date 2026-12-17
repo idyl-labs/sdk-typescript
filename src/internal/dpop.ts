@@ -107,10 +107,11 @@ export async function keyProfile(publicKey: CryptoKey): Promise<KeyProfile> {
   let profile = profiles.get(publicKey);
   if (profile === undefined) {
     profile = deriveProfile(publicKey);
-    profiles.set(publicKey, profile);
+    // Observe the rejection before WeakMap.set can throw for a missing key.
     profile.catch(() => {
       profiles.delete(publicKey);
     });
+    profiles.set(publicKey, profile);
   }
   return await profile;
 }

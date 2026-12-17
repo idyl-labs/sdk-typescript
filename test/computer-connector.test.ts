@@ -4410,6 +4410,62 @@ describe("a lost session's reattach, case by case", () => {
     h.connector.close();
   });
 
+  // A missing session may have run the command. Its reattach can fail
+  // before the replacement dock is ready, and only the caller may retry.
+  it("rejects the command when reattach fails before the dock is ready", async () => {
+    const options = {
+      certificateGate: Promise.resolve(),
+      refuseCreateAt: {
+        n: 2,
+        error: new ApiError({
+          status: 404,
+          code: "NOT_FOUND",
+          message: "gone",
+        }),
+      },
+    };
+    const h = await harness(options);
+    const running = refusal(
+      runCommand(
+        h.connector,
+        COMPUTER,
+        { mode: "exec", command: ["true"] },
+        () => Promise.reject(new Error("the session was read")),
+        undefined,
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(lastStream(h)[0]).toMatchObject({ mode: "exec" });
+    });
+    let admit!: () => void;
+    options.certificateGate = new Promise<void>((resolve) => {
+      admit = resolve;
+    });
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      h.worker.endDock();
+      await vi.waitFor(() => {
+        expect(h.creates[1]?.endpoint).toEqual({
+          mode: "reattach",
+          session: SESSION,
+        });
+      });
+      // Give Node.js a turn to report a rejection without a handler.
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+      const error = await running;
+      expect(error).toBeInstanceOf(CommandSessionError);
+      expect(error).toMatchObject({ code: "broken" });
+      expect(h.creates).toHaveLength(2);
+      expect(h.worker.sent.size).toBe(1);
+    } finally {
+      process.off("unhandledRejection", unhandled);
+      admit();
+      h.connector.close();
+    }
+  });
+
   // Contract: an endpoint that holds no grant for the reattach is answered
   // by a new grant, and the session carries on.
   it("creates again when the endpoint holds no grant", async () => {

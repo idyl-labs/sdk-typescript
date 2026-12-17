@@ -83,6 +83,22 @@ describe("abortable and delay", () => {
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
   });
 
+  it("observes a rejected operation when the abort listener cannot be installed", async () => {
+    const failed = Promise.reject(new Error("read failed"));
+    const controller = new AbortController();
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      await expect(abortable(failed, controller as never)).rejects.toThrow(
+        TypeError,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
   // Contract: delay resolves after the interval or rejects on abort and
   // leaves no timer running either way.
   it("waits or aborts without leaving timers", async () => {

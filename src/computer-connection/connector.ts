@@ -2303,8 +2303,7 @@ class Connector implements ComputerConnector {
       const created = this.#o.api.createSession(computer, request);
       const answered = (async (): Promise<GrantAnswer> => {
         try {
-          await ready;
-          const first = await created;
+          const [, first] = await Promise.all([ready, created]);
           const bound = unbound(first)
             ? await this.#bound(computer, first)
             : first;

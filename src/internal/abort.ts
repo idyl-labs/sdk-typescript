@@ -61,27 +61,28 @@ export async function abortable<T>(
   value: PromiseLike<T> | T,
   signal: AbortSignal,
 ): Promise<T> {
-  return await new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      // The caller's reason, whatever it is, is what the wait rejects with.
-      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-      reject(signal.reason);
-    };
-    // Work passed by value may already have aborted the signal. Observe its
-    // settlement even when cancellation has already won.
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-    Promise.resolve(value).then(
-      (result) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(result);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
+  let listener: (() => void) | undefined;
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      // The work is in flight even if the signal has fired or installing
+      // the listener throws.
+      Promise.resolve(value).then(resolve, (error: unknown) => {
         reject(asError(error));
-      },
-    );
-  });
+      });
+      const onAbort = (): void => {
+        // The caller's reason, whatever it is, is what the wait rejects with.
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+        reject(signal.reason);
+      };
+      if (signal.aborted) onAbort();
+      else {
+        signal.addEventListener("abort", onAbort, { once: true });
+        listener = onAbort;
+      }
+    });
+  } finally {
+    if (listener !== undefined) signal.removeEventListener("abort", listener);
+  }
 }
 
 /**
