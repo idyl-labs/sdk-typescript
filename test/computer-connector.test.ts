@@ -952,6 +952,56 @@ describe("client dock succession", () => {
     });
   }
 
+  // Contract: once the certificate has ended after failed renewals, an open
+  // starts one renewal at once instead of waiting for the paced attempt,
+  // and opens started together share that one certificate request.
+  for (const count of [1, 2]) {
+    it(`renews at once for ${count === 1 ? "one open" : "two opens"} after the certificate ends`, async () => {
+      timers();
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      let attempts = 0;
+      let available = true;
+      const { worker, connector } = await harness({
+        certifying: () => {
+          attempts++;
+          if (!available) throw new Error("unavailable");
+        },
+      });
+      try {
+        const shell = await connector.open(COMPUTER, {
+          mode: "shell",
+          ...TERMINAL,
+        });
+        await first(shell.output, 1);
+        available = false;
+        // The paced attempt after 2 * half + 12.75 s waits 12.8 s more.
+        await vi.advanceTimersByTimeAsync(2 * half + 13_000);
+        await settle(() => openings(worker).length === 2, 500);
+        available = true;
+        await vi.advanceTimersByTimeAsync(1_000);
+        const before = attempts;
+        const at = Date.now();
+        const opened = await Promise.all(
+          Array.from({ length: count }, () =>
+            connector.open(OTHER, { mode: "exec", command: ["true"] }),
+          ),
+        );
+        expect(Date.now()).toBe(at);
+        expect(attempts).toBe(before + 1);
+        expect(openings(worker)).toHaveLength(3);
+        expect(openings(worker)[2]?.predecessor).toBe(2);
+        expect(paths(worker).slice(-count)).toEqual(Array(count).fill(3));
+        for (const s of opened) s.close();
+        shell.close();
+      } finally {
+        random.mockRestore();
+        connector.close();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    });
+  }
+
   it("keeps the stream when certification fails and admits work again after recovery", async () => {
     timers();
     const failure = new Error("certificate unavailable");

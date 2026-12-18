@@ -920,6 +920,9 @@ class Connector implements ComputerConnector {
   #notBeforeMs = 0;
   #renewer: ReturnType<typeof setInterval> | undefined;
   #upkeep: ReturnType<typeof setTimeout> | undefined;
+  // The renewal in flight, and the pause bound the next renewal starts from.
+  #renewing: Promise<Docked> | undefined;
+  #pause = REATTACH_PAUSE_MS;
   #current: Docked | undefined;
   readonly #docks = new Map<number, Docked>();
   #failure: Error | undefined;
@@ -1011,12 +1014,22 @@ class Connector implements ComputerConnector {
   }
 
   #startup() {
-    if (
-      this.#current !== undefined &&
-      this.#current.certificate.notAfterMs <= Date.now()
-    ) {
-      if (this.#failure !== undefined) throw this.#failure;
-      this.#retire(this.#current);
+    const current = this.#current;
+    if (current !== undefined && current.certificate.notAfterMs <= Date.now()) {
+      if (this.#failure === undefined) this.#retire(current);
+      else {
+        // After a failed renewal, a session waits for one renewal started
+        // at once, or joins the one in flight, rather than for the next
+        // paced attempt.
+        if (this.#renewing === undefined) this.#renewDock(current, this.#pause);
+        const docked = this.#renewing;
+        if (docked !== undefined) {
+          const canCreate = docked.then(() => undefined);
+          void canCreate.catch(() => undefined);
+          return { canCreate, docked };
+        }
+        if (this.#current === current) throw this.#failure;
+      }
     }
     if (this.#ready === undefined) {
       const closing = this.#closing.signal;
@@ -1955,6 +1968,7 @@ class Connector implements ComputerConnector {
   // chance to name a successor. Only one callback is armed at a time.
   #schedule(state: Docked, at: number, pause = REATTACH_PAUSE_MS): void {
     clearTimeout(this.#upkeep);
+    this.#pause = pause;
     this.#upkeep = setTimeout(
       () => {
         if (this.#current === state) this.#renewDock(state, pause);
@@ -2016,22 +2030,31 @@ class Connector implements ComputerConnector {
     // A silent request cannot postpone the last opening or extend the
     // recovery window. Only an earlier retry replaces this timer.
     const boundary = now < last ? last : until;
-    this.#schedule(state, boundary);
-    void this.#dock(this.#verifiedTrust(), closing, undefined, state).catch(
-      (error: unknown) => {
-        if (this.#current !== state || closing.aborted) return;
-        this.#failure =
-          error instanceof Error
-            ? error
-            : new Error("client certificate renewal failed", { cause: error });
-        const when = Math.max(
-          this.#notBeforeMs,
-          Date.now() + reattachPause(pause, error, Infinity),
-        );
-        if (when < boundary)
-          this.#schedule(state, when, Math.min(pause * 2, RENEW_PAUSE_MAX_MS));
-      },
+    this.#schedule(state, boundary, pause);
+    const renewing = this.#dock(
+      this.#verifiedTrust(),
+      closing,
+      undefined,
+      state,
     );
+    const settled = () => {
+      if (this.#renewing === renewing) this.#renewing = undefined;
+    };
+    this.#renewing = renewing;
+    void renewing.then(settled, (error: unknown) => {
+      settled();
+      if (this.#current !== state || closing.aborted) return;
+      this.#failure =
+        error instanceof Error
+          ? error
+          : new Error("client certificate renewal failed", { cause: error });
+      const when = Math.max(
+        this.#notBeforeMs,
+        Date.now() + reattachPause(pause, error, Infinity),
+      );
+      if (when < boundary)
+        this.#schedule(state, when, Math.min(pause * 2, RENEW_PAUSE_MAX_MS));
+    });
   }
 
   #retire(state: Docked): void {
