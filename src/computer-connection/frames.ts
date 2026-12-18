@@ -91,7 +91,13 @@ export type ClientFrame =
   | { readonly type: "close_input" }
   | { readonly type: "end" }
   | { readonly type: "watch"; readonly path: string }
-  | { readonly type: "unwatch"; readonly path: string };
+  | { readonly type: "unwatch"; readonly path: string }
+  | {
+      readonly type: "read_file";
+      readonly requestID: string;
+      readonly path: string;
+      readonly maxBytes: number;
+    };
 
 /**
  * What a folder entry is: `file`, `dir`, `symlink`, or `other` (a fifo, a
@@ -154,6 +160,15 @@ export type EndpointFrame =
        * does.
        */
       readonly replayBytes?: number;
+      /** The files stream accepts bounded reads. */
+      readonly fileRead?: boolean;
+    }
+  | {
+      readonly type: "file_data";
+      readonly requestID: string;
+      readonly data: Uint8Array;
+      readonly more: boolean;
+      readonly problem?: string;
     }
   | { readonly type: "stdout" | "stderr"; readonly data: Uint8Array }
   | { readonly type: "exit"; readonly code?: number; readonly signal?: string }
@@ -218,6 +233,13 @@ export function frameJson(frame: ClientFrame): string {
     case "close_input":
     case "end":
       return JSON.stringify({ type: frame.type });
+    case "read_file":
+      return JSON.stringify({
+        type: frame.type,
+        requestID: frame.requestID,
+        path: frame.path,
+        maxBytes: frame.maxBytes,
+      });
     case "watch":
     case "unwatch":
       return JSON.stringify({ type: frame.type, path: frame.path });
@@ -328,6 +350,9 @@ export function validateOpenedFor(
   opened: OpenedFrame,
   mode: SessionMode,
 ): void {
+  if (opened.fileRead && mode !== "files") {
+    throw new TypeError("only a files stream offers file reads");
+  }
   if (mode === "system-console") {
     if (opened.replayBytes === undefined) {
       throw new TypeError(
@@ -438,6 +463,7 @@ export function readFrame(json: string): EndpointFrame {
         ...(f["dropped"] === true ? { dropped: true } : {}),
         ...(hostKey === "" ? {} : { hostKey }),
         ...(replayBytes === undefined ? {} : { replayBytes }),
+        ...(f["fileRead"] === true ? { fileRead: true } : {}),
       };
     }
     case "stdout":
@@ -468,6 +494,29 @@ export function readFrame(json: string): EndpointFrame {
         type,
         code: text(f["code"]) ?? "",
         ...(message === undefined ? {} : { message }),
+      };
+    }
+    case "file_data": {
+      const requestID = text(f["requestID"]);
+      const data =
+        f["data"] === undefined ? new Uint8Array() : bytes(f["data"]);
+      const more = f["more"] === true;
+      const problem = text(f["problem"]);
+      if (
+        !requestID ||
+        data.length > MAX_DATA_BYTES ||
+        (more && !data.length) ||
+        (f["more"] !== undefined && typeof f["more"] !== "boolean") ||
+        (f["problem"] !== undefined && (!problem || more || data.length))
+      ) {
+        throw new FrameError("invalid file_data frame");
+      }
+      return {
+        type,
+        requestID,
+        data,
+        more,
+        ...(problem === undefined ? {} : { problem }),
       };
     }
     case "listing": {

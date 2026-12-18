@@ -9,6 +9,9 @@ error-unsupported-feature	{"type":"error","code":"unsupported","message":"featur
 exit-code	{"type":"exit","code":0}
 exit-failed	{"type":"exit","code":1}
 exit-signal	{"type":"exit","signal":"SIGKILL"}
+file-data	{"type":"file_data","requestID":"r1","data":"b2sK","more":true}
+file-empty	{"type":"file_data","requestID":"r2"}
+file-problem	{"type":"file_data","requestID":"r3","problem":"too_large"}
 listing	{"type":"listing","path":"src","entries":[{"name":"lib","type":"dir","size":0,"mode":493,"modified":1761650000000},{"name":"link","type":"symlink","size":7,"mode":511,"modified":1761650000000,"target":"main.go"},{"name":"main.go","type":"file","size":120,"mode":420,"modified":1761650000000}],"more":false}
 listing-more	{"type":"listing","path":"src","entries":[{"name":"a.txt","type":"file","size":1,"mode":420,"modified":1761650000000}],"more":true}
 listing-problem	{"type":"listing","path":"gone","entries":[],"more":false,"problem":"not_found"}
@@ -29,6 +32,7 @@ open-shell-wait-until-ready	{"type":"open","profile":"workload-session/json-v2",
 open-ssh	{"type":"open","profile":"workload-session/json-v2","requestID":"req-8","mode":"ssh","tty":false,"features":["raw-after-opened"]}
 open-system-console	{"type":"open","profile":"workload-session/json-v2","requestID":"req-9","mode":"system-console","tty":false,"features":["raw-after-opened"]}
 opened	{"type":"opened","session":"session-1"}
+opened-files	{"type":"opened","session":"session-1","fileRead":true}
 opened-reattach	{"type":"opened","session":"session-1","cursor":0,"dropped":true}
 opened-shell	{"type":"opened","session":"session-1","shell":"/bin/bash"}
 opened-ssh	{"type":"opened","session":"session-1","hostKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBfLefsrQSDysexl5BmNbgiyjoE/6wHkpACDm4XhgIDO"}
@@ -44,5 +48,6 @@ saved-published	{"type":"saved","outcome":"published","revision":42}
 stderr	{"type":"stderr","data":"/wB4"}
 stdin	{"type":"stdin","data":"bHMN"}
 stdout	{"type":"stdout","data":"dG90YWwgMA0K"}
+read-file	{"type":"read_file","requestID":"r1","path":"src/main.go","maxBytes":262144}
 unwatch	{"type":"unwatch","path":"src/app"}
 watch	{"type":"watch","path":"src/app"}

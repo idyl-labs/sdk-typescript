@@ -38,6 +38,42 @@ function g(name: string): string {
 
 const enc = new TextEncoder();
 
+it("accepts live file frames and rejects ambiguous or oversized chunks", () => {
+  expect(readFrame(g("opened-files"))).toEqual({
+    type: "opened",
+    session: "session-1",
+    fileRead: true,
+  });
+  expect(readFrame(g("file-data"))).toEqual({
+    type: "file_data",
+    requestID: "r1",
+    data: enc.encode("ok\n"),
+    more: true,
+  });
+  expect(readFrame(g("file-empty"))).toMatchObject({
+    requestID: "r2",
+    data: new Uint8Array(0),
+    more: false,
+  });
+  expect(readFrame(g("file-problem"))).toMatchObject({
+    requestID: "r3",
+    problem: "too_large",
+    more: false,
+  });
+  for (const extra of [
+    { more: true },
+    { data: "YQ==", problem: "denied" },
+    { more: "no" },
+    { data: "YWFh".repeat(12000) },
+  ]) {
+    expect(() =>
+      readFrame(
+        JSON.stringify({ type: "file_data", requestID: "r", ...extra }),
+      ),
+    ).toThrow(FrameError);
+  }
+});
+
 describe("client frames", () => {
   // Contract: every frame a client sends is byte for byte the published
   // encoding, members in the published order.
@@ -47,6 +83,15 @@ describe("client frames", () => {
       ["end", { type: "end" }],
       ["watch", { type: "watch", path: "src/app" }],
       ["unwatch", { type: "unwatch", path: "src/app" }],
+      [
+        "read-file",
+        {
+          type: "read_file",
+          requestID: "r1",
+          path: "src/main.go",
+          maxBytes: 262144,
+        },
+      ],
       ["resize", { type: "resize", size: { cols: 100, rows: 30 } }],
       ["stdin", { type: "stdin", data: enc.encode("ls\r") }],
       [
