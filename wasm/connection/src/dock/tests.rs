@@ -62,8 +62,12 @@ fn a_redock_hello_matches_the_published_encoding() {
         slot_epoch: 3,
         nonce: seq::<12>(0x60).to_vec(),
     };
-    let frame = hello_frame(&opening(Some(predecessor)), &seq::<32>(0xa0), &key()).expect("hello");
+    let mut previous = Some(predecessor);
+    let mut next = || Opening::take(seq::<200>(0x40).to_vec(), 20000, &mut previous);
+    let frame = hello_frame(&next(), &seq::<32>(0xa0), &key()).expect("hello");
     assert_eq!(unprefixed(&frame), golden("redock_opening"));
+    let first = hello_frame(&next(), &seq::<32>(0xa0), &key()).expect("hello");
+    assert_eq!(unprefixed(&first), golden("first_opening"));
 }
 
 // The proof input and its signature are the published ones, and the

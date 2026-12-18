@@ -563,6 +563,10 @@ interface Pending {
 
 interface Docked {
   readonly dock: number;
+  readonly certificate: IssuedCertificate;
+  streams: number;
+  /** Undefined while upkeep rests on an idle dock. */
+  used: boolean | undefined;
   readonly trust: SessionTrust;
   readonly chain: readonly Uint8Array[];
   /** The client service lane profile the dock's edge serves; empty for none. */
@@ -620,9 +624,9 @@ const MAX_RESEND_BYTES = 1 << 20;
 export interface ComputerConnector {
   /**
    * Starts the Worker, obtains the page's client certificate and the
-   * Network's signed trust, and connects. Call it when the page loads: a
-   * session waits for it, and none of it happens when a session opens. A
-   * call after a failure starts again.
+   * Network's signed trust, and connects. Call it when the page loads
+   * to prepare the connection ahead of a session. A session after an
+   * idle period can reconnect. A call after a failure starts again.
    *
    * @throws {@link SessionTrustError} the Network's session trust fails
    *   verification or is older than the trust floor, or the floor cannot
@@ -906,6 +910,10 @@ class Connector implements ComputerConnector {
   // The edge's earliest time to dock again, from the last dock's end.
   #notBeforeMs = 0;
   #renewer: ReturnType<typeof setInterval> | undefined;
+  #upkeep: ReturnType<typeof setTimeout> | undefined;
+  #current: Docked | undefined;
+  readonly #docks = new Map<number, Docked>();
+  #failure: Error | undefined;
   // Aborted by close, which ends every read of an unbound session.
   #closing = new AbortController();
   readonly #changes: Listening;
@@ -926,6 +934,10 @@ class Connector implements ComputerConnector {
       listen: (listener) => {
         this.#listeners.add(listener);
         return () => this.#listeners.delete(listener);
+      },
+      releaseDock: (dock) => {
+        const state = this.#docks.get(dock);
+        if (state !== undefined) this.#released(state, 0);
       },
       createWatch: () => this.#o.api.createWatch(),
     });
@@ -954,8 +966,12 @@ class Connector implements ComputerConnector {
    * dock is being made.
    */
   ready(): Promise<void> {
+    return this.#listen(this.#state());
+  }
+
+  #listen(docked: Promise<Docked>): Promise<void> {
     const closing = this.#closing.signal;
-    const ready = this.#state().then(() => undefined);
+    const ready = docked.then(() => undefined);
     // Listening follows the dock and never holds it up.
     void ready.then(
       () => {
@@ -986,6 +1002,13 @@ class Connector implements ComputerConnector {
   }
 
   #startup() {
+    if (
+      this.#current !== undefined &&
+      this.#current.certificate.notAfterMs <= Date.now()
+    ) {
+      if (this.#failure !== undefined) throw this.#failure;
+      this.#retire(this.#current);
+    }
     if (this.#ready === undefined) {
       const closing = this.#closing.signal;
       const wait = this.#notBeforeMs - Date.now();
@@ -1009,7 +1032,12 @@ class Connector implements ComputerConnector {
   }
 
   #state(): Promise<Docked> {
-    return this.#startup().docked;
+    try {
+      return this.#startup().docked;
+    } catch (error) {
+      if (error instanceof Error) return Promise.reject(error);
+      throw error;
+    }
   }
 
   /**
@@ -1409,7 +1437,8 @@ class Connector implements ComputerConnector {
     const closing = this.#closing.signal;
     for (let attempt = 0; ; attempt++) {
       const startup = this.#startup();
-      const ready = this.ready();
+      if (this.#current !== undefined) this.#use(this.#current);
+      const ready = this.#listen(startup.docked);
       await abortable(startup.canCreate, closing);
       closing.throwIfAborted();
       if (this.#ready === startup) return { ready };
@@ -1727,6 +1756,8 @@ class Connector implements ComputerConnector {
         connection.closed = true;
         this.#listeners.delete(connection.listener);
         for (const s of connection.streams.values()) s.ended(true);
+        const state = this.#docks.get(connection.dock);
+        if (state !== undefined) this.#released(state, connection.streams.size);
         connection.streams.clear();
         void this.#request({
           type: "close-computer",
@@ -1831,10 +1862,15 @@ class Connector implements ComputerConnector {
     if (this.#renewer !== undefined) clearInterval(this.#renewer);
     this.#renewer = undefined;
     this.#closing.abort();
+    for (const stop of this.#reattaching.values()) stop();
     this.#closing = new AbortController();
-    void this.#ready?.docked
-      .then(({ dock }) => this.#request({ type: "close-dock", dock }))
-      .catch(() => undefined);
+    clearTimeout(this.#upkeep);
+    this.#ready = undefined;
+    this.#current = undefined;
+    this.#failure = undefined;
+    this.#connections.clear();
+    for (const dock of this.#docks.keys()) this.#closeDock(dock);
+    this.#docks.clear();
   }
 
   /** Starts the Worker once; resolves to its certificate request. */
@@ -1903,22 +1939,143 @@ class Connector implements ComputerConnector {
     return verified;
   }
 
-  /** Each dock is admitted with a certificate issued for it. */
+  // Use the existing credential's end for both the renewal and the final
+  // chance to name a successor. Only one callback is armed at a time.
+  #schedule(state: Docked, at: number, pause = REATTACH_PAUSE_MS): void {
+    clearTimeout(this.#upkeep);
+    this.#upkeep = setTimeout(
+      () => {
+        if (this.#current === state) this.#renewDock(state, pause);
+      },
+      Math.max(0, at - Date.now()),
+    );
+  }
+
+  #active(): boolean {
+    for (const dock of this.#docks.values()) if (dock.streams > 0) return true;
+    return this.#reattaching.size > 0;
+  }
+
+  #use(state: Docked): void {
+    if (state.used === undefined) this.#schedule(state, 0);
+    state.used = true;
+  }
+
+  #renewDock(state: Docked, pause: number): void {
+    const now = Date.now();
+    const end = state.certificate.notAfterMs;
+    if (!state.used && !this.#active()) {
+      if (now < end) {
+        // Keep the idle dock available. A session resumes upkeep without
+        // waiting for another certificate or handshake.
+        state.used = undefined;
+        this.#schedule(state, end);
+      } else if (!this.#changes.observed) this.close();
+      else {
+        clearInterval(this.#renewer);
+        this.#renewer = undefined;
+        this.#retire(state);
+      }
+      return;
+    }
+    const last = end - REATTACH_ASKED_MAX_MS;
+    const closing = this.#closing.signal;
+    const until = end + COMPUTER_SESSION_LEASE_MS;
+    if (now >= until) {
+      this.#retire(state);
+      return;
+    }
+    if (now >= last && now < end) {
+      this.#failure ??= new DOMException(
+        "client certificate renewal timed out",
+        "TimeoutError",
+      );
+      this.#schedule(state, end);
+      void this.#dock(
+        Promise.resolve(state.trust),
+        closing,
+        undefined,
+        state,
+        state.certificate,
+      ).catch(() => undefined);
+      return;
+    }
+
+    // A silent request cannot postpone the last opening or extend the
+    // recovery window. Only an earlier retry replaces this timer.
+    const boundary = now < last ? last : until;
+    this.#schedule(state, boundary);
+    void this.#dock(this.#verifiedTrust(), closing, undefined, state).catch(
+      (error: unknown) => {
+        if (this.#current !== state || closing.aborted) return;
+        this.#failure =
+          error instanceof Error
+            ? error
+            : new Error("client certificate renewal failed", { cause: error });
+        const when = Math.max(
+          this.#notBeforeMs,
+          Date.now() + reattachPause(pause, error),
+        );
+        if (when < boundary)
+          this.#schedule(
+            state,
+            when,
+            Math.min(pause * 2, REATTACH_PAUSE_MAX_MS),
+          );
+      },
+    );
+  }
+
+  #retire(state: Docked): void {
+    if (this.#current === state) {
+      this.#ready = undefined;
+      this.#current = undefined;
+      this.#failure = undefined;
+      this.#connections.clear();
+      clearTimeout(this.#upkeep);
+    }
+    if (
+      state.streams === 0 &&
+      (!this.#changes.observed || this.#changes.dock !== state.dock) &&
+      this.#docks.delete(state.dock)
+    )
+      this.#closeDock(state.dock);
+  }
+
+  #closeDock(dock: number): void {
+    void this.#request({ type: "close-dock", dock }).catch(() => undefined);
+  }
+
+  #released(state: Docked, count = 1): void {
+    state.streams -= count;
+    if (this.#current !== state && state.streams === 0) this.#retire(state);
+  }
+
+  /** Opens the first dock or an authenticated successor. */
   async #dock(
     trust: Promise<SessionTrust>,
     closing: AbortSignal,
     backoff: Promise<void> | undefined,
+    previous?: Docked,
+    held?: IssuedCertificate,
   ): Promise<Docked> {
     if (backoff !== undefined) await backoff;
-    const certificate = await this.#o.api.certify(await this.#start());
-    const verified = await trust;
+    const [certificate, verified] = await Promise.all([
+      held ?? this.#start().then((request) => this.#o.api.certify(request)),
+      trust,
+    ]);
     closing.throwIfAborted();
-    const owner = this.#ready;
-    const docked = this.#event(
-      (m) => m.type === "docked" || m.type === "dock-ended",
-    );
+    const received = Date.now();
+    if (
+      this.#current !== previous ||
+      certificate.notAfterMs <= received ||
+      verified.expiresAtMs <= received
+    )
+      throw new Error("the credentials for the dock expired or changed");
+    const since = this.#mark();
     const dock = (await this.#request({
       type: "dock",
+      ...(previous === undefined ? {} : { predecessor: previous.dock }),
       url:
         this.#o.edgeUrl?.(verified.zone) ??
         verified.dataFabric.browserEndpoint ??
@@ -1930,32 +2087,61 @@ class Connector implements ComputerConnector {
       lease: certificate.admissionLease,
       keepaliveMs: KEEPALIVE_MS,
     })) as number;
-    const outcome = await docked;
+    const outcome = await this.#event(
+      (m) =>
+        onDock(m, dock) && (m.type === "docked" || m.type === "dock-ended"),
+      since,
+    );
     if (outcome.type === "dock-ended") {
-      if (owner === this.#ready) this.#ready = undefined;
       this.#ended(outcome);
       throw new Error(`the dock ended: ${outcome.reason}`);
     }
-    const serviceLaneProfile =
-      outcome.type === "docked" ? outcome.serviceLaneProfile : "";
-    const ending = (m: WorkerToPage): void => {
-      if (m.type !== "dock-ended" || m.dock !== dock) return;
-      this.#listeners.delete(ending);
-      if (owner === this.#ready) this.#ready = undefined;
-      this.#ended(m);
-    };
-    this.#listeners.add(ending);
-    if (!closing.aborted) {
-      this.#renewer ??= setInterval(() => {
-        this.#renew();
-      }, this.#o.renewEveryMs ?? RENEW_EVERY_MS);
+    if (closing.aborted || previous !== this.#current) {
+      this.#closeDock(dock);
+      throw new Error("the dock was replaced");
     }
-    return {
+    const state: Docked = {
       dock,
       trust: verified,
       chain: certificate.chain,
-      serviceLaneProfile,
+      certificate,
+      streams: 0,
+      used: false,
+      serviceLaneProfile:
+        outcome.type === "docked" ? outcome.serviceLaneProfile : "",
     };
+    this.#docks.set(dock, state);
+    this.#current = state;
+    if (held === undefined) this.#failure = undefined;
+    if (previous !== undefined) {
+      this.#connections.clear();
+      this.#ready = {
+        canCreate: Promise.resolve(),
+        docked: Promise.resolve(state),
+      };
+      this.#retire(previous);
+    }
+    const ending = (m: WorkerToPage): void => {
+      if (m.type !== "dock-ended" || m.dock !== dock) return;
+      this.#listeners.delete(ending);
+      this.#docks.delete(dock);
+      if (
+        this.#current === state &&
+        (this.#failure === undefined || Date.now() < certificate.notAfterMs)
+      )
+        this.#retire(state);
+      this.#ended(m);
+    };
+    this.#listeners.add(ending);
+    this.#renewer ??= setInterval(() => {
+      this.#renew();
+    }, this.#o.renewEveryMs ?? RENEW_EVERY_MS);
+    const next =
+      held === undefined
+        ? (received + certificate.notAfterMs) / 2
+        : certificate.notAfterMs;
+    this.#schedule(state, next);
+    return state;
   }
 
   /**
@@ -1970,21 +2156,6 @@ class Connector implements ComputerConnector {
     }
     for (const key of [...this.#lanes.keys()]) {
       if (key.startsWith(`${String(m.dock)} `)) this.#lanes.delete(key);
-    }
-    for (const [key, opened] of [...this.#connections]) {
-      void opened.then(
-        (connection) => {
-          if (connection.dock !== m.dock) return;
-          connection.closed = true;
-          this.#listeners.delete(connection.listener);
-          for (const s of connection.streams.values()) s.ended(true);
-          connection.streams.clear();
-          if (this.#connections.get(key) === opened) {
-            this.#connections.delete(key);
-          }
-        },
-        () => undefined,
-      );
     }
   }
 
@@ -2042,6 +2213,8 @@ class Connector implements ComputerConnector {
    * Each lane belongs to the dock that opened it.
    */
   #lane({ dock, trust }: Docked, node: string): Promise<Lane> {
+    if (dock !== this.#current?.dock)
+      return Promise.reject(new Error("the dock was replaced"));
     const principal = `spiffe://${trust.zone}.zone.${this.#o.network}/node/${node}/data-dock`;
     // Lanes are the dock's: keyed by it, so a later dock opens its own.
     const key = `${String(dock)} ${principal}`;
@@ -2107,8 +2280,10 @@ class Connector implements ComputerConnector {
       const state = await owner.docked;
       const { dock, trust, chain } = state;
       const node = at.placement.node;
-      const openOn = (lane: number): Promise<number> =>
-        this.#request({
+      const openOn = (lane: number): Promise<number> => {
+        if (this.#current !== state)
+          return Promise.reject(new Error("the dock was replaced"));
+        return this.#request({
           type: "open-computer",
           dock,
           lane,
@@ -2123,6 +2298,7 @@ class Connector implements ComputerConnector {
           minEpoch: String(at.epoch),
           target,
         }) as Promise<number>;
+      };
       const outcome = (handle: number, since: number): Promise<WorkerToPage> =>
         this.#event(
           (m) =>
@@ -2196,15 +2372,17 @@ class Connector implements ComputerConnector {
         if (m.type === "data" && m.computer === current) {
           streams.get(m.stream)?.receive(m.bytes);
         } else if (m.type === "stream-ended" && m.computer === current) {
-          streams.get(m.stream)?.ended(m.broken);
-          streams.delete(m.stream);
+          streams.get(m.stream)?.ended(m.broken, closing.aborted);
+          if (streams.delete(m.stream)) this.#released(state);
         } else if (
-          m.type === "computer-ended" &&
-          m.computer === current &&
-          !(current === handle && drained(m))
+          m.type === "dock-ended" ||
+          (m.type === "computer-ended" &&
+            m.computer === current &&
+            !(current === handle && drained(m)))
         ) {
           forget();
-          for (const s of streams.values()) s.ended(true);
+          for (const s of streams.values()) s.ended(true, closing.aborted);
+          this.#released(state, streams.size);
           streams.clear();
         }
       };
@@ -2389,7 +2567,7 @@ class Connector implements ComputerConnector {
         ),
         halt,
       );
-      const path = await abortable(this.#openPath(connection), halt);
+      const path = await abortable(this.#openPath(connection, halt), halt);
       connection.streams.set(path.stream, session);
       await session.resumeOn(
         path,
@@ -2509,12 +2687,7 @@ class Connector implements ComputerConnector {
     signal: AbortSignal,
   ): Promise<void> {
     signal.throwIfAborted();
-    const path = await this.#openPath(connection);
-    if (signal.aborted || connection.closed) {
-      path.finish();
-      signal.throwIfAborted();
-      throw new Error("the connection closed");
-    }
+    const path = await this.#openPath(connection, signal);
     connection.streams.set(path.stream, session);
     path.send(encodeFrame({ type: "open", ...openFrame(requestID, open) }));
     session.adopt(path);
@@ -2522,13 +2695,38 @@ class Connector implements ComputerConnector {
 
   async #openPath(
     connection: Connection,
+    signal?: AbortSignal,
   ): Promise<StreamPath & { readonly stream: number }> {
-    const { dock } = await this.#state();
-    const stream = (await this.#request({
-      type: "open-stream",
-      dock,
-      computer: connection.handle,
-    })) as number;
+    const state = await this.#state();
+    const { dock } = state;
+    if (connection.dock !== dock || this.#current !== state) {
+      connection.closed = true;
+      throw new Error("the dock was replaced");
+    }
+    signal?.throwIfAborted();
+    this.#use(state);
+    state.streams++;
+    let stream: number;
+    try {
+      stream = (await this.#request({
+        type: "open-stream",
+        dock,
+        computer: connection.handle,
+      })) as number;
+      if (signal?.aborted === true || connection.closed) {
+        void this.#request({
+          type: "abort",
+          dock,
+          computer: connection.handle,
+          stream,
+        }).catch(() => undefined);
+        signal?.throwIfAborted();
+        throw new Error("the connection closed");
+      }
+    } catch (error) {
+      this.#released(state);
+      throw error;
+    }
     return {
       stream,
       send: (bytes) => {
@@ -2546,7 +2744,7 @@ class Connector implements ComputerConnector {
         }).catch(() => undefined);
       },
       detach: () => {
-        connection.streams.delete(stream);
+        if (connection.streams.delete(stream)) this.#released(state);
       },
     };
   }
@@ -3901,8 +4099,14 @@ class SessionStream implements ComputerSessionStream {
    * while the stream may still be sent again, waits for the create's
    * answer, within the open's deadline.
    */
-  ended(broken: boolean): void {
+  ended(broken: boolean, shutdown = false): void {
     this.#released = true;
+    if (shutdown) {
+      this.#stopMove();
+      this.#stopResume();
+      this.#end(true);
+      return;
+    }
     const answer = this.#resumeAnswer;
     if (answer !== undefined) {
       answer.reject(
