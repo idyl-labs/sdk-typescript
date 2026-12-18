@@ -1268,6 +1268,40 @@ describe("a refusal while the grant is pending", () => {
     }
   });
 
+  for (const loss of ["silent", "broken"]) {
+    it(
+      "preserves the refusal when the replacement stream is " + loss,
+      async () => {
+        let ready = false;
+        const { h, session, cancels } = await speculative((s) =>
+          ready ? s : unbound(s),
+        );
+        try {
+          h.worker.answerOpen = undefined;
+          const result = expect(first(session.output, 2)).resolves.toEqual([
+            refusal,
+          ]);
+          await vi.advanceTimersByTimeAsync(2100);
+          ready = true;
+          await vi.advanceTimersByTimeAsync(1000);
+          if (loss === "broken") {
+            h.worker.endStream(true);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(cancels).toEqual([[COMPUTER, session.id]]);
+          }
+          await vi.advanceTimersByTimeAsync(20_000);
+          await result;
+          expect(h.worker.sent.size).toBe(2);
+          expect(h.creates).toHaveLength(1);
+          expect(cancels).toEqual([[COMPUTER, session.id]]);
+        } finally {
+          session.close();
+          h.connector.close();
+        }
+      },
+    );
+  }
+
   it("never replays input sent before the refusal", async () => {
     const { h, session, cancels } = await speculative(unbound);
     try {
@@ -1283,17 +1317,21 @@ describe("a refusal while the grant is pending", () => {
   });
 
   it("ends the existing read after twenty seconds from refusal", async () => {
-    const { h, session } = await speculative(unbound);
+    const { h, session, cancels } = await speculative(unbound);
     try {
-      const result = expect(first(session.output, 1)).rejects.toMatchObject({
-        name: "TimeoutError",
-      });
-      await vi.advanceTimersByTimeAsync(22_000);
-      await result;
+      const answer = expect(first(session.output, 1)).resolves.toEqual([
+        refusal,
+      ]);
+      await vi.advanceTimersByTimeAsync(21_999);
+      expect(cancels).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await answer;
       const count = h.reads.length;
       await vi.advanceTimersByTimeAsync(15_000);
       expect(h.reads).toHaveLength(count);
       expect(h.worker.sent.size).toBe(1);
+      expect(h.creates).toHaveLength(1);
+      expect(cancels).toEqual([[COMPUTER, session.id]]);
     } finally {
       session.close();
       h.connector.close();
@@ -1301,9 +1339,12 @@ describe("a refusal while the grant is pending", () => {
   });
 
   it("stops when closed while pending", async () => {
-    const { h, session } = await speculative(unbound);
+    const { h, session, cancels } = await speculative(unbound);
     await vi.advanceTimersByTimeAsync(2100);
     session.close();
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect(cancels).toEqual([]);
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
     const count = h.reads.length;
     await vi.advanceTimersByTimeAsync(2000);
     expect(h.reads).toHaveLength(count);
@@ -1337,17 +1378,20 @@ describe("a refusal while the grant is pending", () => {
   ] satisfies [string, ReadAnswer][]) {
     it("does not open again for a grant that is " + name, async () => {
       let ready = false;
-      const { h, session } = await speculative((s) =>
+      const { h, session, cancels } = await speculative((s) =>
         ready ? change(s) : unbound(s),
       );
       try {
-        const result = expect(first(session.output, 1)).rejects.toThrow();
+        const result = expect(first(session.output, 1)).resolves.toEqual([
+          refusal,
+        ]);
         await vi.advanceTimersByTimeAsync(2100);
         ready = true;
         await vi.advanceTimersByTimeAsync(1000);
         await result;
         expect(h.worker.sent.size).toBe(1);
         expect(h.creates).toHaveLength(1);
+        expect(cancels).toEqual([[COMPUTER, session.id]]);
       } finally {
         session.close();
         h.connector.close();
