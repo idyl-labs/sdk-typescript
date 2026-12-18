@@ -1185,6 +1185,221 @@ async function refusal(opening: Promise<unknown>): Promise<unknown> {
   );
 }
 
+describe("a refusal while the grant is pending", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const refusal = { type: "error", code: "not_granted", message: "refused" };
+  async function speculative(read: ReadAnswer) {
+    const cancels: string[][] = [];
+    const h = await harness({
+      known: { epoch: 12, sequence: 3 },
+      holdCreate: true,
+      answer: unbound,
+      reads: [read],
+      cancels,
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    h.worker.echo = false;
+    h.worker.answers.push({ frame: refusal, afterMs: 10_000 });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["true"],
+    });
+    await vi.advanceTimersByTimeAsync(8000);
+    h.release?.();
+    await vi.advanceTimersByTimeAsync(0);
+    return { h, session, cancels };
+  }
+
+  it("opens one more stream for the same request only once ready", async () => {
+    let ready = false;
+    const { h, session, cancels } = await speculative((s) =>
+      ready ? s : unbound(s),
+    );
+    try {
+      const result = first(session.output, 1);
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(cancels).toEqual([]);
+      expect(h.worker.sent.size).toBe(1);
+      ready = true;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await result).toEqual([{ type: "opened", session: "s-1" }]);
+      expect(h.creates).toHaveLength(1);
+      expect([...h.worker.sent.values()]).toEqual([
+        [
+          expect.objectContaining({
+            type: "open",
+            requestID: session.requestId,
+          }),
+        ],
+        [
+          expect.objectContaining({
+            type: "open",
+            requestID: session.requestId,
+          }),
+        ],
+      ]);
+      expect(cancels).toEqual([]);
+    } finally {
+      session.close();
+      h.connector.close();
+    }
+  });
+
+  it("returns a second refusal and releases the grant once", async () => {
+    let ready = false;
+    const { h, session, cancels } = await speculative((s) =>
+      ready ? s : unbound(s),
+    );
+    try {
+      h.worker.answerOpen = refusal;
+      await vi.advanceTimersByTimeAsync(2100);
+      ready = true;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await first(session.output, 1)).toEqual([refusal]);
+      expect(h.worker.sent.size).toBe(2);
+      expect(h.creates).toHaveLength(1);
+      expect(cancels).toEqual([[COMPUTER, session.id]]);
+    } finally {
+      session.close();
+      h.connector.close();
+    }
+  });
+
+  for (const loss of ["silent", "broken"]) {
+    it(
+      "preserves the refusal when the replacement stream is " + loss,
+      async () => {
+        let ready = false;
+        const { h, session, cancels } = await speculative((s) =>
+          ready ? s : unbound(s),
+        );
+        try {
+          h.worker.answerOpen = undefined;
+          const result = expect(first(session.output, 2)).resolves.toEqual([
+            refusal,
+          ]);
+          await vi.advanceTimersByTimeAsync(2100);
+          ready = true;
+          await vi.advanceTimersByTimeAsync(1000);
+          if (loss === "broken") {
+            h.worker.endStream(true);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(cancels).toEqual([[COMPUTER, session.id]]);
+          }
+          await vi.advanceTimersByTimeAsync(20_000);
+          await result;
+          expect(h.worker.sent.size).toBe(2);
+          expect(h.creates).toHaveLength(1);
+          expect(cancels).toEqual([[COMPUTER, session.id]]);
+        } finally {
+          session.close();
+          h.connector.close();
+        }
+      },
+    );
+  }
+
+  it("never replays input sent before the refusal", async () => {
+    const { h, session, cancels } = await speculative(unbound);
+    try {
+      session.write(new Uint8Array([65]));
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(await first(session.output, 1)).toEqual([refusal]);
+      expect(h.worker.sent.size).toBe(1);
+      expect(cancels).toEqual([[COMPUTER, session.id]]);
+    } finally {
+      session.close();
+      h.connector.close();
+    }
+  });
+
+  it("ends the existing read after twenty seconds from refusal", async () => {
+    const { h, session, cancels } = await speculative(unbound);
+    try {
+      const answer = expect(first(session.output, 1)).resolves.toEqual([
+        refusal,
+      ]);
+      await vi.advanceTimersByTimeAsync(21_999);
+      expect(cancels).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await answer;
+      const count = h.reads.length;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(h.reads).toHaveLength(count);
+      expect(h.worker.sent.size).toBe(1);
+      expect(h.creates).toHaveLength(1);
+      expect(cancels).toEqual([[COMPUTER, session.id]]);
+    } finally {
+      session.close();
+      h.connector.close();
+    }
+  });
+
+  it("stops when closed while pending", async () => {
+    const { h, session, cancels } = await speculative(unbound);
+    await vi.advanceTimersByTimeAsync(2100);
+    session.close();
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect(cancels).toEqual([]);
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    const count = h.reads.length;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.reads).toHaveLength(count);
+    expect(h.worker.sent.size).toBe(1);
+    h.connector.close();
+  });
+
+  for (const [name, change] of [
+    ["consumed", (s) => ({ ...s, status: { ...s.status, phase: "attached" } })],
+    [
+      "other grant",
+      (s) => ({
+        ...s,
+        id: "01954e20-7540-7ec4-93ec-14f783e6ab21" as ServedSession["id"],
+      }),
+    ],
+    [
+      "other Computer",
+      (s) => ({
+        ...s,
+        computer:
+          "01954e20-7540-7ec4-93ec-14f783e6ab05" as ServedSession["computer"],
+      }),
+    ],
+    [
+      "other request",
+      (s) => ({ ...s, spec: { ...s.spec, idempotencyKey: "other" } }),
+    ],
+    ["other endpoint", (s) => served(s.spec, 13, 4)],
+    ["revoked", putToSleep],
+  ] satisfies [string, ReadAnswer][]) {
+    it("does not open again for a grant that is " + name, async () => {
+      let ready = false;
+      const { h, session, cancels } = await speculative((s) =>
+        ready ? change(s) : unbound(s),
+      );
+      try {
+        const result = expect(first(session.output, 1)).resolves.toEqual([
+          refusal,
+        ]);
+        await vi.advanceTimersByTimeAsync(2100);
+        ready = true;
+        await vi.advanceTimersByTimeAsync(1000);
+        await result;
+        expect(h.worker.sent.size).toBe(1);
+        expect(h.creates).toHaveLength(1);
+        expect(cancels).toEqual([[COMPUTER, session.id]]);
+      } finally {
+        session.close();
+        h.connector.close();
+      }
+    });
+  }
+});
+
 describe("a pending answer without its endpoint", () => {
   afterEach(() => {
     vi.useRealTimers();

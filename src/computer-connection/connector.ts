@@ -665,6 +665,12 @@ export interface ComputerConnector {
    * {@link ComputerConnector.openSystemConsole} opens, and one of mode
    * `desktop`, which {@link ComputerConnector.openDesktop} opens.
    *
+   * A shell or exec refused with `not_granted` while its session is
+   * pending without an endpoint may open one more stream, on the same
+   * connection, once that session is ready. The wait and stream share
+   * 20 seconds from the refusal. This never creates another session or
+   * replays input. A stream already sent input returns the refusal.
+   *
    * An open with `waitUntilReady` resolves only once the endpoint has
    * answered its stream, and has no 30 s limit on that answer: it waits
    * until the Computer's machine is ready, as
@@ -1237,11 +1243,48 @@ class Connector implements ComputerConnector {
       this.#track(computer, session.id);
       return endpoint;
     };
-    const answered = created.then((session) =>
-      unbound(session)
-        ? this.#bound(computer, session).then(placed)
-        : placed(session),
-    );
+    let pending: PendingOpen | undefined;
+    const answered = created.then((initial) => {
+      if (!unbound(initial)) return placed(initial);
+      const stop = new AbortController();
+      const signal = AbortSignal.any([closing, stop.signal]);
+      const read = this.#bound(computer, initial, signal);
+      if (
+        remembered !== undefined &&
+        (open.mode === "shell" || open.mode === "exec") &&
+        initial.computer === computer &&
+        initial.spec.idempotencyKey === requestID &&
+        initial.spec.endpoint?.mode === open.mode
+      ) {
+        pending = {
+          stop,
+          closing,
+          reopen: async () => {
+            const bound = await read;
+            const endpoint = bound.status.endpoint;
+            if (
+              bound.status.phase !== "ready" ||
+              bound.spec.endpoint?.mode !== open.mode ||
+              endpoint?.requestId !== requestID ||
+              endpoint.mode !== open.mode ||
+              endpoint.epoch !== connection.epoch ||
+              endpoint.placement.node !== connection.node
+            ) {
+              // The original refusal remains the answer.
+              throw new Error();
+            }
+            await this.#replacePath(
+              connection,
+              requestID,
+              open,
+              session,
+              signal,
+            );
+          },
+        };
+      }
+      return read.then(placed);
+    });
     answered.catch(() => undefined);
     // A session event for this session makes the read that tells whether it
     // failed at once, while its connection is made and its stream answered.
@@ -1335,7 +1378,7 @@ class Connector implements ComputerConnector {
     });
     created.then(
       (served) => {
-        session.served(served.id);
+        session.served(served.id, pending);
       },
       (error: unknown) => {
         session.fail(error);
@@ -1435,14 +1478,7 @@ class Connector implements ComputerConnector {
         established = true;
         if (!from.closed) this.#drop(computer, target, Promise.resolve(from));
       }
-      const path = await this.#openPath(connection);
-      if (signal.aborted) {
-        path.finish();
-        throw signal.reason;
-      }
-      connection.streams.set(path.stream, session);
-      path.send(encodeFrame({ type: "open", ...openFrame(requestID, open) }));
-      session.adopt(path);
+      await this.#replacePath(connection, requestID, open, session, signal);
     } catch (error) {
       if (dialed !== undefined && !established)
         this.#drop(computer, target, dialed);
@@ -1722,6 +1758,7 @@ class Connector implements ComputerConnector {
   async #bound(
     computer: string,
     session: ServedSession,
+    signal: AbortSignal = this.#closing.signal,
   ): Promise<ServedSession> {
     const started = Date.now();
     let current = session;
@@ -1733,7 +1770,7 @@ class Connector implements ComputerConnector {
         await pollUntil<ServedSession>(
           {
             timeoutMs: Math.max(0, until - Date.now()),
-            signal: this.#closing.signal,
+            signal,
           },
           {
             events: this.#changes.waitEvents(
@@ -1764,6 +1801,13 @@ class Connector implements ComputerConnector {
               ),
           },
         );
+        if (
+          current.id !== session.id ||
+          current.computer !== computer ||
+          current.spec.idempotencyKey !== session.spec.idempotencyKey
+        ) {
+          throw new Error("the session read answered a different request");
+        }
         return current;
       } catch (error) {
         // A wait that ran out goes on only when a read moved the session's
@@ -2457,6 +2501,25 @@ class Connector implements ComputerConnector {
   }
 
   /** Opens a stream on `connection`. */
+  async #replacePath(
+    connection: Connection,
+    requestID: string,
+    open: StreamOpen,
+    session: SessionStream,
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
+    const path = await this.#openPath(connection);
+    if (signal.aborted || connection.closed) {
+      path.finish();
+      signal.throwIfAborted();
+      throw new Error("the connection closed");
+    }
+    connection.streams.set(path.stream, session);
+    path.send(encodeFrame({ type: "open", ...openFrame(requestID, open) }));
+    session.adopt(path);
+  }
+
   async #openPath(
     connection: Connection,
   ): Promise<StreamPath & { readonly stream: number }> {
@@ -2918,7 +2981,7 @@ export interface ComputerSessionStream {
 /**
  * The error codes an endpoint answers an open with only before it asks the
  * machine the Computer runs on to start the session: a session whose stream opens with one of them
- * never started, and its request ID is used once, so it never will.
+ * has not started. Only a pending grant may take one more stream.
  * `machine_not_ready` answers only an open that asked for
  * `wait-until-ready`, once the endpoint's hold has passed.
  */
@@ -2930,7 +2993,17 @@ const UNSTARTED_CODES: ReadonlySet<string> = new Set([
   "machine_not_ready",
 ]);
 
+/** A create already answered without an endpoint. The same read that
+ * places its grant can supply one fresh stream on its original connection. */
+interface PendingOpen {
+  readonly closing: AbortSignal;
+  readonly stop: AbortController;
+  readonly reopen: () => Promise<void>;
+}
+
 class SessionStream implements ComputerSessionStream {
+  #pending: PendingOpen | undefined;
+  #refuse: (() => boolean) | undefined;
   /** The request ID the session's grant and stream name. */
   readonly requestId: string;
   /** The endpoint's frames, in order; it closes after the stream ends. */
@@ -3102,6 +3175,7 @@ class SessionStream implements ComputerSessionStream {
    * being reattached ends its output.
    */
   close(): void {
+    this.#refuse = undefined;
     this.#stopAnswerTimer();
     const resuming = this.#resuming !== undefined;
     this.#stopResume();
@@ -3209,6 +3283,8 @@ class SessionStream implements ComputerSessionStream {
    * one that ended before its first frame ends.
    */
   answered(endpoint: ComputerSessionEndpoint): void {
+    this.#pending = undefined;
+    if (this.#closed || this.#abandoned) this.#forget();
     const resend = this.#resend;
     if (resend === undefined) return;
     this.#resend = undefined;
@@ -3231,6 +3307,7 @@ class SessionStream implements ComputerSessionStream {
    * frame.
    */
   unanswered(error: unknown): void {
+    this.#pending = undefined;
     const lost = this.#resend !== undefined && this.#lost !== undefined;
     this.#resend = undefined;
     this.#kept = undefined;
@@ -3278,6 +3355,7 @@ class SessionStream implements ComputerSessionStream {
 
   /** Stops a stream being sent again; it is never sent again after. */
   #stopMove(): void {
+    this.#pending = undefined;
     this.#resend = undefined;
     this.#kept = undefined;
     const moving = this.#moving;
@@ -3668,8 +3746,10 @@ class SessionStream implements ComputerSessionStream {
   }
 
   /** @internal The session's create answered. */
-  served(id: string): void {
+  served(id: string, pending: PendingOpen | undefined): void {
     this.#id = id;
+    if (!this.#answered && !this.#closed && !this.#done)
+      this.#pending = pending;
     // A session closed before its create answered is not renewed.
     if (this.#closed) this.#forget();
     this.#abandonUnstarted();
@@ -3683,6 +3763,8 @@ class SessionStream implements ComputerSessionStream {
   #first(frame: SessionOutput): void {
     if (this.#answered) return;
     this.#answered = true;
+    this.#refuse = undefined;
+    this.#pending = undefined;
     this.#resend = undefined;
     this.#kept = undefined;
     this.#stopAnswerTimer();
@@ -3717,6 +3799,7 @@ class SessionStream implements ComputerSessionStream {
 
   /** @internal The session's create failed. */
   fail(error: unknown): void {
+    if (this.#refuse?.()) return;
     this.#stopAnswerTimer();
     this.#stopMove();
     this.#stopResume();
@@ -3724,6 +3807,49 @@ class SessionStream implements ComputerSessionStream {
     if (this.#done) return;
     this.#done = true;
     this.#controller.error(error);
+  }
+
+  /**
+   * An unbound session can outlast the first stream. Retire that stream
+   * before awaiting the grant. Only bytes written after this point may
+   * queue for the new stream, which never enters recovery a second time.
+   */
+  #recover(refusal: SessionOutput): boolean {
+    const pending = this.#pending;
+    if (
+      pending === undefined ||
+      this.#resend === undefined ||
+      this.#kept?.length !== 0 ||
+      this.#closed ||
+      this.#lost !== undefined
+    )
+      return false;
+    this.#pending = undefined;
+    this.#resend = undefined;
+    this.#moving = pending.stop;
+    this.#path.detach();
+    this.#release();
+    this.#reader = new FrameReader(false);
+    if (this.#answerTimer !== undefined) clearTimeout(this.#answerTimer);
+    // Until the replacement answers, the endpoint's refusal is the only
+    // answer. Deliver it through the ordinary first-frame cancellation.
+    this.#refuse = () => {
+      if (pending.closing.aborted) return false;
+      this.#stopMove();
+      this.#first(refusal);
+      this.#deliver(refusal);
+      this.#release();
+      this.#done = true;
+      this.#controller.close();
+      return true;
+    };
+    this.#answerTimer = setTimeout(() => {
+      this.fail(refusal);
+    }, 20_000);
+    pending.reopen().catch((error: unknown) => {
+      if (!pending.stop.signal.aborted) this.fail(error);
+    });
+    return true;
   }
 
   /**
@@ -3744,6 +3870,12 @@ class SessionStream implements ComputerSessionStream {
           if (!this.#answerResume(frame)) return;
           continue;
         }
+        if (
+          frame.type === "error" &&
+          frame.code === "not_granted" &&
+          this.#recover(frame)
+        )
+          return;
         this.#first(frame);
         this.#deliver(frame);
       }
@@ -3795,6 +3927,7 @@ class SessionStream implements ComputerSessionStream {
    * input a session without a terminal was sent may not have arrived.
    */
   #end(broken: boolean, inputLost = false): void {
+    if (this.#refuse?.()) return;
     this.#stopAnswerTimer();
     this.#answerWith(undefined);
     this.#released = true;
