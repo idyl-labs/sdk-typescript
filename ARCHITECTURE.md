@@ -303,14 +303,17 @@ knows nothing of sessions: a stream is a byte pipe the page frames.
 `ready` starts the Worker, obtains the certificate and the trust, and
 docks. While sessions are active, the connector requests a certificate
 halfway to expiry and uses the same key to identify the dock it replaces.
-Further sessions use the successor. A replaced dock stays open for its
-streams on edges that support succession. The session's own permission
-and the connection must still hold. If certification fails, the connector
-retries in the background. Near expiry it can name a successor using the
-same certificate. That dock admits sessions until the certificate expires.
-After expiry, admission requires a fresh certificate. An idle connector
-keeps its dock until expiry. A session that uses the dock resumes renewal
-in the background.
+Further sessions use the successor. A replaced dock stays open while it
+carries streams and closes after its last one ends; if the edge ends it
+first, its sessions are reattached as on any lost dock. The session's own
+permission and the connection must still hold. If certification fails,
+the connector retries in the background, after a pause that doubles from
+100 ms to at most five minutes, drawn from the upper half of its bound and
+never shorter than the platform asks. Near expiry it can name a successor
+using the same certificate. That dock admits sessions until the
+certificate expires. After expiry, admission requires a fresh certificate.
+An idle connector keeps its dock until expiry. A session that uses the
+dock resumes renewal in the background.
 
 `open` sends the session's create and its
 stream at the same time, named by one request ID that is also the

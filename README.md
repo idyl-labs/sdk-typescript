@@ -151,9 +151,9 @@ in the program's own thread, as `connectInThisThread` from
 `@idyl-sh/sdk/computer-connection` does. The terminal keeps that connection,
 and with it the program, running until the shell exits or the terminal is
 closed. To share a connector among sessions, build it from
-`connectInThisThread` and close it when you finish. On a network that
-supports connection succession, a terminal can continue across certificate
-renewals while its session remains authorized and its connection holds.
+`connectInThisThread` and close it when you finish. A terminal continues
+across certificate renewals: it keeps its stream while its session remains
+authorized and its connection holds, and reattaches if its dock ends.
 
 ```js
 import { connectInThisThread } from "@idyl-sh/sdk/computer-connection";

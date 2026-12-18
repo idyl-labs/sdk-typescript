@@ -529,6 +529,15 @@ const REATTACH_PAUSE_MS = 100;
 const REATTACH_PAUSE_MAX_MS = 2_000;
 const REATTACH_ASKED_MAX_MS = 30_000;
 /**
+ * The longest bound of the pause between attempts to renew a client
+ * certificate, in milliseconds. A renewal that fails waits from
+ * {@link REATTACH_PAUSE_MS}, doubled after each failure up to this bound,
+ * drawn from the upper half of its bound, and at least as long as the
+ * platform asks; the final opening before the certificate ends keeps its
+ * own time.
+ */
+const RENEW_PAUSE_MAX_MS = 300_000;
+/**
  * How long one reattach's grant is tried before another is created, in
  * milliseconds, so a Computer placed anew is found while an endpoint that
  * cannot be reached costs no create per attempt.
@@ -1298,8 +1307,11 @@ class Connector implements ComputerConnector {
               endpoint.epoch !== connection.epoch ||
               endpoint.placement.node !== connection.node
             ) {
-              // The original refusal remains the answer.
-              throw new Error();
+              // The original refusal remains the answer while the
+              // connector is open; a closed connector reads this error.
+              throw new Error(
+                "the pending session is not ready on this connection",
+              );
             }
             await this.#replacePath(
               connection,
@@ -2014,14 +2026,10 @@ class Connector implements ComputerConnector {
             : new Error("client certificate renewal failed", { cause: error });
         const when = Math.max(
           this.#notBeforeMs,
-          Date.now() + reattachPause(pause, error),
+          Date.now() + reattachPause(pause, error, Infinity),
         );
         if (when < boundary)
-          this.#schedule(
-            state,
-            when,
-            Math.min(pause * 2, REATTACH_PAUSE_MAX_MS),
-          );
+          this.#schedule(state, when, Math.min(pause * 2, RENEW_PAUSE_MAX_MS));
       },
     );
   }
@@ -2923,14 +2931,18 @@ function reattachFinal(error: unknown): boolean {
 }
 
 /**
- * The pause before the next attempt to reattach, in milliseconds: drawn
- * from the upper half of `bound`, and raised to the pause the platform
- * asked for with `error`, at most {@link REATTACH_ASKED_MAX_MS}.
+ * The pause before the next attempt, in milliseconds: drawn from the upper
+ * half of `bound`, and raised to the pause the platform asked for with
+ * `error`, at most `askedMax`.
  */
-function reattachPause(bound: number, error: unknown): number {
+function reattachPause(
+  bound: number,
+  error: unknown,
+  askedMax = REATTACH_ASKED_MAX_MS,
+): number {
   const drawn = bound / 2 + Math.random() * (bound / 2);
   const asked = error instanceof ApiError ? (error.retryAfterMs ?? 0) : 0;
-  return asked > drawn ? Math.min(asked, REATTACH_ASKED_MAX_MS) : drawn;
+  return asked > drawn ? Math.min(asked, askedMax) : drawn;
 }
 
 class CreateFailure extends Error {

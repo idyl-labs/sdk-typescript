@@ -906,6 +906,52 @@ describe("client dock succession", () => {
     }
   });
 
+  // Contract: while the issuer fails, the pause between renewals doubles
+  // from 100 ms to at most five minutes, each drawn from the upper half of
+  // its bound, and a pause the platform asks for is kept in full; the final
+  // opening on the held certificate still happens 30 s before it ends.
+  for (const [name, failure, expected] of [
+    // At half-life, twelve more while the bound doubles to 204.8 s, then
+    // one every 150 s until the final opening.
+    ["fails", new Error("unavailable"), 23],
+    [
+      "asks for ten minutes",
+      new ApiError({ status: 503, message: "", retryAfterMs: 600_000 }),
+      3,
+    ],
+  ] as const) {
+    it("paces renewals while the issuer " + name, async () => {
+      timers();
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      let attempts = 0;
+      const { worker, connector } = await harness({
+        certifying: () => {
+          if (++attempts > 1) throw failure;
+        },
+      });
+      try {
+        const shell = await connector.open(COMPUTER, {
+          mode: "shell",
+          ...TERMINAL,
+        });
+        await first(shell.output, 1);
+        await vi.advanceTimersByTimeAsync(2 * half - 30_001);
+        expect(attempts - 1).toBe(expected);
+        expect(openings(worker)).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await settle(() => openings(worker).length === 2, 500);
+        expect(openings(worker)[1]?.predecessor).toBe(1);
+        expect(attempts - 1).toBe(expected);
+        shell.close();
+      } finally {
+        random.mockRestore();
+        connector.close();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    });
+  }
+
   it("keeps the stream when certification fails and admits work again after recovery", async () => {
     timers();
     const failure = new Error("certificate unavailable");
@@ -1832,6 +1878,33 @@ describe("a refusal while the grant is pending", () => {
       },
     );
   }
+
+  // Contract: a connector closed while a pending session's grant is read
+  // ends that session's output with an error that says it did not open.
+  it("names the unready grant when the connector closes during recovery", async () => {
+    let ready = false;
+    let close = (): void => undefined;
+    const { h, session } = await speculative((s) => {
+      if (!ready) return unbound(s);
+      close();
+      return { ...s, status: { ...s.status, phase: "attached" } };
+    });
+    close = () => {
+      h.connector.close();
+    };
+    try {
+      const result = expect(first(session.output, 1)).rejects.toThrow(
+        "the pending session is not ready on this connection",
+      );
+      await vi.advanceTimersByTimeAsync(2100);
+      ready = true;
+      await vi.advanceTimersByTimeAsync(1000);
+      await result;
+    } finally {
+      session.close();
+      h.connector.close();
+    }
+  });
 
   it("never replays input sent before the refusal", async () => {
     const { h, session, cancels } = await speculative(unbound);
