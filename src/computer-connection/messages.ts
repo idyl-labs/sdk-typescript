@@ -15,6 +15,8 @@ export type PageToWorker =
   | {
       readonly type: "dock";
       readonly ref: number;
+      /** The Worker's handle for the dock this attempt replaces. */
+      readonly predecessor?: number;
       readonly url: string;
       readonly serverName: string;
       readonly edgeId: string;

@@ -25,7 +25,7 @@ The package keeps these properties:
 - **No runtime dependencies.** Every capability is either a web standard or
   code in this repository, so installing the package installs nothing else.
 - **Small.** The whole package, every product on the client included, fits
-  in 80 kB minified and compressed. The budget is checked on every change.
+  in 81 kB minified and compressed. The budget is checked on every change.
 - **Explicit configuration.** The package reads no file and no
   environment variable of its own, holds no default credential and
   discovers no private endpoint. What a client does follows from the
@@ -285,10 +285,10 @@ rollback is never accepted because the floor was out of reach. The floor is chec
 the client certificate is still being requested, and before the dock.
 
 The Worker, `src/computer-connection/worker.ts`, generates the client
-certificate's key and never exports it, docks at the edge over one
-WebSocket, and runs the compiled connection, `wasm/`: one TLS 1.3
-connection per Computer, verified against the trust's endpoint roots, each
-session a yamux stream of its own. A Computer endpoint's certificate must
+certificate's key and never exports it. Each dock uses one WebSocket.
+The compiled connection in `wasm/` verifies each Computer's TLS 1.3
+connection against the trust's endpoint roots. Each session has its own
+yamux stream. A Computer endpoint's certificate must
 name an Activation epoch at least the one the client knows, so a session
 never reaches an earlier Activation. A System Console rides a connection
 of its own, to the Activation's System Console endpoint, on the host that
@@ -300,9 +300,24 @@ more path segment, `console`. Each connection accepts only its own
 endpoint's form, so neither endpoint stands in for the other. The Worker
 knows nothing of sessions: a stream is a byte pipe the page frames.
 
-`ready` does everything a session needs before it: it starts the Worker,
-obtains the certificate and the trust, and docks, so opening a session
-does only that session's work. `open` sends the session's create and its
+`ready` starts the Worker, obtains the certificate and the trust, and
+docks. While sessions are active, the connector requests a certificate
+halfway to expiry and uses the same key to identify the dock it replaces.
+Further sessions use the successor. A replaced dock stays open while it
+carries streams and closes after its last one ends; if the edge ends it
+first, its sessions are reattached as on any lost dock. The session's own
+permission and the connection must still hold. If certification fails,
+the connector retries in the background, after a pause that doubles from
+100 ms to at most five minutes, drawn from the upper half of its bound and
+never shorter than the platform asks. Near expiry it can name a successor
+using the same certificate. That dock admits sessions until the
+certificate expires. After expiry, admission requires a fresh certificate:
+a session starts one renewal at once instead of waiting for the next
+paced attempt, and sessions opened together share that one request. An
+idle connector keeps its dock until expiry. A session that uses the dock
+resumes renewal in the background.
+
+`open` sends the session's create and its
 stream at the same time, named by one request ID that is also the
 create's idempotency key, so nothing waits for the create unless the
 Computer's place is not yet known. The client connects where it last saw

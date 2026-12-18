@@ -35,6 +35,7 @@ import {
   type ComputerSession as ServedSession,
   type CreateComputerSessionRequest,
 } from "../src/api/computer-session.js";
+import type { ComputerWatchId, NamespaceId } from "../src/resource/uuid-id.js";
 import { encodeBase64 } from "../src/resource/base64.js";
 import { FrameError } from "../src/computer-connection/frames.js";
 import {
@@ -78,11 +79,14 @@ async function settle(done: () => boolean, realMs = 15_000): Promise<void> {
   }
 }
 const COMPUTER = "01954e20-7540-7ec4-93ec-14f783e6ab04";
+const OTHER = "01954e20-7540-7ec4-93ec-14f783e6ab05";
+const EVENT_NAMESPACE = "01954e20-7540-7ec4-93ec-14f783e6ab10" as NamespaceId;
 const NODE = "ERERERERERERERERERERERERERERERERERERERERERE";
 
 async function signedTrust(
   version = 1,
   zone = "zone-a",
+  events = false,
 ): Promise<{
   key: TrustKey;
   response: SessionTrustResponse;
@@ -101,10 +105,18 @@ async function signedTrust(
       zone,
       version,
       issuedAt: new Date(Date.now() - 60_000).toISOString(),
-      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      expiresAt: new Date(Date.now() + 2 * 86_400_000).toISOString(),
       pod: {
         generations: [{ certificateDer: encodeBase64(Uint8Array.of(1)) }],
       },
+      ...(events
+        ? {
+            computerEvents: {
+              serverId: "spiffe://zone-a.zone.example.test/service/computer",
+              serverRoots: `-----BEGIN CERTIFICATE-----\n${encodeBase64(Uint8Array.of(2))}\n-----END CERTIFICATE-----`,
+            },
+          }
+        : {}),
       dataFabric: {
         endpoint: "data.zone-a.zone.example.test:443",
         serverId: "spiffe://zone-a.zone.example.test/fabric/data",
@@ -210,7 +222,42 @@ class FakeWorker implements WorkerPort {
   #last: { dock: number; computer: number; stream: number } | undefined;
   #handle = 1;
   #dock = 0;
+  events = false;
+  #eventDock = 0;
+  change(): void {
+    this.#emit({
+      type: "service-data",
+      dock: this.#eventDock,
+      service: 1,
+      bytes: frame({
+        type: "event",
+        namespaceId: EVENT_NAMESPACE,
+        part: "reread",
+      }),
+    });
+  }
+  endEvents(): void {
+    this.#emit({
+      type: "service-ended",
+      dock: this.#eventDock,
+      service: 1,
+      reason: "closed",
+    });
+  }
   readonly #ended = new Set<number>();
+
+  readonly openedStreams: { dock: number; computer: number; stream: number }[] =
+    [];
+
+  endSessionStream(dock: number, index: number): void {
+    const path = this.openedStreams.filter((s) => s.dock === dock)[index];
+    if (path === undefined) throw new Error("no such stream");
+    this.#emit({ type: "stream-ended", ...path, broken: false });
+  }
+  loseDock(dock: number): void {
+    this.#ended.add(dock);
+    this.#emit({ type: "dock-ended", dock, reason: "connection closed" });
+  }
 
   /** Sends `json` as one frame on the last stream opened. */
   deliver(json: unknown): void {
@@ -342,9 +389,26 @@ class FakeWorker implements WorkerPort {
       case "dock": {
         const dock = ++this.#dock;
         reply(dock);
-        this.#emit({ type: "docked", dock, serviceLaneProfile: "" });
+        this.#emit({
+          type: "docked",
+          dock,
+          serviceLaneProfile: this.events ? "client-service-lanes/1" : "",
+        });
         return;
       }
+      case "close-dock":
+        reply();
+        this.loseDock(m.dock);
+        return;
+      case "open-service":
+        this.#eventDock = m.dock;
+        reply(1);
+        return;
+      case "service-write":
+        reply();
+        this.change();
+        return;
+      case "open-service-lane":
       case "open-lane": {
         const lane = this.#handle++;
         this.lanes.push(lane);
@@ -420,6 +484,7 @@ class FakeWorker implements WorkerPort {
         }
         const stream = this.#handle++;
         this.streamsOn.set(stream, m.computer);
+        this.openedStreams.push({ dock: m.dock, computer: m.computer, stream });
         reply(stream);
         return;
       }
@@ -548,6 +613,7 @@ async function harness(
     answer?: (session: ServedSession) => ServedSession;
     known?: { epoch: number; sequence: number };
     failTrustOnce?: boolean;
+    certifying?: () => void;
     refuseCreate?: Error;
     /** Refuses only the nth create, counted from 1, with this error. */
     refuseCreateAt?: { readonly n: number; readonly error: Error };
@@ -560,6 +626,7 @@ async function harness(
     /** Records each cancel as [computer, session]. */
     cancels?: string[][];
     client?: "sdk" | "console" | "cli";
+    events?: boolean;
     trustVersion?: number;
     trustZone?: string;
     scope?: string;
@@ -570,10 +637,15 @@ async function harness(
     reads?: readonly ReadAnswer[];
   } = {},
 ): Promise<Harness> {
-  const trust = await signedTrust(options.trustVersion, options.trustZone);
+  const trust = await signedTrust(
+    options.trustVersion,
+    options.trustZone,
+    options.events,
+  );
   const pinned =
     options.pinAnotherKey === true ? (await signedTrust()).key : trust.key;
   const worker = new FakeWorker();
+  worker.events = options.events ?? false;
   const h: Harness = {
     connector: undefined as unknown as ComputerConnector,
     worker,
@@ -584,6 +656,7 @@ async function harness(
   const api: ConnectorApi = {
     certify: async (request) => {
       await options.certificateGate;
+      options.certifying?.();
       expect(request).toEqual(Uint8Array.of(9, 9));
       return {
         chain: [Uint8Array.of(5)],
@@ -640,7 +713,17 @@ async function harness(
       options.cancels?.push([computer, session]);
       return Promise.resolve();
     },
-    createWatch: () => Promise.reject(new Error("the test creates no watch")),
+    createWatch: () =>
+      options.events === true
+        ? Promise.resolve({
+            id: "01954e20-7540-7ec4-93ec-14f783e6ab71" as ComputerWatchId,
+            namespaceId: EVENT_NAMESPACE,
+            namespace: "default",
+            subnet: "550000000002",
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+            ticket: "ticket-1",
+          })
+        : Promise.reject(new Error("the test creates no watch")),
   };
   const known = options.known;
   const build = options.build ?? computerConnector;
@@ -704,6 +787,550 @@ async function first(
   reader.releaseLock();
   return out;
 }
+
+describe("client dock succession", () => {
+  const half = 1_800_000;
+  const timers = () =>
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
+    });
+  const openings = (worker: FakeWorker) =>
+    worker.requests.filter((r) => r.type === "dock");
+  const paths = (worker: FakeWorker) =>
+    worker.requests.filter((r) => r.type === "open-stream").map((r) => r.dock);
+  const closed = (worker: FakeWorker) =>
+    worker.requests.filter((r) => r.type === "close-dock").map((r) => r.dock);
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function advance(worker: FakeWorker, count: number) {
+    await vi.advanceTimersByTimeAsync(half);
+    await settle(() => openings(worker).length >= count, 500);
+    expect(openings(worker)).toHaveLength(count);
+  }
+
+  it("keeps a terminal and piped input across three certificate lives", async () => {
+    timers();
+    const { worker, connector, creates } = await harness();
+    try {
+      const terminal = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      const pipe = await connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["cat"],
+      });
+      pipe.write(enc.encode("in"));
+      expect(await first(pipe.output, 2)).toMatchObject([
+        { type: "opened" },
+        { type: "stdout", data: enc.encode("in") },
+      ]);
+      expect(await first(terminal.output, 1)).toMatchObject([
+        { type: "opened" },
+      ]);
+      await advance(worker, 2);
+      const next = await connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      expect(paths(worker)).toEqual([1, 1, 2]);
+      next.close();
+      worker.endStream();
+      for (let n = 3; n <= 7; n++) await advance(worker, n);
+      expect(closed(worker)).not.toContain(1);
+      expect(closed(worker)).toEqual(expect.arrayContaining([2, 3, 4, 5]));
+      for (const s of [terminal, pipe]) {
+        s.write(enc.encode("tail"));
+        expect(await first(s.output, 1)).toEqual([
+          { type: "stdout", data: enc.encode("tail") },
+        ]);
+      }
+      expect(creates).toHaveLength(3);
+      expect(paths(worker)).toEqual([1, 1, 2]);
+      terminal.close();
+      worker.endSessionStream(1, 0);
+      expect(closed(worker)).not.toContain(1);
+      pipe.close();
+      worker.endSessionStream(1, 1);
+      expect(closed(worker)).toContain(1);
+      expect(worker.deadDock).toBe(0);
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it("retries one failed renewal before the final opening", async () => {
+    timers();
+    let attempts = 0;
+    const { worker, connector } = await harness({
+      certifying: () => {
+        if (++attempts === 2) throw new Error("temporarily unavailable");
+      },
+    });
+    try {
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(shell.output, 1);
+      await vi.advanceTimersByTimeAsync(2 * half - 31_000);
+      await settle(() => openings(worker).length === 2, 500);
+      expect(attempts).toBe(3);
+      expect(openings(worker).map((r) => r.predecessor)).toEqual([
+        undefined,
+        1,
+      ]);
+      await vi.advanceTimersByTimeAsync(2_000);
+      const next = await connector.open(OTHER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      expect(paths(worker)).toEqual([1, 2]);
+      next.close();
+      shell.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  // Contract: while the issuer fails, the pause between renewals doubles
+  // from 100 ms to at most five minutes, each drawn from the upper half of
+  // its bound, and a pause the platform asks for is kept in full; the final
+  // opening on the held certificate still happens 30 s before it ends.
+  for (const [name, failure, expected] of [
+    // At half-life, twelve more while the bound doubles to 204.8 s, then
+    // one every 150 s until the final opening.
+    ["fails", new Error("unavailable"), 23],
+    [
+      "asks for ten minutes",
+      new ApiError({ status: 503, message: "", retryAfterMs: 600_000 }),
+      3,
+    ],
+  ] as const) {
+    it("paces renewals while the issuer " + name, async () => {
+      timers();
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      let attempts = 0;
+      const { worker, connector } = await harness({
+        certifying: () => {
+          if (++attempts > 1) throw failure;
+        },
+      });
+      try {
+        const shell = await connector.open(COMPUTER, {
+          mode: "shell",
+          ...TERMINAL,
+        });
+        await first(shell.output, 1);
+        await vi.advanceTimersByTimeAsync(2 * half - 30_001);
+        expect(attempts - 1).toBe(expected);
+        expect(openings(worker)).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await settle(() => openings(worker).length === 2, 500);
+        expect(openings(worker)[1]?.predecessor).toBe(1);
+        expect(attempts - 1).toBe(expected);
+        shell.close();
+      } finally {
+        random.mockRestore();
+        connector.close();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    });
+  }
+
+  // Contract: once the certificate has ended after failed renewals, an open
+  // starts one renewal at once instead of waiting for the paced attempt,
+  // and opens started together share that one certificate request.
+  for (const count of [1, 2]) {
+    it(`renews at once for ${count === 1 ? "one open" : "two opens"} after the certificate ends`, async () => {
+      timers();
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      let attempts = 0;
+      let available = true;
+      const { worker, connector } = await harness({
+        certifying: () => {
+          attempts++;
+          if (!available) throw new Error("unavailable");
+        },
+      });
+      try {
+        const shell = await connector.open(COMPUTER, {
+          mode: "shell",
+          ...TERMINAL,
+        });
+        await first(shell.output, 1);
+        available = false;
+        // The paced attempt after 2 * half + 12.75 s waits 12.8 s more.
+        await vi.advanceTimersByTimeAsync(2 * half + 13_000);
+        await settle(() => openings(worker).length === 2, 500);
+        available = true;
+        await vi.advanceTimersByTimeAsync(1_000);
+        const before = attempts;
+        const at = Date.now();
+        const opened = await Promise.all(
+          Array.from({ length: count }, () =>
+            connector.open(OTHER, { mode: "exec", command: ["true"] }),
+          ),
+        );
+        expect(Date.now()).toBe(at);
+        expect(attempts).toBe(before + 1);
+        expect(openings(worker)).toHaveLength(3);
+        expect(openings(worker)[2]?.predecessor).toBe(2);
+        expect(paths(worker).slice(-count)).toEqual(Array(count).fill(3));
+        for (const s of opened) s.close();
+        shell.close();
+      } finally {
+        random.mockRestore();
+        connector.close();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    });
+  }
+
+  it("keeps the stream when certification fails and admits work again after recovery", async () => {
+    timers();
+    const failure = new Error("certificate unavailable");
+    let issued = 0;
+    let available = true;
+    const { worker, connector, creates } = await harness({
+      certifying: () => {
+        if (!available) throw failure;
+        issued++;
+      },
+    });
+    try {
+      const pipe = await connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["cat"],
+      });
+      pipe.write(enc.encode("a"));
+      await first(pipe.output, 2);
+      available = false;
+      await vi.advanceTimersByTimeAsync(2 * half - 1);
+      await settle(() => openings(worker).length === 2, 500);
+      expect(openings(worker)).toHaveLength(2);
+      expect(issued).toBe(1);
+      // The certificate admits work through its final millisecond.
+      const admitted = await connector.open(OTHER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      expect(paths(worker)).toEqual([1, 2]);
+      admitted.close();
+      worker.endSessionStream(2, 0);
+      expect(creates).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      worker.loseDock(2);
+      pipe.write(enc.encode("b"));
+      expect(await first(pipe.output, 1)).toEqual([
+        { type: "stdout", data: enc.encode("b") },
+      ]);
+      await expect(
+        connector.open(COMPUTER, { mode: "exec", command: ["true"] }),
+      ).rejects.toBe(failure);
+      expect(creates).toHaveLength(2);
+      available = true;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await settle(() => openings(worker).length === 3, 500);
+      const next = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      expect(paths(worker)).toEqual([1, 2, 3]);
+      next.close();
+      pipe.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it("reattaches a terminal and reports lost piped input when the edge closes its predecessor", async () => {
+    timers();
+    const { worker, connector } = await harness();
+    try {
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(shell.output, 1);
+      const pipe = await connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["cat"],
+      });
+      pipe.write(enc.encode("in"));
+      await first(pipe.output, 2);
+      await advance(worker, 2);
+      await advance(worker, 3);
+      const answer = {
+        frame: {
+          type: "opened",
+          session: "01954e20-7540-7ec4-93ec-14f783e6ab20",
+        },
+      };
+      worker.answers.push(answer, answer);
+      worker.loseDock(1);
+      expect(await first(pipe.output, 1)).toEqual([
+        { type: "broken", inputLost: true },
+      ]);
+      await settle(() => paths(worker).length >= 4, 500);
+      expect(paths(worker)).toEqual([1, 1, 3, 3]);
+      shell.write(enc.encode("ok"));
+      expect(await first(shell.output, 1)).toEqual([
+        { type: "stdout", data: enc.encode("ok") },
+      ]);
+      shell.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it("keeps only the carrying dock and its current successor over a day", async () => {
+    timers();
+    const { worker, connector } = await harness();
+    try {
+      const s = await connector.open(COMPUTER, { mode: "shell", ...TERMINAL });
+      await first(s.output, 1);
+      for (let n = 2; n <= 49; n++) await advance(worker, n);
+      expect(openings(worker)).toHaveLength(49);
+      expect(new Set(closed(worker)).size).toBe(47);
+      expect(closed(worker)).not.toContain(1);
+      s.write(enc.encode("day"));
+      expect(await first(s.output, 1)).toEqual([
+        { type: "stdout", data: enc.encode("day") },
+      ]);
+      s.close();
+      worker.endStream();
+      expect(closed(worker)).toContain(1);
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(new Set(closed(worker)).size).toBe(49);
+    }
+  });
+
+  it("does not wait for certification when opening on the current dock after the hour", async () => {
+    timers();
+    let allowed = true;
+    const { worker, connector } = await harness({
+      certifying: () => {
+        if (!allowed) throw new Error("unexpected certificate request");
+      },
+    });
+    try {
+      const firstSession = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(firstSession.output, 1);
+      await advance(worker, 2);
+      await advance(worker, 3);
+      allowed = false;
+      const start = Date.now();
+      const next = await connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      expect(Date.now() - start).toBe(0);
+      expect(paths(worker)).toEqual([1, 3]);
+      expect(openings(worker)).toHaveLength(3);
+      firstSession.close();
+      next.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it("does not reattach a live terminal after an explicit close", async () => {
+    timers();
+    const { worker, connector, creates } = await harness();
+    worker.answerOpen = {
+      type: "opened",
+      session: "01954e20-7540-7ec4-93ec-14f783e6ab20",
+    };
+    const s = await connector.open(COMPUTER, { mode: "shell", ...TERMINAL });
+    await first(s.output, 1);
+    await advance(worker, 2);
+    connector.close();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(openings(worker)).toHaveLength(2);
+    expect(creates).toHaveLength(1);
+    expect(await first(s.output, 1)).toEqual([{ type: "broken" }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps an observed event stream while sessions are idle", async () => {
+    timers();
+    const { worker, connector } = await harness({ events: true });
+    let changes = 0;
+    const stop = connector.listen({ onChange: () => changes++ });
+    try {
+      await connector.ready();
+      await settle(() => connector.listening === "listening", 500);
+      await vi.advanceTimersByTimeAsync(half);
+      expect(openings(worker)).toHaveLength(1);
+      expect(closed(worker)).toEqual([]);
+      worker.change();
+      expect(changes).toBe(2);
+      const stream = await connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      expect(paths(worker)).toEqual([1]);
+      await vi.advanceTimersByTimeAsync(1);
+      await settle(() => openings(worker).length === 2, 500);
+      worker.change();
+      expect(changes).toBe(3);
+      worker.endEvents();
+      expect(closed(worker)).toEqual([]);
+      stream.close();
+      worker.endSessionStream(1, 0);
+      await settle(() => closed(worker).includes(1), 500);
+      expect(closed(worker)).toEqual([1]);
+    } finally {
+      stop();
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it("keeps the last opening armed when a retry falls silent", async () => {
+    timers();
+    let attempts = 0;
+    const options = {
+      certificateGate: Promise.resolve(),
+      certifying: () => {
+        if (++attempts === 2) {
+          options.certificateGate = new Promise<void>(() => undefined);
+          throw new Error("issue failed");
+        }
+      },
+    };
+    const { worker, connector } = await harness(options);
+    try {
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(shell.output, 1);
+      await vi.advanceTimersByTimeAsync(2 * half - 30_001);
+      expect(openings(worker)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await settle(() => openings(worker).length === 2, 500);
+      expect(openings(worker)[1]?.predecessor).toBe(1);
+      expect(attempts).toBe(2);
+      shell.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it("ends the recovery attempt even when the issuer falls silent", async () => {
+    timers();
+    const options = { certificateGate: Promise.resolve() };
+    const { worker, connector } = await harness(options);
+    try {
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(shell.output, 1);
+      options.certificateGate = new Promise<void>(() => undefined);
+      await vi.advanceTimersByTimeAsync(2 * half - 1);
+      await settle(() => openings(worker).length === 2, 500);
+      await vi.advanceTimersByTimeAsync(180_001);
+      options.certificateGate = Promise.resolve();
+      const next = await connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      expect(paths(worker)).toEqual([1, 3]);
+      shell.close();
+      next.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it("uses the idle dock immediately and resumes upkeep in the background", async () => {
+    timers();
+    let attempts = 0;
+    const { worker, connector } = await harness({
+      certifying: () => {
+        attempts++;
+      },
+    });
+    try {
+      await connector.ready();
+      await vi.advanceTimersByTimeAsync(half + 60_000);
+      expect(closed(worker)).toEqual([]);
+      const session = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      expect(paths(worker)).toEqual([1]);
+      expect(attempts).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await settle(() => openings(worker).length === 2, 500);
+      expect(attempts).toBe(2);
+      expect(openings(worker)[1]?.predecessor).toBe(1);
+      session.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it("leaves an unused page idle until its next open", async () => {
+    timers();
+    const { worker, connector } = await harness();
+    try {
+      await connector.ready();
+      await vi.advanceTimersByTimeAsync(2 * half - 1);
+      expect(closed(worker)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(half + 1);
+      expect(closed(worker)).toEqual([1]);
+      expect(openings(worker)).toHaveLength(1);
+      const s = await connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      expect(paths(worker)).toEqual([2]);
+      s.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+});
 
 describe("computer connector", () => {
   // Contract: ready docks with the certificate issued for the Worker's
@@ -1302,6 +1929,33 @@ describe("a refusal while the grant is pending", () => {
     );
   }
 
+  // Contract: a connector closed while a pending session's grant is read
+  // ends that session's output with an error that says it did not open.
+  it("names the unready grant when the connector closes during recovery", async () => {
+    let ready = false;
+    let close = (): void => undefined;
+    const { h, session } = await speculative((s) => {
+      if (!ready) return unbound(s);
+      close();
+      return { ...s, status: { ...s.status, phase: "attached" } };
+    });
+    close = () => {
+      h.connector.close();
+    };
+    try {
+      const result = expect(first(session.output, 1)).rejects.toThrow(
+        "the pending session is not ready on this connection",
+      );
+      await vi.advanceTimersByTimeAsync(2100);
+      ready = true;
+      await vi.advanceTimersByTimeAsync(1000);
+      await result;
+    } finally {
+      session.close();
+      h.connector.close();
+    }
+  });
+
   it("never replays input sent before the refusal", async () => {
     const { h, session, cancels } = await speculative(unbound);
     try {
@@ -1719,8 +2373,6 @@ describe("a pending answer without its endpoint", () => {
 });
 
 describe("a lane being replaced", () => {
-  const OTHER = "01954e20-7540-7ec4-93ec-14f783e6ab05";
-
   /** The worker's requests of `type`. */
   function requests(h: Harness, type: PageToWorker["type"]): PageToWorker[] {
     return h.worker.requests.filter((r) => r.type === type);
@@ -2967,8 +3619,8 @@ describe("a stream sent to an Activation the create moved past", () => {
   // rejects with the signal's reason and sends nothing again once the
   // answer arrives; no timer is left.
   it("stops on cancellation while it waits for the create's answer", async () => {
-    const h = await heldConnection(nextActivation);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const h = await heldConnection(nextActivation);
     const controller = new AbortController();
     const reason = new Error("stop");
     const running = refusal(
@@ -3003,8 +3655,8 @@ describe("a stream sent to an Activation the create moved past", () => {
   // holds; no timer is left.
   it("stops on cancellation while it connects to the later Activation", async () => {
     const cancels: string[][] = [];
-    const h = await heldConnection(nextActivation, { cancels });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const h = await heldConnection(nextActivation, { cancels });
     const controller = new AbortController();
     const reason = new Error("stop");
     const running = refusal(
