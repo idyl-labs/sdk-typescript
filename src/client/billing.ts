@@ -359,6 +359,8 @@ export interface AccountBillingStatus {
    * trial was free when the Account's trial was decided: IDYL releases a set
    * number of trials each day, evenly through the day, and
    * {@link Billing.startTrial} starts the trial once one is free.
+   * `trial_proof_required` means the owner can connect a GitHub account
+   * to request a preview, subject to availability.
    */
   readonly allowanceWithheld?: BillingAllowanceWithheld;
   /**
@@ -367,6 +369,8 @@ export interface AccountBillingStatus {
    * usage balance.
    */
   readonly usedMicros: number;
+  /** The most recent usage reset in this period, omitted if there was none. */
+  readonly usageResetAt?: string;
   /**
    * The extra usage bought and unused. It never expires and is used only
    * once the allowance is used up.
@@ -1061,6 +1065,7 @@ async function billingOf(
         ? { allowanceWithheld: withheld }
         : {}),
       usedMicros: micros(status["usedMicros"]),
+      ...optionalText(status, "usageResetAt"),
       extraBalanceMicros: micros(status["extraBalanceMicros"]),
       extraBoughtMicros: micros(status["extraBoughtMicros"]),
       standing: text(status["standing"]),

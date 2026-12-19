@@ -339,6 +339,8 @@ export function validateBillingRenewalState(state: BillingRenewalState): void {
  *   then it may use a paid plan. On the sign-up offer it says no trial is
  *   free when the offer is read, and an Account created at that time starts
  *   with its trial withheld for this reason.
+ * - `trial_proof_required` means the owner can connect a GitHub account to
+ *   request a preview, subject to availability.
  *
  * The union is open: a token the platform reports that this SDK does not
  * know is carried as a string.
@@ -347,6 +349,7 @@ export type BillingAllowanceWithheld =
   | "trial_one_per_person"
   | "trials_closed"
   | "trial_limit"
+  | "trial_proof_required"
   | (string & Record<never, never>);
 
 /**
@@ -360,6 +363,7 @@ export function validateBillingAllowanceWithheld(
     case "trial_one_per_person":
     case "trials_closed":
     case "trial_limit":
+    case "trial_proof_required":
       return;
     case "":
       throw new TypeError("billing allowance withheld reason is required");
@@ -1109,6 +1113,8 @@ export interface AccountBillingStatus {
    * usage balance. Always written.
    */
   readonly usedMicros: Integer;
+  /** The most recent usage reset in this period, omitted if there was none. */
+  readonly usageResetAt?: string;
   /**
    * The extra usage bought and not yet used. It never expires and is used
    * only once the allowance is used up. Always written.
@@ -1240,6 +1246,7 @@ export const accountBillingStatusShape: Shape<AccountBillingStatus> =
     allowanceMicros: always(microsShape),
     allowanceWithheld: omitEmpty(string<BillingAllowanceWithheld>()),
     usedMicros: always(microsShape),
+    usageResetAt: pointer(timestampShape),
     extraBalanceMicros: always(microsShape),
     extraBoughtMicros: always(microsShape),
     standing: always(string<BillingStanding>()),

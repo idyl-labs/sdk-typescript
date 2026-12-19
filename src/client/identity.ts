@@ -168,11 +168,12 @@ export interface SignUpOffer {
   /** Whether the Account would start on a free trial. */
   readonly trial: boolean;
   /**
-   * Why it would not, when a trial is withheld: `trial_one_per_person` when
-   * the person already has one, `trials_closed`, or `trial_limit` when no
-   * trial is free, and the Account starts its trial later with
-   * `idyl.billing.startTrial()`. `undefined` when a trial is offered or when
-   * none is offered to anyone.
+   * Why a trial is withheld. `trial_one_per_person` means the person already
+   * has one. `trials_closed` means IDYL was offering no trials. When no trial
+   * is free (`trial_limit`), the Account can ask again later with
+   * `idyl.billing.startTrial()`. With `trial_proof_required`, the owner can
+   * connect a GitHub account to request a preview. Omitted when a trial is
+   * offered or no reason is given.
    */
   readonly trialWithheld?: BillingAllowanceWithheld;
 }

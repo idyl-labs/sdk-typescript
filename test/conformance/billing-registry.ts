@@ -44,6 +44,9 @@ import {
   ERROR_CODE_SPEND_CAP_REACHED,
   ERROR_CODE_TIER_NOT_IN_PLAN,
   ERROR_CODE_TRIAL_LIMIT_REACHED,
+  ERROR_CODE_TRIAL_PROOF_INELIGIBLE,
+  ERROR_CODE_TRIAL_PROOF_REQUIRED,
+  ERROR_CODE_TRIAL_PROOF_UNAVAILABLE,
 } from "../../src/api/billing-errors.js";
 import { signupOfferShape, validateSignupOffer } from "../../src/api/signup.js";
 import { ERROR_CODE_SIZE_BELOW_USAGE } from "../../src/api/storage-errors.js";
@@ -185,6 +188,9 @@ const servedCodes: ReadonlyMap<string, string> = new Map([
   ["computerLimitReached", ERROR_CODE_COMPUTER_LIMIT_REACHED],
   ["tierNotInPlan", ERROR_CODE_TIER_NOT_IN_PLAN],
   ["trialLimitReached", ERROR_CODE_TRIAL_LIMIT_REACHED],
+  ["trialProofIneligible", ERROR_CODE_TRIAL_PROOF_INELIGIBLE],
+  ["trialProofRequired", ERROR_CODE_TRIAL_PROOF_REQUIRED],
+  ["trialProofUnavailable", ERROR_CODE_TRIAL_PROOF_UNAVAILABLE],
   ["cardTrialUnavailable", ERROR_CODE_CARD_TRIAL_UNAVAILABLE],
   ["cardTrialCardType", ERROR_CODE_CARD_TRIAL_CARD_TYPE],
 ]);
@@ -196,6 +202,10 @@ const servedCodes: ReadonlyMap<string, string> = new Map([
  * contract gives no details type is read by its details key.
  */
 function readDetails(error: ApiError): JsonObject | undefined {
+  if (error.code === ERROR_CODE_TRIAL_PROOF_REQUIRED) {
+    const approvalUri = error.details?.["approvalUri"];
+    return typeof approvalUri === "string" ? { approvalUri } : undefined;
+  }
   if (error.code === ERROR_CODE_COMPUTER_LIMIT_REACHED) {
     const limit = error.details?.[COMPUTER_LIMIT_REACHED_DETAIL_LIMIT];
     return limit === undefined
