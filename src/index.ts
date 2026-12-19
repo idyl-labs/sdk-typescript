@@ -96,6 +96,7 @@ export type {
 export type { ComputerEventPart } from "./api/computer-watch.js";
 export type {
   ComputerFilesSession,
+  LiveFileRead,
   FilesSessionEnding,
   FilesSessionHandlers,
   FolderListing,

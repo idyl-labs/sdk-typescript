@@ -1902,6 +1902,27 @@ describe("computer files sessions", () => {
     });
   });
 
+  it("reads on an existing files stream when the endpoint offers it", async () => {
+    const { connector, worker, creates } = await harness();
+    worker.answerOpen = { type: "opened", session: "s-1", fileRead: true };
+    const files = await connector.openFiles(COMPUTER, {
+      onListing: () => undefined,
+    });
+    const reply = files.readFile("main.go", { maxBytes: 100 });
+    await vi.waitFor(() => {
+      expect([...worker.sent.values()][0]?.[1]).toEqual({
+        type: "read_file",
+        requestID: "1",
+        path: "main.go",
+        maxBytes: 100,
+      });
+    });
+    worker.deliver({ type: "file_data", requestID: "1", data: "b2sK" });
+    expect(await reply).toEqual({ data: new TextEncoder().encode("ok\n") });
+    expect(creates).toHaveLength(1);
+    files.close();
+  });
+
   // Contract: watch and unwatch travel on the session's stream, passes
   // arrive whole, and close sends `end` and finishes the stream.
   it("watches, lists and closes over the stream", async () => {

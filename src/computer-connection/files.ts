@@ -3,7 +3,8 @@
 // A `files` session: the client names the folders it watches, and the
 // endpoint lists each one from the Computer's live disk, then lists it
 // again shortly after it changes. A listing arrives as a pass of one or
-// more `listing` frames; the session hands the caller whole passes.
+// more `listing` frames. The session also assembles each bounded read
+// separately so a partial response cannot become a file.
 
 import { isWellFormed } from "../resource/validation.js";
 import { FrameError, encodeFrame } from "./frames.js";
@@ -67,6 +68,22 @@ export type FilesSessionEnding =
   | { readonly reason: "failed"; readonly error: unknown };
 
 /**
+ * A complete live file, or the reason the read could not return one.
+ * `unsupported` means the endpoint only lists folders. Other known
+ * problems are `not_found`, `not_file`, `denied`, `too_large`, `changed`
+ * and `failed`. A problem never returns a partial file.
+ */
+export type LiveFileRead =
+  | {
+      /** The complete file, possibly empty. */ readonly data: Uint8Array;
+      readonly problem?: never;
+    }
+  | {
+      /** The stable reason the file could not be read. */ readonly problem: string;
+      readonly data?: never;
+    };
+
+/**
  * A `files` session on a Computer: listings of the folders it watches,
  * from the Computer's live disk. It starts no process, saves nothing,
  * never wakes the Computer and never keeps it awake. It is renewed with
@@ -97,6 +114,29 @@ export interface ComputerFilesSession {
    *   refuses; nothing is sent
    */
   unwatch(path: string): void;
+  /**
+   * Reads one regular workspace file from the running Computer as its user.
+   * Paths follow watch's rules, except the root and its .runtime subtree
+   * are excluded and no symbolic link is followed. The limit in bytes must be
+   * an integer from 1 through 8,388,608. The session accepts one read at a time.
+   * An aborted read discards any late chunks. The promise rejects if the
+   * session ends, the read is aborted, or 30 seconds pass without completion.
+   *
+   * @param path file path relative to the workspace
+   * @param options maximum number of bytes to accept and optional cancellation signal
+   * @throws TypeError for an invalid path
+   * @throws RangeError for an invalid limit
+   * @throws Error if another read is pending or the read cannot complete
+   * @example
+   * ```ts
+   * const file = await session.readFile("notes.txt", { maxBytes: 262144 });
+   * if (file.data) console.log(new TextDecoder().decode(file.data));
+   * ```
+   */
+  readFile(
+    path: string,
+    options: { readonly maxBytes: number; readonly signal?: AbortSignal },
+  ): Promise<LiveFileRead>;
   /** Ends the session on purpose. */
   close(): void;
 }
@@ -184,6 +224,125 @@ export class ListingPasses {
   }
 }
 
+/** One request owns the response until its last frame, abort or timeout. */
+class LiveReads {
+  #offered: boolean | undefined;
+  #next = 0;
+  #active?:
+    | {
+        readonly id: string;
+        readonly start: (offered: boolean) => void;
+        readonly accept: (
+          frame: Extract<EndpointFrame, { type: "file_data" }>,
+        ) => void;
+        readonly fail: (reason: unknown) => void;
+      }
+    | undefined;
+
+  opened(offered: boolean): void {
+    if (this.#offered !== undefined) return;
+    this.#offered = offered;
+    this.#active?.start(offered);
+  }
+
+  chunk(frame: Extract<EndpointFrame, { type: "file_data" }>): void {
+    if (this.#offered && this.#active?.id === frame.requestID)
+      this.#active.accept(frame);
+  }
+
+  close(): void {
+    this.#active?.fail(new Error("files session ended"));
+  }
+
+  async read(
+    stream: FilesStream,
+    path: string,
+    maxBytes: number,
+    signal?: AbortSignal,
+  ): Promise<LiveFileRead> {
+    validateFolderPath(path);
+    if (!path || path.includes("\0") || path.split("/")[0] === ".runtime") {
+      throw new TypeError("a read must name a workspace file");
+    }
+    if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > 8 << 20) {
+      throw new RangeError(
+        "maxBytes must be an integer from 1 through 8388608",
+      );
+    }
+    signal?.throwIfAborted();
+    if (this.#active) throw new Error("another file read is in progress");
+    const id = String(++this.#next);
+    return new Promise<LiveFileRead>((resolve, reject) => {
+      let length = 0;
+      let bytes = new Uint8Array(0);
+      const clear = (): void => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        this.#active = undefined;
+      };
+      const fail = (reason: unknown): void => {
+        clear();
+        reject(
+          reason instanceof Error
+            ? reason
+            : new Error("file read failed", { cause: reason }),
+        );
+      };
+      const done = (result: LiveFileRead): void => {
+        clear();
+        resolve(result);
+      };
+      const abort = (): void => {
+        fail(signal?.reason);
+      };
+      const timer = setTimeout(() => {
+        fail(new Error("file read timed out"));
+      }, 30_000);
+      signal?.addEventListener("abort", abort, { once: true });
+      const start = (offered: boolean): void => {
+        if (!offered) {
+          done({ problem: "unsupported" });
+          return;
+        }
+        try {
+          stream.sendFrame(
+            encodeFrame({ type: "read_file", requestID: id, path, maxBytes }),
+          );
+        } catch (error) {
+          fail(error);
+        }
+      };
+      this.#active = {
+        id,
+        start,
+        fail,
+        accept(frame) {
+          if (frame.problem !== undefined) {
+            done({ problem: frame.problem });
+            return;
+          }
+          length += frame.data.length;
+          if (length > maxBytes) {
+            fail(new FrameError("read exceeded maxBytes"));
+            return;
+          }
+          // Bound storage even if an endpoint sends many tiny frames.
+          if (length > bytes.length) {
+            const next = new Uint8Array(
+              Math.min(maxBytes, Math.max(length, 2 * bytes.length)),
+            );
+            next.set(bytes);
+            bytes = next;
+          }
+          bytes.set(frame.data, length - frame.data.length);
+          if (!frame.more) done({ data: bytes.subarray(0, length) });
+        },
+      };
+      if (this.#offered !== undefined) start(this.#offered);
+    });
+  }
+}
+
 /** Runs a `files` session over `stream`. */
 export function filesSession(
   stream: FilesStream,
@@ -191,6 +350,7 @@ export function filesSession(
 ): ComputerFilesSession {
   const watched = new Set<string>();
   const passes = new ListingPasses();
+  const reads = new LiveReads();
   let over = false;
   let settle: (ending: FilesSessionEnding) => void = () => undefined;
   const ended = new Promise<FilesSessionEnding>((resolve) => {
@@ -200,6 +360,7 @@ export function filesSession(
     if (over) return;
     over = true;
     watched.clear();
+    reads.close();
     stream.close();
     settle(ending);
   };
@@ -219,7 +380,11 @@ export function filesSession(
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        if (value.type === "listing") {
+        if (value.type === "opened") {
+          reads.opened(value.fileRead === true);
+        } else if (value.type === "file_data") {
+          reads.chunk(value);
+        } else if (value.type === "listing") {
           if (!watched.has(value.path)) {
             passes.drop(value.path);
             continue;
@@ -239,6 +404,10 @@ export function filesSession(
   })();
   return {
     ended,
+    async readFile(path, { maxBytes, signal }) {
+      if (over) throw new Error("files session ended");
+      return reads.read(stream, path, maxBytes, signal);
+    },
     watch(path) {
       validateFolderPath(path);
       if (over) return;

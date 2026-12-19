@@ -82,5 +82,20 @@
   "trialLimitReached": {
     "error": "none is free: try again later, or choose a paid plan",
     "code": "TRIAL_LIMIT_REACHED"
+  },
+  "trialProofIneligible": {
+    "error": "This account can’t start a preview. Try another GitHub account or choose the free trial with a card.",
+    "code": "TRIAL_PROOF_INELIGIBLE"
+  },
+  "trialProofRequired": {
+    "error": "Connect a GitHub account with history to request a preview.",
+    "code": "TRIAL_PROOF_REQUIRED",
+    "details": {
+      "approvalUri": "https://portal.example.com/preview/123456789012"
+    }
+  },
+  "trialProofUnavailable": {
+    "error": "We couldn’t check this account. Try again later or choose the free trial with a card.",
+    "code": "TRIAL_PROOF_UNAVAILABLE"
   }
 }

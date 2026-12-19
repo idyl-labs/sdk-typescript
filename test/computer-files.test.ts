@@ -1,6 +1,6 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ListingPasses,
   filesSession,
@@ -71,6 +71,92 @@ class FakeStream implements FilesStream {
     this.closes += 1;
   }
 }
+
+describe("live file reads", () => {
+  function setup() {
+    const stream = new FakeStream();
+    const session = filesSession(stream, { onListing: () => undefined });
+    return { stream, session };
+  }
+  it("keeps a listing-only connection usable", async () => {
+    const { stream, session } = setup();
+    const result = session.readFile("x", { maxBytes: 4 });
+    expect(stream.sent).toEqual([]);
+    stream.push({ type: "opened", session: "s" });
+    expect(await result).toEqual({ problem: "unsupported" });
+    session.watch("");
+    expect(stream.sent).toEqual([{ type: "watch", path: "" }]);
+    session.close();
+  });
+  it("rejects invalid paths and bounds before sending", async () => {
+    const { stream, session } = setup();
+    for (const path of ["", "../x", ".runtime", ".runtime/x", "x\0y", "/x"]) {
+      await expect(session.readFile(path, { maxBytes: 1 })).rejects.toThrow(
+        TypeError,
+      );
+    }
+    for (const maxBytes of [0, -1, 0.5, 8388609]) {
+      await expect(session.readFile("x", { maxBytes })).rejects.toThrow(
+        RangeError,
+      );
+    }
+    expect(stream.sent).toEqual([]);
+    session.close();
+  });
+  it("discards cancelled and failed bytes and rejects an oversized reply", async () => {
+    const { stream, session } = setup();
+    stream.push({ type: "opened", session: "s", fileRead: true });
+    const abort = new AbortController();
+    const first = session.readFile("x", { maxBytes: 2, signal: abort.signal });
+    await drain();
+    abort.abort();
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    const chunk = (requestID: string, n: number, more: boolean) => {
+      stream.push({
+        type: "file_data",
+        requestID,
+        data: Uint8Array.of(n),
+        more,
+      });
+    };
+    const next = session.readFile("y", { maxBytes: 2 });
+    chunk("1", 0, false);
+    chunk("2", 1, true);
+    chunk("2", 2, false);
+    expect(await next).toEqual({ data: Uint8Array.of(1, 2) });
+    const overflow = session.readFile("z", { maxBytes: 1 });
+    chunk("3", 1, true);
+    chunk("3", 2, false);
+    await expect(overflow).rejects.toThrow(FrameError);
+    const changed = session.readFile("z", { maxBytes: 2 });
+    chunk("4", 1, true);
+    stream.push({
+      type: "file_data",
+      requestID: "4",
+      data: new Uint8Array(0),
+      more: false,
+      problem: "changed",
+    });
+    expect(await changed).toEqual({ problem: "changed" });
+    const lost = session.readFile("lost", { maxBytes: 2 });
+    stream.end();
+    await expect(lost).rejects.toThrow("ended");
+  });
+  it("bounds the wait for a missing reply", async () => {
+    vi.useFakeTimers();
+    try {
+      const { session } = setup();
+      const pending = expect(
+        session.readFile("x", { maxBytes: 1 }),
+      ).rejects.toThrow("timed out");
+      vi.advanceTimersByTime(30_000);
+      await pending;
+      session.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 /** Lets the session's reader take every frame queued so far. */
 async function drain(): Promise<void> {

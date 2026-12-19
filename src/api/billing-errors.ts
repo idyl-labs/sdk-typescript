@@ -175,6 +175,15 @@ export const ERROR_CODE_AUTO_REFILL_NEEDS_SPEND_CAP =
  */
 export const ERROR_CODE_TRIAL_LIMIT_REACHED = "TRIAL_LIMIT_REACHED";
 
+/** The owner can request a preview at the `approvalUri` in the error details. */
+export const ERROR_CODE_TRIAL_PROOF_REQUIRED = "TRIAL_PROOF_REQUIRED";
+
+/** The GitHub account cannot be used to start a preview. */
+export const ERROR_CODE_TRIAL_PROOF_INELIGIBLE = "TRIAL_PROOF_INELIGIBLE";
+
+/** The eligibility check could not complete. The owner may connect again. */
+export const ERROR_CODE_TRIAL_PROOF_UNAVAILABLE = "TRIAL_PROOF_UNAVAILABLE";
+
 /**
  * Why a plan change to `card_trial` is not made: the free trial is given
  * once per card and once per person. It is returned with HTTP 422, at once

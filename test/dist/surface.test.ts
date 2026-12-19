@@ -207,6 +207,7 @@ const PUBLIC_SURFACE = [
   "ListFilesPageOptions",
   "ListOptions",
   "ListeningState",
+  "LiveFileRead",
   "MICROS_PER_DOLLAR",
   "OpenSession",
   "Page",

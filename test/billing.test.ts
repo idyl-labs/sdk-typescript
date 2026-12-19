@@ -203,6 +203,7 @@ describe("idyl.billing", () => {
         periodEnd: "2026-11-12T00:00:00Z",
         allowanceMicros: 1_000_000,
         usedMicros: 0,
+        usageResetAt: "2026-10-27T09:00:00.123456Z",
         extraBalanceMicros: 0,
         extraBoughtMicros: 0,
         standing: "ok",
@@ -641,6 +642,7 @@ describe("idyl.billing", () => {
 
     const before = await idyl.billing.get();
     expect(before.status.allowanceWithheld).toBe("trial_limit");
+    expect(before.status).not.toHaveProperty("usageResetAt");
     const started = await idyl.billing.startTrial();
     expect(started.status).not.toHaveProperty("allowanceWithheld");
     expect(started.status.lifecycle).toBe("trial");
@@ -655,6 +657,19 @@ describe("idyl.billing", () => {
       (request) => request.url.pathname === `${billingPath}/trial`,
     );
     expect(start?.body).toBeUndefined();
+  });
+
+  it("preserves the preview approval URI on a refused trial start", async () => {
+    const refusal = golden("billing.served-refusals.json")[
+      "trialProofRequired"
+    ];
+    const { idyl } = network(() => json(refusal, 409));
+    await expect(idyl.billing.startTrial()).rejects.toMatchObject({
+      code: "TRIAL_PROOF_REQUIRED",
+      details: {
+        approvalUri: "https://portal.example.com/preview/123456789012",
+      },
+    });
   });
 
   // Contract: a start refused because no trial is free rejects with the
