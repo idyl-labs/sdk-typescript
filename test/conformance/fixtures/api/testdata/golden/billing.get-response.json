@@ -12,6 +12,7 @@
       "periodEnd": "2026-11-12T00:00:00Z",
       "allowanceMicros": 1000000,
       "usedMicros": 0,
+      "usageResetAt": "2026-10-27T09:00:00.123456Z",
       "extraBalanceMicros": 0,
       "extraBoughtMicros": 0,
       "standing": "ok",
