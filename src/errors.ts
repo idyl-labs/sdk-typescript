@@ -626,9 +626,9 @@ export interface CommandOutput {
   /** Its standard error, decoded as UTF-8. */
   readonly stderr: string;
   /**
-   * Present and true when part of its output was lost: the connection to
-   * the Computer was lost while it ran, and output the Computer no longer
-   * held when it was reattached is missing from `stdout` and `stderr`.
+   * Present and true when the connection dropped during the command and
+   * the Computer discarded some output before the session reattached.
+   * That output is missing from `stdout` and `stderr`.
    */
   readonly outputLost?: true;
 }
