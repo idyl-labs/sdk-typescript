@@ -59,7 +59,7 @@ export interface CreatedAccessKey {
   readonly file: AccessKeyFile;
 }
 
-/** A new bearer API key. Store `apiKey` securely. It cannot be read back. */
+/** A bearer API key. Store `apiKey` securely at creation. The value is shown only once. */
 export interface CreatedApiKey {
   /** Public metadata, including the ID to use for revocation. */
   readonly accessKey: AccessKey;
