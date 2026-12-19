@@ -10,6 +10,9 @@ import {
 import { pendingServedFiles } from "./served-pending.js";
 import { servedRefusals, servedRegistry } from "./served-registry.js";
 import { judgeBillingRefusal } from "./billing-registry.js";
+import { Idyl } from "../../src/index.js";
+import { FetchQueue, accountId } from "../fakes/fetch-queue.js";
+import { testCredential, testToken } from "../fakes/keys.js";
 import { stringifyJson } from "../../src/resource/json.js";
 
 const goldens = discoverServedGoldens();
@@ -26,11 +29,13 @@ function keyOf(golden: ServedGolden): string {
 const registered = (key: string): boolean =>
   servedRegistry.has(key) ||
   servedRefusals.has(key) ||
+  key === "api-key" ||
   key === "billing.refusals";
 const implemented = goldens.filter((golden) =>
   servedRegistry.has(keyOf(golden)),
 );
 const refusals = goldens.filter((golden) => servedRefusals.has(keyOf(golden)));
+const apiKeyGoldens = goldens.filter((golden) => golden.kind === "api-key");
 const pending = goldens
   .filter((golden) => !registered(keyOf(golden)))
   .map((golden) => golden.name);
@@ -48,7 +53,7 @@ const UNDECLARED = "fieldThisVersionDoesNotDeclare";
 describe("served-object goldens", () => {
   beforeAll(() => {
     process.stdout.write(
-      `served objects: ${String(implemented.length + refusals.length)} implemented, ${String(pending.length)} pending${pending.length === 0 ? "" : `: ${pending.join(", ")}`}\n`,
+      `served objects: ${String(implemented.length + refusals.length + apiKeyGoldens.length)} implemented, ${String(pending.length)} pending${pending.length === 0 ? "" : `: ${pending.join(", ")}`}\n`,
     );
   });
 
@@ -140,6 +145,73 @@ describe("served-object goldens", () => {
         expect((refusal as Error).message, entry.case).toBe(entry.refusal);
       }
     });
+  }
+});
+
+it("uses the pinned API key envelopes for signed-in issuance and agent access", async () => {
+  const fixtures = new Map(
+    apiKeyGoldens.map(({ state, file }) => [state, readFixture(file)]),
+  );
+  expect([...fixtures.keys()].sort()).toEqual(["create", "exchange", "list"]);
+  const listed = fixtures.get("list") as { accessKeys: readonly unknown[] };
+  const queue = new FetchQueue();
+
+  const signedIn = new Idyl({
+    network: "example.test",
+    credential: testCredential,
+    fetch: queue.fetch,
+  });
+  queue.respondJson(
+    { accessKey: listed.accessKeys[0], apiKey: "one-time" },
+    201,
+  );
+  const issued = await signedIn.accessKeys.createApiKey({ name: "build" });
+  expect(issued).toEqual({
+    accessKey: listed.accessKeys[0],
+    apiKey: "one-time",
+  });
+
+  const agent = new Idyl({
+    network: "example.test",
+    apiKey: issued.apiKey,
+    fetch: queue.fetch,
+  });
+  queue.respondJson({
+    accountId,
+    accessToken: "session",
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  queue.respondJson(listed);
+  expect(await agent.accessKeys.list()).toEqual(listed.accessKeys);
+
+  const refusal = { code: "FORBIDDEN", error: "sign in to manage keys" };
+  const forbidden = { status: 403, code: refusal.code, detail: refusal.error };
+  queue.respondJson(refusal, 403);
+  await expect(
+    agent.accessKeys.createApiKey({ name: "another" }),
+  ).rejects.toMatchObject(forbidden);
+  queue.respondJson(refusal, 403);
+  await expect(
+    agent.accessKeys.revoke(issued.accessKey.id),
+  ).rejects.toMatchObject(forbidden);
+
+  expect(
+    queue.requests.map(({ method, url, headers }) => [
+      method,
+      url.pathname,
+      headers.get("authorization"),
+    ]),
+  ).toEqual([
+    ["POST", "/v1/access-keys", `DPoP ${testToken}`],
+    ["POST", "/token/access-key", "Bearer one-time"],
+    ["GET", "/v1/access-keys", "DPoP session"],
+    ["POST", "/v1/access-keys", "DPoP session"],
+    ["DELETE", `/v1/access-keys/${issued.accessKey.id}`, "DPoP session"],
+  ]);
+  for (const [i, state] of ["create", "exchange"].entries()) {
+    expect(JSON.parse(queue.requests[i]?.body ?? "null")).toEqual(
+      fixtures.get(state),
+    );
   }
 });
 

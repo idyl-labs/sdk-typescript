@@ -59,18 +59,20 @@ pnpm scan          # the publication scan and gitleaks
 ### The quickstart against a Network
 
 `pnpm test:quickstart` builds the package and runs the README quickstart, as
-a program on the built package, against the Network an access key names. The
-program builds its client from the access key alone, creates a Computer,
+a program on the built package, against the selected Network. The
+program builds its client with one credential, creates a Computer,
 uploads a file, runs a command that reads the file, checks its output and
 deletes the Computer. It runs once for each access key given and is skipped
 for each one that is not, so `pnpm check` and CI skip it and make no network
 call.
 
-| Variable                             | Holds                                                                                                                                                                |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `IDYL_QUICKSTART_ACCESS_KEY_ED25519` | The contents of an Ed25519 access key file.                                                                                                                          |
-| `IDYL_QUICKSTART_ACCESS_KEY_P256`    | The contents of a P-256 access key file.                                                                                                                             |
-| `IDYL_QUICKSTART_TRUST_KEYS`         | The trust keys of the Network the access keys name, as standard base64 raw Ed25519 public keys separated by commas. `idyl.sh` needs none: the package pins its keys. |
+| Variable                             | Holds                                                                                                                                                    |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `IDYL_QUICKSTART_API_KEY`            | A bearer API key or a placeholder that an outbound proxy replaces.                                                                                       |
+| `IDYL_QUICKSTART_NETWORK`            | The Network domain for the API key. Defaults to `idyl.sh`. Key files name their own Network.                                                             |
+| `IDYL_QUICKSTART_ACCESS_KEY_ED25519` | The contents of an Ed25519 access key file.                                                                                                              |
+| `IDYL_QUICKSTART_ACCESS_KEY_P256`    | The contents of a P-256 access key file.                                                                                                                 |
+| `IDYL_QUICKSTART_TRUST_KEYS`         | The trust keys of the selected Network, as standard base64 raw Ed25519 public keys separated by commas. `idyl.sh` needs none: the package pins its keys. |
 
 The program's environment holds `PATH` and these values, and nothing else.
 Each run creates its Computer in the default Namespace of the access key's
@@ -88,7 +90,7 @@ Review holds every change to these properties:
   runtimes. It never imports a Node.js module.
 - **No runtime dependencies.** A capability the platform does not provide is
   written here, small and tested, or not offered.
-- **Within budget.** The whole package fits in 81 kB minified and
+- **Within budget.** The whole package fits in 82 kB minified and
   compressed. The budget is a tripwire against accidental growth: a change
   that would break it is a design question, and raising it is a decision the
   change states.

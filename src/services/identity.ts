@@ -46,6 +46,7 @@ import {
   TOKEN_PROFILE,
   TOKEN_PROFILES,
 } from "../internal/apipath.js";
+import { ApiError, TransportError } from "../errors.js";
 import { signalOption } from "../internal/options.js";
 import { Transport } from "../internal/transport.js";
 import type { TransportOptions } from "../internal/transport.js";
@@ -112,6 +113,10 @@ export interface IdentityService {
     key: CryptoKeyPair,
     options?: RequestOptions,
   ): Promise<ProfileTokenResponse>;
+  exchangeApiKey(
+    apiKey: string,
+    key: CryptoKeyPair,
+  ): Promise<ProfileTokenResponse>;
   exchangeAccessKey(
     request: ExchangeAccessKeyRequest,
     key: CryptoKeyPair,
@@ -145,6 +150,34 @@ export function identityService(
     return { refreshToken: refreshToken ?? "", key: refresh.key };
   };
   return Object.freeze({
+    async exchangeApiKey(apiKey: string, key: CryptoKeyPair) {
+      try {
+        return await transport.exchangeJson<ProfileTokenResponse>(
+          "POST",
+          endpoints.identity,
+          TOKEN_ACCESS_KEY,
+          { key, apiKey },
+          { body: {} satisfies ExchangeAccessKeyRequest, bypassCache: true },
+        );
+      } catch (error) {
+        // A proxy can echo the header in any response field or failure.
+        // Only status and retry timing are safe to preserve.
+        const message = "API key exchange failed";
+        if (error instanceof ApiError) {
+          throw new ApiError({
+            status: error.status,
+            message,
+            ...(error.retryAfterMs === undefined
+              ? {}
+              : { retryAfterMs: error.retryAfterMs }),
+          });
+        }
+        throw new TransportError(
+          error instanceof TransportError ? error.code : "network_error",
+          message,
+        );
+      }
+    },
     /**
      * Asks for a one-time code to be emailed to `request.email`, with a proof
      * by `key`, a key made for this sign-in. The code is redeemable only by

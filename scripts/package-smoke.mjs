@@ -99,14 +99,16 @@ const typeScriptConsumer = `
     credential: sdk.credentialSourceFunc(async ({ signal }) => ({ accessToken: signal.aborted ? "" : "example-token", key })),
   };
   export const client: Idyl = new Idyl(options);
+  declare const apiKey: string | undefined;
+  export const agent: Idyl = new Idyl({ apiKey });
+  export const issue = (): Promise<sdk.CreatedApiKey> => client.accessKeys.createApiKey({ name: "job" });
 `;
 
 /**
- * What the Quickstart fails with when it runs with no access key: the
+ * What the Quickstart fails with when it runs with no API key: the
  * client's own refusal, before any request is sent.
  */
-const missingAccessKey =
-  "TypeError: accessKey is undefined: the variable that should hold it is not set";
+const missingApiKey = "TypeError: apiKey must be a nonempty bearer token";
 
 /**
  * The program of the README's Quickstart section: its `js` block.
@@ -201,7 +203,7 @@ try {
   // The Quickstart as the README states it: a project `npm init -y` makes,
   // which npm 11 marks `"type": "commonjs"` and so does this check, the
   // package installed, and the program saved as `quickstart.mjs`. With no
-  // access key it stops at the client's refusal, before any request, so it
+  // API key it stops at the client's refusal, before any request, so it
   // runs with no network; a SyntaxError or a module that does not resolve
   // fails the check.
   const quickstart = join(temporary, "quickstart");
@@ -224,14 +226,14 @@ try {
   });
   if (
     ran.status === 0 ||
-    !ran.stderr.includes(missingAccessKey) ||
+    !ran.stderr.includes(missingApiKey) ||
     /SyntaxError|ERR_MODULE_NOT_FOUND|ERR_REQUIRE_ESM|Cannot use import/u.test(
       ran.stderr,
     )
   ) {
     process.stderr.write(ran.stderr);
     throw new Error(
-      "the README's Quickstart did not load and stop at the missing access key",
+      "the README's Quickstart did not load and stop at the missing API key",
     );
   }
 

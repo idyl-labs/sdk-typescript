@@ -69,10 +69,10 @@ export interface ComputerSettingsOptions {
    */
   readonly tier?: "economy" | "standard" | "performance" | "best-available";
   /**
-   * How its vCPUs are arranged on the machine's physical cores. One vCPU is one
-   * hardware thread under either policy, and no two Computers share a thread.
+   * Omit the policy to follow the tier. Where the plan allows it, either
+   * policy reserves a hardware thread for each vCPU on any eligible tier.
    *
-   * - `full-cores` (the default) runs the Computer on whole physical cores
+   * - `full-cores` runs the Computer on whole physical cores
    *   that no other Computer uses, which gives the steadiest speed.
    * - `spread-cores` places each vCPU on a different physical core where the
    *   machine has room, which suits work that runs many threads at once.
@@ -177,9 +177,9 @@ export interface UpdateComputerOptions extends CallOptions {
   readonly tier?: "economy" | "standard" | "performance" | "best-available";
   /**
    * How its vCPUs are arranged on the machine's physical cores, `full-cores` or
-   * `spread-cores`, as on create, from its next start.
+   * `spread-cores`, as on create, from its next start. Use `null` to let the tier decide.
    */
-  readonly cpuAllocationPolicy?: "full-cores" | "spread-cores";
+  readonly cpuAllocationPolicy?: "full-cores" | "spread-cores" | null;
   /**
    * The size by name, as on create, which replaces the CPU and memory
    * together; never stated with `cpu` or `memory`.
@@ -252,7 +252,7 @@ export function settingsRequest(
       : { variables: variables("env", options.env) }),
     ...(options.secrets === undefined
       ? {}
-      : { secrets: attachments(objectOf("secrets", options.secrets)) }),
+      : { secrets: secretAttachments(options.secrets) }),
     ...field("shell", options.shell, text),
   };
   const spec: ComputerSpec = {
@@ -288,7 +288,7 @@ export function updateRequest(
     ...field("image", options.image, image),
     ...field("isolation", options.isolation, text),
     ...field("tier", options.tier, text),
-    ...field("cpuAllocationPolicy", options.cpuAllocationPolicy, text),
+    ...nullable("cpuAllocationPolicy", options.cpuAllocationPolicy, text),
     ...field("size", options.size, text),
     ...nullable("cpu", options.cpu, (cpu) => decodeCpu(text(cpu))),
     ...nullable("memory", options.memory, (memory) =>
@@ -447,6 +447,11 @@ function objectOf(
     throw new TypeError(`${key} must be an object of variables`);
   }
   return value as Readonly<Record<string, unknown>>;
+}
+
+/** Requires the complete variable map, even when clearing defaults. */
+export function secretAttachments(input: unknown): ComputerSecretAttachment[] {
+  return attachments(objectOf("secrets", input));
 }
 
 /**

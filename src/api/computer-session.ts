@@ -489,6 +489,8 @@ export function isComputerSessionPhaseTerminal(
  *   `ERROR_CODE_SIZE_NOT_IN_PLAN` describes. A new session can succeed once
  *   the Computer is resized to a size the plan includes, or the plan is
  *   upgraded.
+ * - `CPU_ALLOCATION_POLICY_NOT_ADMITTED` means the Account's plan does
+ *   not include this policy. Clear the policy to use the tier's allocation.
  * - `TIER_NOT_IN_PLAN`: a failed session whose Computer names a tier above
  *   the highest its Account's plan may name, as
  *   `ERROR_CODE_TIER_NOT_IN_PLAN` describes. A new session can succeed once
@@ -539,6 +541,7 @@ export type ComputerSessionReason =
   | "ACCOUNT_UNAVAILABLE"
   | "ISOLATION_CLASS_NOT_ADMITTED"
   | "SIZE_NOT_IN_PLAN"
+  | "CPU_ALLOCATION_POLICY_NOT_ADMITTED"
   | "TIER_NOT_IN_PLAN"
   | "VCPU_LIMIT_REACHED"
   | "mode-unavailable"
@@ -572,6 +575,7 @@ const REASON_CLASSES: ReadonlyMap<string, ConditionReasonClass> = new Map([
   ["ACCOUNT_UNAVAILABLE", "blocked"],
   ["ISOLATION_CLASS_NOT_ADMITTED", "blocked"],
   ["SIZE_NOT_IN_PLAN", "blocked"],
+  ["CPU_ALLOCATION_POLICY_NOT_ADMITTED", "blocked"],
   ["TIER_NOT_IN_PLAN", "blocked"],
   ["VCPU_LIMIT_REACHED", "blocked"],
   ["mode-unavailable", "transient"],

@@ -17,14 +17,17 @@ import type {
   CredentialContext,
   CredentialSource,
 } from "../credential.js";
+import { isApiKey, tokenProblem } from "../credential.js";
 import { TransportError } from "../errors.js";
 import { abortable } from "../internal/abort.js";
 import { coordinate, keyPairProblem } from "../internal/dpop.js";
 import { validateNetworkDomain } from "../internal/endpoints.js";
+import { isRecord } from "../internal/envelopes.js";
 import { parseText } from "../internal/strictdecode.js";
-import { isAccountId } from "../resource/id.js";
+import type { IdentityService } from "../services/identity.js";
+import { isAccountId, type AccountId } from "../resource/id.js";
 import { isUuidId, parseAccessKeyId } from "../resource/uuid-id.js";
-import type { AccessToken, Identity } from "./identity.js";
+import type { Identity } from "./identity.js";
 
 /** The `type` every access key file carries. */
 const ACCESS_KEY_FILE_TYPE = "idyl-access-key";
@@ -346,6 +349,8 @@ export async function fileOf(
 interface HeldToken {
   readonly accessToken: string;
   readonly expiresAt: number;
+  readonly key: CryptoKeyPair;
+  readonly accountId: string;
 }
 
 /**
@@ -387,14 +392,75 @@ export function accessKeyCredentials(
   ) {
     throw new TypeError("identity is required: the client's identity");
   }
+  return renewing(async () => ({
+    key,
+    token: await identity.exchangeAccessKey(accessKeyId, key),
+  })).source;
+}
+
+/** One lazily generated, non-extractable signing key for this client's sessions. */
+export function apiKeySource(
+  apiKey: string | undefined,
+  identity: () => IdentityService,
+): {
+  readonly source: CredentialSource;
+  readonly accountId: (signal?: AbortSignal) => Promise<AccountId>;
+} {
+  if (!isApiKey(apiKey))
+    throw new TypeError("apiKey must be a nonempty bearer token");
+  let signing: Promise<CryptoKeyPair> | undefined;
+  const session = renewing(async () => {
+    const key = await (signing ??= crypto.subtle.generateKey(
+      { name: "Ed25519" },
+      false,
+      ["sign", "verify"],
+    ));
+    const token = await identity().exchangeApiKey(apiKey, key);
+    if (
+      !isRecord(token) ||
+      !isAccountId(token.accountId) ||
+      typeof token.expiresAt !== "string" ||
+      typeof token.accessToken !== "string" ||
+      tokenProblem(token.accessToken) !== undefined ||
+      token.accessToken === apiKey ||
+      token.refreshToken !== undefined ||
+      token.refreshExpiresAt !== undefined
+    ) {
+      throw new TransportError(
+        "invalid_response",
+        "invalid API key exchange response",
+      );
+    }
+    return { key, token };
+  }, true);
+  return {
+    source: session.source,
+    async accountId(signal?: AbortSignal): Promise<AccountId> {
+      return (await session.get(signal)).accountId as AccountId;
+    },
+  };
+}
+
+/** Concurrent requests share exchanges. Cancellation stops only the caller's wait. */
+function renewing(
+  mint: () => Promise<{
+    key: CryptoKeyPair;
+    token: { accessToken: string; expiresAt: string; accountId: string };
+  }>,
+  pinAccount = false,
+) {
   let current: HeldToken | undefined;
   let pending: Promise<HeldToken> | undefined;
   let nextRenewal = 0;
   const exchange = async (): Promise<HeldToken> => {
-    const token: AccessToken = await identity.exchangeAccessKey(
-      accessKeyId,
-      key,
-    );
+    const { token, key } = await mint();
+    if (
+      pinAccount &&
+      current !== undefined &&
+      token.accountId !== current.accountId
+    ) {
+      throw new TransportError("invalid_response", "API key changed Account");
+    }
     const expiresAt = Date.parse(token.expiresAt);
     if (
       !Number.isFinite(expiresAt) ||
@@ -405,7 +471,12 @@ export function accessKeyCredentials(
         "access key exchange response has no valid expiry",
       );
     }
-    current = { accessToken: token.accessToken, expiresAt };
+    current = {
+      accessToken: token.accessToken,
+      expiresAt,
+      key,
+      accountId: token.accountId,
+    };
     return current;
   };
   const start = (): Promise<HeldToken> => {
@@ -416,23 +487,31 @@ export function accessKeyCredentials(
     pending = exchanging;
     return exchanging;
   };
-  return Object.freeze({
-    async credential({ signal }: CredentialContext): Promise<Credential> {
-      const now = Date.now();
-      const held = current;
-      if (held !== undefined && now + VALID_MARGIN_MS < held.expiresAt) {
-        if (
-          now + RENEW_BEFORE_MS >= held.expiresAt &&
-          pending === undefined &&
-          now >= nextRenewal
-        ) {
-          // A failed background renewal is retried by a later request.
-          start().catch(() => undefined);
-        }
-        return { accessToken: held.accessToken, key };
+  const get = async (signal?: AbortSignal): Promise<HeldToken> => {
+    signal?.throwIfAborted();
+    const now = Date.now();
+    const held = current;
+    if (held !== undefined && now + VALID_MARGIN_MS < held.expiresAt) {
+      if (
+        now + RENEW_BEFORE_MS >= held.expiresAt &&
+        pending === undefined &&
+        now >= nextRenewal
+      ) {
+        // A failed background renewal is retried by a later request.
+        start().catch(() => undefined);
       }
-      const token = await abortable(pending ?? start(), signal);
-      return { accessToken: token.accessToken, key };
+      return held;
+    }
+    const exchanging = pending ?? start();
+    return signal === undefined
+      ? await exchanging
+      : await abortable(exchanging, signal);
+  };
+  const source = Object.freeze({
+    async credential({ signal }: CredentialContext): Promise<Credential> {
+      const { accessToken, key } = await get(signal);
+      return { accessToken, key };
     },
   });
+  return { get, source };
 }

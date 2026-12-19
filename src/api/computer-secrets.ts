@@ -14,7 +14,12 @@ import {
 } from "../internal/strictdecode.js";
 import { parseJson, type Integer } from "../resource/json.js";
 import { timestampShape } from "../resource/shapes.js";
-import { validateComputerEnvironmentVariableName } from "../resource/computer-execution-settings.js";
+import {
+  computerSecretAttachmentShape,
+  type ComputerSecretAttachment,
+  validateComputerExecutionSettings,
+  validateComputerSecretVariableName,
+} from "../resource/computer-execution-settings.js";
 import {
   isComputerId,
   isResourceId,
@@ -141,7 +146,7 @@ export function validateComputerSecretAttachmentStatus(
   status: ComputerSecretAttachmentStatus,
 ): void {
   try {
-    validateComputerEnvironmentVariableName(status.env);
+    validateComputerSecretVariableName(status.env);
   } catch (cause) {
     throw new TypeError(`env: ${errorMessage(cause)}`, { cause });
   }
@@ -295,7 +300,7 @@ export function validateComputerSecretUse(use: ComputerSecretUse): void {
     throw new TypeError("computerName is required");
   }
   try {
-    validateComputerEnvironmentVariableName(use.env);
+    validateComputerSecretVariableName(use.env);
   } catch (cause) {
     throw new TypeError(`env: ${errorMessage(cause)}`, { cause });
   }
@@ -327,4 +332,66 @@ export function validateListComputersBySecretResponse(
     }
     seen.set(key, index);
   });
+}
+
+/** Stable references used for future Computer creates in this scope. */
+export interface ComputerSecretDefaults {
+  readonly revision: string;
+  readonly secrets: readonly ComputerSecretAttachment[];
+}
+
+/** Replace all defaults, conditional on the revision last read. */
+export interface ReplaceComputerSecretDefaultsRequest extends ComputerSecretDefaults {
+  readonly allowIdylApiKey?: boolean;
+}
+
+const defaultFields = {
+  revision: always(string()),
+  secrets: always(array(computerSecretAttachmentShape)),
+};
+
+export const computerSecretDefaultsShape =
+  object<ComputerSecretDefaults>(defaultFields);
+const replaceDefaultsShape = object<ReplaceComputerSecretDefaultsRequest>({
+  ...defaultFields,
+  allowIdylApiKey: omitEmpty(boolean()),
+});
+
+export function encodeReplaceComputerSecretDefaults(
+  request: ReplaceComputerSecretDefaultsRequest,
+): unknown {
+  const { revision, secrets, allowIdylApiKey } = request;
+  if (revision !== "" && !isResourceId(revision))
+    throw new TypeError("invalid default Secrets revision");
+  if (allowIdylApiKey !== undefined && typeof allowIdylApiKey !== "boolean")
+    throw new TypeError("allowIdylApiKey must be a boolean");
+  if (allowIdylApiKey !== true && secrets.some((a) => a.env === "IDYL_API_KEY"))
+    throw new TypeError("IDYL_API_KEY requires allowIdylApiKey");
+  validateComputerExecutionSettings({ secrets });
+  return replaceDefaultsShape.encode(request);
+}
+
+export function decodeComputerSecretDefaults(
+  document: unknown,
+): ComputerSecretDefaults {
+  const record: unknown =
+    typeof document === "string" ? parseJson(document) : document;
+  if (
+    !record ||
+    typeof record !== "object" ||
+    !("revision" in record) ||
+    !("secrets" in record) ||
+    typeof record.revision !== "string" ||
+    !Array.isArray(record.secrets)
+  )
+    throw new TypeError("invalid default Secrets response");
+  const defaults = decodeValue(record, computerSecretDefaultsShape, "lenient");
+  const { revision, secrets } = defaults;
+  if (
+    (secrets.length === 0 ? revision !== "" : !isResourceId(revision)) ||
+    secrets.some((a) => a.secret.id === undefined)
+  )
+    throw new TypeError("invalid default Secrets response");
+  validateComputerExecutionSettings({ secrets });
+  return defaults;
 }

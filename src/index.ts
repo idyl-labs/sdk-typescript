@@ -4,14 +4,9 @@
  * The official TypeScript SDK for IDYL.
  *
  * ```ts
- * import { Idyl, accessKeyCredentials, parseAccessKeyFile } from "@idyl-sh/sdk";
+ * import { Idyl } from "@idyl-sh/sdk";
  *
- * const file = await parseAccessKeyFile(process.env.IDYL_ACCESS_KEY!);
- * const { identity } = new Idyl({ network: file.network });
- * const idyl = new Idyl({
- *   network: file.network,
- *   credential: accessKeyCredentials(file, identity),
- * });
+ * const idyl = new Idyl({ apiKey: process.env.IDYL_API_KEY });
  * ```
  *
  * @packageDocumentation
@@ -58,6 +53,8 @@ export {
   type ConnectorOptions,
   type ImageShell,
   type ImagesOptions,
+  type ComputerSecretDefaults,
+  type ReplaceSecretDefaultsOptions,
   type CreateComputerOptions,
   type DeleteComputerOptions,
   type ForkOptions,
@@ -192,6 +189,7 @@ export type {
   AccessKeys,
   CreateAccessKeyOptions,
   CreatedAccessKey,
+  CreatedApiKey,
 } from "./client/access-keys.js";
 export {
   MICROS_PER_DOLLAR,

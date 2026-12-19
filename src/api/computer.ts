@@ -93,6 +93,7 @@ import {
   ComputerExecutionSettingsError,
   validateComputerExecutionSettings,
   validateComputerEnvironmentVariableName,
+  validateComputerSecretVariableName,
   computerExecutionSettingsImageShape,
   computerEnvironmentVariableShape,
   computerSecretAttachmentShape,
@@ -201,9 +202,8 @@ export interface ComputerEffectiveExecutionSettings {
    */
   readonly tier?: ComputerTier;
   /**
-   * The CPU allocation policy the computer's next start uses: the one the
-   * settings state, or `full-cores` when they state none. Absent while the
-   * platform reports none. A policy newer than this SDK is carried, and
+   * The stated CPU allocation policy. Omission lets the tier decide.
+   * A policy this SDK does not name is carried, and
    * `validateComputerCpuAllocationPolicy` judges whether this SDK names the
    * policy.
    */
@@ -517,6 +517,8 @@ export interface CreateComputerRequest {
    * none of the source's system files. `false` is not written.
    */
   readonly workspaceOnly?: boolean;
+  /** Skip only the default attachments on a fresh create. */
+  readonly noDefaultSecrets?: boolean;
   /** Equal retries retain the recorded creation outcome in the caller's scope. */
   readonly idempotencyKey?: string;
   readonly name: string;
@@ -542,6 +544,7 @@ export const createComputerRequestShape: Shape<CreateComputerRequest> =
     spec: omitZero(computerSpecShape),
     forkOf: pointer(forkReferenceShape),
     workspaceOnly: omitEmpty(boolean()),
+    noDefaultSecrets: omitEmpty(boolean()),
     idempotencyKey: omitEmpty(string()),
     client: omitEmpty(string<ComputerSessionClient>()),
   });
@@ -568,6 +571,13 @@ export function validateCreateComputerRequest(
   pathPrefixed("computer spec", () => {
     validateComputerSpec(request.spec ?? {});
   });
+  if (
+    request.noDefaultSecrets !== undefined &&
+    typeof request.noDefaultSecrets !== "boolean"
+  )
+    throw new TypeError("noDefaultSecrets must be a boolean");
+  if (request.forkOf !== undefined && request.noDefaultSecrets === true)
+    throw new TypeError("noDefaultSecrets cannot be set on a fork");
   if (request.forkOf !== undefined) validateForkReference(request.forkOf);
   if (
     request.workspaceOnly !== undefined &&
@@ -710,9 +720,9 @@ export interface UpdateComputerRequest {
    * Replaces the policy by which the computer's vCPUs are arranged on the
    * machine's cores, which `ComputerExecutionSettings.cpuAllocationPolicy`
    * describes: `full-cores` or `spread-cores`. `undefined` or empty leaves
-   * the policy unchanged, and none is written; the policy is never `null`.
+   * the policy unchanged. Use `null` to return to the tier's allocation.
    */
-  readonly cpuAllocationPolicy?: ComputerCpuAllocationPolicy;
+  readonly cpuAllocationPolicy?: ComputerCpuAllocationPolicy | null;
   /**
    * Replaces the CPU and memory limits with those of the size it names, such
    * as `small`. It is never stated with `cpu` or `memory`, not even as `null`,
@@ -816,6 +826,7 @@ const UPDATE_FIELDS: readonly (readonly [
 
 /** The settings an update may return to their default by stating `null`. */
 const RESETTABLE: ReadonlySet<string> = new Set([
+  "cpuAllocationPolicy",
   "cpu",
   "memory",
   "network",
@@ -837,12 +848,12 @@ const OMITTED_WHEN_EMPTY: ReadonlySet<string> = new Set([
 
 /**
  * The wire shape of an update request. It writes each field the request
- * states, in the order the interface declares them: `cpu`, `memory`,
- * `network`, `shell`, and `identity` as `null` when they are, and `isolation`,
+ * states in declaration order. A reset writes `cpuAllocationPolicy`, `cpu`, `memory`,
+ * `network`, `shell`, or `identity` as `null`. It writes `isolation`,
  * `tier`, `cpuAllocationPolicy`, `setVariables`, `removeVariables`,
  * `setSecrets`, `removeSecrets`, and
  * `client` only when not empty.
- * A read carries `null` for the five settings that `null` resets and
+ * A read carries `null` for settings that `null` resets and
  * refuses it for every other field when strict.
  */
 export const updateComputerRequestShape: Shape<UpdateComputerRequest> = {
@@ -931,7 +942,8 @@ function statesComputer(request: UpdateComputerRequest): boolean {
     request.image !== undefined ||
     (request.isolation ?? "") !== "" ||
     (request.tier ?? "") !== "" ||
-    (request.cpuAllocationPolicy ?? "") !== "" ||
+    (request.cpuAllocationPolicy !== undefined &&
+      request.cpuAllocationPolicy !== "") ||
     request.size !== undefined ||
     request.cpu !== undefined ||
     request.memory !== undefined ||
@@ -1060,7 +1072,8 @@ function validateUpdateComputer(request: UpdateComputerRequest): void {
       ? {}
       : { isolation: request.isolation }),
     ...(request.tier === undefined ? {} : { tier: request.tier }),
-    ...(request.cpuAllocationPolicy === undefined
+    ...(request.cpuAllocationPolicy === undefined ||
+    request.cpuAllocationPolicy === null
       ? {}
       : { cpuAllocationPolicy: request.cpuAllocationPolicy }),
     ...(request.size === undefined ? {} : { size: request.size }),
@@ -1124,7 +1137,11 @@ function validateRemovedNames(
   names.forEach((name, index) => {
     const field = `${list}[${String(index)}]`;
     try {
-      validateComputerEnvironmentVariableName(name);
+      const validate =
+        list === "removeSecrets"
+          ? validateComputerSecretVariableName
+          : validateComputerEnvironmentVariableName;
+      validate(name);
     } catch (cause) {
       throw new ComputerExecutionSettingsError(field, errorMessage(cause));
     }
@@ -1156,6 +1173,13 @@ function updateComputerField(field: string): string {
   }
   return path === "" ? "execution" : path;
 }
+
+/**
+ * HTTP 422 when the Account's plan does not include the stated CPU
+ * allocation policy. Clear the policy to use the tier's allocation.
+ */
+export const ERROR_CODE_CPU_ALLOCATION_POLICY_NOT_ADMITTED =
+  "CPU_ALLOCATION_POLICY_NOT_ADMITTED";
 
 /**
  * Returned with HTTP 422 when a computer's size is one the platform does not

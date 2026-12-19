@@ -65,12 +65,12 @@ export interface ResendAuthResponse {
 }
 
 /**
- * Exchanges an access key for an access token. The request presents no
- * token; its proof, signed by the access key itself, is the assertion, and
- * the access token issued is bound to that key.
+ * A key file names its ID and proves its registered key. A bearer API
+ * key is presented in the header with an empty object and proves a fresh
+ * session key. The access token is bound to the proven key in both cases.
  */
 export interface ExchangeAccessKeyRequest {
-  readonly accessKeyId: AccessKeyId;
+  readonly accessKeyId?: AccessKeyId;
 }
 
 /** The Account an authenticated client acts as. */

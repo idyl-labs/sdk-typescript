@@ -19,9 +19,10 @@ import {
 } from "../api/types.js";
 import { clientIdentification, type ClientProduct } from "../client-product.js";
 import type { Credential, CredentialSource } from "../credential.js";
-import { tokenProblem } from "../credential.js";
+import { isApiKey, tokenProblem } from "../credential.js";
 import { type ApiError, apiError, TransportError } from "../errors.js";
 import type { JsonObject, JsonValue } from "../resource/json.js";
+import { TOKEN_ACCESS_KEY } from "./apipath.js";
 import { abortable, managedSignal } from "./abort.js";
 import { browserOwnsUserAgent, supportsCacheMode } from "./browser.js";
 import {
@@ -155,18 +156,20 @@ export function isFetchFailure(error: unknown): boolean {
 /**
  * What an identity exchange presents in place of the credential source's
  * credential: the key it proves and, when it has one, the refresh token
- * bound to that key. A refresh token is bound by its key alone, so a proof
- * that presents one names no token hash.
+ * bound to that key. A bearer API key can be presented only when
+ * exchanging it for a session. Neither presentation uses a token hash.
  */
 export interface Presentation {
   readonly key: CryptoKeyPair;
   readonly refreshToken?: string;
+  readonly apiKey?: string;
 }
 
 /** What one request presents: a key, and the token bound to it if any. */
 interface Presented {
   readonly key: CryptoKeyPair;
   readonly token?: string;
+  readonly bearer?: boolean;
   /** The hash of an access token, which the proof names as `ath`. */
   readonly ath?: string;
 }
@@ -448,7 +451,11 @@ export class Transport {
     if (presented !== undefined) {
       const { headers } = init;
       if (presented.token === undefined) headers.delete("authorization");
-      else headers.set("authorization", `DPoP ${presented.token}`);
+      else
+        headers.set(
+          "authorization",
+          `${presented.bearer === true ? "Bearer" : "DPoP"} ${presented.token}`,
+        );
       if (digest !== undefined) headers.set("content-digest", digest);
       headers.set(
         "dpop",
@@ -525,7 +532,7 @@ export class Transport {
     const target = resolveTarget(origin, path, this.#allowHttp);
     const explicit =
       typeof authentication === "object"
-        ? presentationOf(authentication)
+        ? presentationOf(authentication, method, path)
         : undefined;
     const managed = managedSignal(
       options.signal,
@@ -587,7 +594,11 @@ export class Transport {
       );
       // A proof refused, as one stating a skewed time is, is retried once
       // with a fresh proof at the clock the refusal's `Date` set.
-      if (presented !== undefined && proofRefused(response)) {
+      if (
+        presented !== undefined &&
+        presented.bearer !== true &&
+        proofRefused(response)
+      ) {
         await discardBody(response);
         response = await this.#attempt(
           target,
@@ -632,8 +643,21 @@ export class Transport {
  * refresh token, when there is one, that can be presented, and a key pair
  * that can sign. A refusal names the field, never the token.
  */
-function presentationOf(presentation: Presentation): Presented {
-  const { key, refreshToken } = presentation;
+function presentationOf(
+  presentation: Presentation,
+  method: string,
+  path: string,
+): Presented {
+  const { key, refreshToken, apiKey } = presentation;
+  if (
+    apiKey !== undefined &&
+    (refreshToken !== undefined ||
+      method !== "POST" ||
+      path !== TOKEN_ACCESS_KEY ||
+      !isApiKey(apiKey))
+  ) {
+    throw new TypeError("invalid API key presentation");
+  }
   if (refreshToken !== undefined) {
     const problem =
       typeof refreshToken === "string"
@@ -643,6 +667,7 @@ function presentationOf(presentation: Presentation): Presented {
   }
   const problem = keyPairProblem(key);
   if (problem !== undefined) throw new TypeError(`key ${problem}`);
+  if (apiKey !== undefined) return { key, token: apiKey, bearer: true };
   return refreshToken === undefined ? { key } : { key, token: refreshToken };
 }
 

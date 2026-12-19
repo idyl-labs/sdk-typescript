@@ -128,3 +128,12 @@ export function tokenProblem(token: string): string | undefined {
   }
   return undefined;
 }
+
+/** A proxy can supply the real value. Only enforce bearer header syntax. */
+export function isApiKey(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 4096 &&
+    /^[a-zA-Z0-9._~+/-]+=*$/u.test(value)
+  );
+}

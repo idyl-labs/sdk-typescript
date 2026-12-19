@@ -4,10 +4,10 @@ import { describe, expect, it } from "vitest";
 import { BUDGET_BYTES, measure } from "../scripts/size.mjs";
 
 describe("size budget", () => {
-  // Contract: the budget is 81 kB minified and compressed for the whole
+  // Contract: the budget is 82 kB minified and compressed for the whole
   // package.
-  it("is 81 kB", () => {
-    expect(BUDGET_BYTES).toBe(81_000);
+  it("is 82 kB", () => {
+    expect(BUDGET_BYTES).toBe(82_000);
   });
 
   // Contract: the measure is of minified output, so comments and whitespace

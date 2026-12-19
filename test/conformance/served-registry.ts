@@ -33,6 +33,9 @@ import {
   type VaultSecretUsageResponse,
 } from "../../src/api/secret-usage.js";
 import {
+  decodeComputerSecretDefaults,
+  computerSecretDefaultsShape,
+  type ComputerSecretDefaults,
   decodeListComputerSecretAttachmentsResponse,
   decodeListComputersBySecretResponse,
   encodeListComputerSecretAttachmentsResponse,
@@ -285,6 +288,14 @@ const computerSessions: ServedCodec<ListComputerSessionsResponse> = {
   },
 };
 
+const defaults: ServedCodec<ComputerSecretDefaults> = {
+  decode: decodeComputerSecretDefaults,
+  encode: (d) => computerSecretDefaultsShape.encode(d),
+  validate: (d) => {
+    decodeComputerSecretDefaults(d);
+  },
+};
+
 const computerSecrets: ServedCodec<ListComputerSecretAttachmentsResponse> = {
   decode: decodeListComputerSecretAttachmentsResponse,
   encode: encodeListComputerSecretAttachmentsResponse,
@@ -363,6 +374,7 @@ export const servedRegistry: ReadonlyMap<
   ["computer.update-secrets-request", updateComputerRequest],
   ["computer.update-identity-request", updateComputerRequest],
   ["computer.update-identity-default-request", updateComputerRequest],
+  ["computer-secrets.defaults", defaults],
   ["computer-secrets.list", computerSecrets],
   ["computers.by-secret", computersBySecret],
   ["computers.by-secret-empty", computersBySecret],

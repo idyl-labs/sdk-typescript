@@ -28,6 +28,8 @@
  * `Number.MAX_SAFE_INTEGER` reads as a number, a larger one as a bigint.
  */
 import {
+  validateComputerCpuAllocationPolicy,
+  type ComputerCpuAllocationPolicy,
   validateComputerSize,
   validateMachineTier,
   type ComputerSize,
@@ -1156,6 +1158,8 @@ export interface AccountBillingStatus {
    * judges it.
    */
   readonly highestTier?: MachineTier;
+  /** Explicit CPU choices on every eligible tier. Omission grants no choices. */
+  readonly cpuAllocationPolicies?: readonly ComputerCpuAllocationPolicy[];
   /**
    * The most data the Account stores across all its Computers under the
    * plan in force, as {@link BillingPlanOffer.storedData} states it.
@@ -1255,6 +1259,9 @@ export const accountBillingStatusShape: Shape<AccountBillingStatus> =
     largestSize: always(string()),
     network: pointer(billingNetworkShape),
     highestTier: omitEmpty(string<MachineTier>()),
+    cpuAllocationPolicies: omitEmpty(
+      array(string<ComputerCpuAllocationPolicy>()),
+    ),
     storedData: omitZero(volumeQuantityShape),
     awakeVCPU: omitEmpty(integer({ unsigned: false, bits: 64 })),
     fileRetention: omitZero(durationShape),
@@ -1344,6 +1351,18 @@ export function validateAccountBillingStatus(
       validateMachineTier(highestTier);
     });
   }
+  const policies = status.cpuAllocationPolicies ?? [];
+  policies.forEach((policy, index) => {
+    const at = `cpuAllocationPolicies[${String(index)}]`;
+    prefixed(at, () => {
+      validateComputerCpuAllocationPolicy(policy);
+    });
+    if (policies.indexOf(policy) !== index) {
+      throw new TypeError(
+        `${at}: policy ${JSON.stringify(policy)} is listed twice`,
+      );
+    }
+  });
   validateStoredData(status.storedData);
   validateFileRetention(status.fileRetention, status.deletionWarnings);
   const scheduled = status.scheduledChange;

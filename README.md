@@ -24,16 +24,12 @@ no runtime dependencies.
 ## Quickstart
 
 Run an evaluation script in a fresh Computer and print what it reports. You
-need Node.js 22.3 or later and an access key. To get your first key, sign in
-to the [IDYL Console](https://console.idyl.sh), open the **Account** menu
-and select **Access keys**. Select **Create access key**, enter `quickstart`
-under **Name**, choose when it **Expires**, then select **Create**. In
-**Your access key**, select **Download idyl-quickstart.json** before
-selecting **Done**: the Console offers the key file only once.
-[Get an access key](https://docs.idyl.sh/AGENTS#get-an-access-key) shows
-the same steps. Keep the key file out of logs and source control.
-
-The program reads the key file's contents from `IDYL_ACCESS_KEY`.
+need Node.js 22.3 or later and an API key. Sign in to the
+[IDYL Console](https://console.idyl.sh), open **Account → API keys**,
+then select **Create API key**. Enter `quickstart`, choose an expiry
+and select **Create**. Copy the key into your secret manager as
+`IDYL_API_KEY` before closing the dialog. You cannot retrieve it later.
+Keep it out of client-side code, logs and source control.
 
 From an empty directory, install the package and write the script the
 Computer runs:
@@ -54,7 +50,7 @@ work as written:
 import { readFile } from "node:fs/promises";
 import { Idyl } from "@idyl-sh/sdk";
 
-const idyl = new Idyl({ accessKey: process.env.IDYL_ACCESS_KEY });
+const idyl = new Idyl({ apiKey: process.env.IDYL_API_KEY });
 
 const computer = await idyl.computers.create({
   name: "eval",
@@ -68,11 +64,10 @@ console.log(stdout);
 await computer.delete();
 ```
 
-Run it with the contents of the key file in `IDYL_ACCESS_KEY`, here from
-`idyl-quickstart.json` in your Downloads folder:
+Run it with `IDYL_API_KEY` set in the process environment.
 
 ```sh
-IDYL_ACCESS_KEY="$(cat ~/Downloads/idyl-quickstart.json)" node quickstart.mjs
+node quickstart.mjs
 ```
 
 It prints `passed 42`.
@@ -257,13 +252,12 @@ Computer runs on.
 
 ### CPU allocation policies
 
-A Computer's size states how many vCPUs the Computer has. The Computer's CPU
-allocation policy states how those vCPUs are arranged on the machine's
-physical cores. One vCPU is one hardware thread under either policy, and no
-two Computers share a thread.
+A Computer's size sets its vCPU count. Omit `cpuAllocationPolicy` to let
+the compute tier decide how to allocate those vCPUs. The Account's
+`status.cpuAllocationPolicies` lists the choices it can make on any
+eligible tier. Each choice reserves a hardware thread for each vCPU.
 
-- `full-cores`, the default, runs the Computer on whole physical cores that
-  no other Computer uses, which gives the steadiest speed.
+- `full-cores` reserves whole physical cores that no other Computer uses.
 - `spread-cores` places each vCPU on a different physical core where the
   machine has room, which suits work that runs many threads at once. Other
   `spread-cores` Computers may use the other threads of those cores, and the
@@ -271,15 +265,22 @@ two Computers share a thread.
   runs.
 
 ```ts
-await idyl.computers.create({
-  name: "build",
-  size: "medium",
-  cpuAllocationPolicy: "spread-cores",
-});
+const { status } = await idyl.billing.get();
+if (status.cpuAllocationPolicies?.includes("spread-cores")) {
+  await idyl.computers.create({
+    name: "build",
+    size: "medium",
+    cpuAllocationPolicy: "spread-cores",
+  });
+}
 ```
 
 `computer.update({ cpuAllocationPolicy })` changes the policy from the
-Computer's next start.
+Computer's next start. Use `computer.update({ cpuAllocationPolicy: null })`
+to clear the choice and let the tier decide. If the Account loses access
+to a saved choice, the next start fails with
+`CPU_ALLOCATION_POLICY_NOT_ADMITTED` until you clear the choice or select
+one the Account can use.
 
 ### More
 
@@ -292,23 +293,51 @@ history (`computer.history()`), wake and sleep (`computer.wake()`, `computer.sle
 
 ## Authentication
 
-Programs and servers authenticate with an access key. Its key file is one
-JSON object; a program passes the file's text, unchanged, as `accessKey`:
+Pass an API key to the client to run a program with the permissions
+granted to that key. The client authenticates on the first request that
+needs it. Reuse the client across calls.
 
 ```ts
-const idyl = new Idyl({ accessKey: process.env.IDYL_ACCESS_KEY });
+const idyl = new Idyl({ apiKey: process.env.IDYL_API_KEY });
 ```
 
-Your first key comes from the [IDYL Console](https://console.idyl.sh), as
-the [Quickstart](#quickstart) shows. A signed-in client creates further
-keys with `idyl.accessKeys.create`, which returns the key file's text as
-`keyFile`. Keep a key file out of logs and source control: whoever holds
-the file acts as the key's owner.
+The client presents the key as a bearer token to the identity endpoint
+and keeps a short-lived session in memory. An outbound proxy can replace
+a placeholder in the Authorization header. On the public Network, allow
+the Secret only at `https://identity.idyl.sh` with the Bearer scheme.
 
-People sign in with an email code through `idyl.identity`. Every token is
-bound to a key its holder keeps (DPoP, RFC 9449), and the package signs a
-proof for every request. To supply tokens yourself, pass a `credential`
-built with `staticCredential` or `credentialSourceFunc`.
+Inside a Computer with `IDYL_API_KEY` attached, use the same client to
+create a child. Give it an explicit Secret reference only when the child
+also needs the key.
+
+```ts
+const child = await idyl.computers.create({
+  name: "child",
+  secrets: { IDYL_API_KEY: "agent-key" },
+});
+```
+
+New Computers also receive any default Secrets you configured. Set
+`noDefaultSecrets: true` to skip them.
+
+Existing JSON key files still work with
+`new Idyl({ accessKey: process.env.IDYL_ACCESS_KEY })`. Choose one
+credential per client. People sign in through `idyl.identity`. Sign-in
+and authenticated resource calls use proof of possession (DPoP, RFC 9449).
+To supply tokens yourself, pass a `credential` built with `staticCredential`
+or `credentialSourceFunc`.
+
+### Managing keys
+
+Only a signed-in person with permission can create or revoke personal or
+service account keys. With an API key or a JSON key file, a client can call
+`idyl.accessKeys.list()` to list personal keys when permitted. Creating or
+revoking a key with either credential returns HTTP 403.
+
+To issue a personal API key, use a separate client, `signedIn`, authenticated
+with the person's sign-in session. Call
+`signedIn.accessKeys.createApiKey({ name: "agent" })` and store the returned
+`apiKey` securely. Its value is available only once.
 
 ## Errors
 

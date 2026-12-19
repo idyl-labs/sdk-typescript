@@ -4,6 +4,7 @@ import type {
   ComputerSleep,
   ComputerWake,
 } from "../api/computer-operations.js";
+import type { ReplaceComputerSecretDefaultsRequest } from "../api/computer-secrets.js";
 import type { ComputerSize } from "../api/billing.js";
 import type { Computer as ComputerRecord } from "../api/computer.js";
 import type { ListComputerSizesResponse } from "../api/computer-size.js";
@@ -54,6 +55,7 @@ import {
   type UsageOptions,
 } from "./common.js";
 import {
+  attachedOf,
   awakeOf,
   historyEntryOf,
   numberOf,
@@ -76,7 +78,11 @@ import {
   type ComputerSecretUse,
   type SecretAttachmentStatus,
 } from "./secrets.js";
-import { settingsRequest, updateRequest } from "./settings.js";
+import {
+  secretAttachments,
+  settingsRequest,
+  updateRequest,
+} from "./settings.js";
 import { computerConnector } from "../computer-connection/connector.js";
 import { connections, type Connections } from "./connections.js";
 import { openTerminal, type TerminalOptions } from "./terminal.js";
@@ -133,8 +139,9 @@ export interface ComputerInfo {
   /** The execution settings as stated. */
   readonly settings: ExecutionSettings;
   /**
-   * The settings its next start uses: those stated, with every default
-   * filled in. For display; absent when IDYL does not report them.
+   * The settings IDYL reports for the next start. The CPU allocation
+   * policy is absent when the tier decides. The entire view is absent
+   * when IDYL does not report effective settings.
    */
   readonly effectiveSettings?: ExecutionSettings;
   /**
@@ -258,6 +265,26 @@ export interface CreateComputerOptions
    * its image at each wake. Absent or `false`, it saves its whole system.
    */
   readonly workspaceOnly?: boolean;
+  /** Skip this Namespace's default Secrets. Explicit `secrets` still apply. */
+  readonly noDefaultSecrets?: boolean;
+}
+
+/** Default Secret references for future Computers, keyed by variable. */
+export interface ComputerSecretDefaults {
+  /** The revision to send when replacing these defaults. Empty when no defaults are set. */
+  readonly revision: string;
+  /** Stable Secret IDs and optional pinned versions by environment variable. */
+  readonly secrets: NonNullable<ExecutionSettings["secrets"]>;
+}
+
+/** Replace all defaults. Supply an empty object for `secrets` to clear them. */
+export interface ReplaceSecretDefaultsOptions extends CallOptions {
+  /** Pass the revision from `secretDefaults()`. Concurrent edits cause a conflict. */
+  readonly revision: string;
+  /** The complete set of Secret names or IDs by environment variable. */
+  readonly secrets: NonNullable<ComputerSettingsOptions["secrets"]>;
+  /** Allow programs on each Computer using the defaults to act with this key. */
+  readonly allowIdylApiKey?: boolean;
 }
 
 /** Forks a Computer. */
@@ -1611,6 +1638,12 @@ export interface Computers {
    * listed Computer belongs to another Account or Namespace
    */
   listPage(options?: PageOptions): Promise<Page<Computer>>;
+  /** Read the default Secret references for future Computers. Requires Namespace edit access. */
+  secretDefaults(options?: CallOptions): Promise<ComputerSecretDefaults>;
+  /** Replace the defaults. Existing Computers and forks keep their own settings. */
+  replaceSecretDefaults(
+    options: ReplaceSecretDefaultsOptions,
+  ): Promise<ComputerSecretDefaults>;
   /**
    * Every attachment of the Secret with this ID across the Namespace's
    * Computers that you may read, asleep or awake, ordered by Computer name
@@ -1753,6 +1786,18 @@ export function computers(
   });
   const service = async (options?: CallOptions) =>
     await serviceOf(fresh(), options);
+  const defaults = async (
+    options: CallOptions,
+    request?: ReplaceComputerSecretDefaultsRequest,
+  ) => {
+    const result = await (
+      await service(options)
+    ).secretDefaults(request, signalOf(options));
+    return Object.freeze({
+      revision: result.revision,
+      secrets: attachedOf(result.secrets),
+    });
+  };
   const listPage = async (
     options: PageOptions = {},
   ): Promise<Page<Computer>> => {
@@ -1780,7 +1825,7 @@ export function computers(
       const name = requireName(options.name);
       const spec = settingsRequest(options);
       const client = clientOf(options.client);
-      const { idempotencyKey, workspaceOnly } = options;
+      const { idempotencyKey, workspaceOnly, noDefaultSecrets } = options;
       const { computer } = await (
         await serviceOf(state, options)
       ).create(
@@ -1788,6 +1833,7 @@ export function computers(
           name,
           ...(Object.keys(spec).length === 0 ? {} : { spec }),
           ...(workspaceOnly === undefined ? {} : { workspaceOnly }),
+          ...(noDefaultSecrets === undefined ? {} : { noDefaultSecrets }),
           ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
           client,
         },
@@ -1812,6 +1858,15 @@ export function computers(
       const service = await serviceOf(state, options);
       const { computer } = await service.getById(id, signalOf(options));
       return await handleOf(state, computer, options);
+    },
+    secretDefaults: (options: CallOptions = {}) => defaults(options),
+    async replaceSecretDefaults(options: ReplaceSecretDefaultsOptions) {
+      const { revision, secrets, allowIdylApiKey } = options;
+      return await defaults(options, {
+        revision,
+        secrets: secretAttachments(secrets),
+        ...(allowIdylApiKey === undefined ? {} : { allowIdylApiKey }),
+      });
     },
     async secretUsage(secretId: string, options: UsageOptions = {}) {
       if (!isResourceId(secretId)) {

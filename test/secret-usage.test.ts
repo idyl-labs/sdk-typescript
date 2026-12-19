@@ -139,3 +139,104 @@ describe("a Secret's usage", () => {
     );
   });
 });
+
+describe("default Secrets", () => {
+  it("refuses an incomplete response or replacement instead of clearing the defaults", async () => {
+    const network = new FakeNetwork((request) =>
+      request.url.pathname.endsWith("/computer-default-secrets")
+        ? json({ revision: "" })
+        : undefined,
+    );
+    const { computers } = network.client();
+    await expect(computers.secretDefaults()).rejects.toThrow(
+      "invalid default Secrets response",
+    );
+    await expect(
+      // @ts-expect-error A caller without types must also supply the whole map.
+      computers.replaceSecretDefaults({ revision: "" }),
+    ).rejects.toThrow("secrets must be an object");
+  });
+
+  it("reads and replaces references using the scoped revision", async () => {
+    const requests: unknown[] = [];
+    const network = new FakeNetwork((request, body) => {
+      if (
+        request.url.pathname !==
+        `/v1/accounts/${accountId}/namespaces/default/computer-default-secrets`
+      )
+        return undefined;
+      if (request.method === "GET") return json({ revision: "", secrets: [] });
+      if (request.method !== "PUT") return undefined;
+      requests.push(body);
+      return json({
+        revision: COMPUTER_ID,
+        secrets: [{ env: "TOKEN", secret: { id: SECRET_ID, version: 3 } }],
+      });
+    });
+    const { computers } = network.client();
+    const empty = await computers.secretDefaults();
+    expect(empty).toEqual({ revision: "", secrets: {} });
+    const result = await computers.replaceSecretDefaults({
+      revision: empty.revision,
+      secrets: { TOKEN: { secret: "build", version: 3 } },
+    });
+    expect(result).toEqual({
+      revision: COMPUTER_ID,
+      secrets: { TOKEN: { secret: SECRET_ID, version: 3 } },
+    });
+    await expect(
+      computers.replaceSecretDefaults({
+        revision: result.revision,
+        secrets: { IDYL_API_KEY: SECRET_ID },
+      }),
+    ).rejects.toThrow("allowIdylApiKey");
+    await computers.replaceSecretDefaults({
+      revision: result.revision,
+      secrets: { IDYL_API_KEY: SECRET_ID },
+      allowIdylApiKey: true,
+    });
+    await computers.replaceSecretDefaults({
+      revision: result.revision,
+      secrets: {},
+    });
+    expect(requests).toEqual([
+      {
+        revision: "",
+        secrets: [{ env: "TOKEN", secret: { name: "build", version: 3 } }],
+      },
+      {
+        revision: COMPUTER_ID,
+        secrets: [{ env: "IDYL_API_KEY", secret: { id: SECRET_ID } }],
+        allowIdylApiKey: true,
+      },
+      { revision: COMPUTER_ID, secrets: [] },
+    ]);
+  });
+  it("skips defaults and keeps explicit Secret references on create", async () => {
+    let sent: unknown;
+    const network = new FakeNetwork((request, body) => {
+      if (request.method === "POST" && request.url.pathname === computersPath) {
+        sent = body;
+        return json({ computer: computerRecord() }, 201);
+      }
+      return undefined;
+    });
+    const { computers } = network.client();
+    await computers.create({
+      name: "api-dev",
+      noDefaultSecrets: true,
+      secrets: { IDYL_API_KEY: SECRET_ID },
+    });
+    expect(sent).toMatchObject({
+      noDefaultSecrets: true,
+      spec: {
+        execution: {
+          secrets: [{ env: "IDYL_API_KEY", secret: { id: SECRET_ID } }],
+        },
+      },
+    });
+    await expect(
+      computers.create({ name: "api-dev", env: { IDYL_API_KEY: "literal" } }),
+    ).rejects.toThrow("reserved");
+  });
+});

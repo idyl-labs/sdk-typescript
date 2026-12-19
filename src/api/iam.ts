@@ -19,21 +19,25 @@ export interface PublicJwk {
 }
 
 /**
- * Registers a public key as an access key. `name` is 1 to 128 characters.
+ * Registers a public key or issues a bearer API key. `name` is 1 to 128 characters.
  * `expiresAt` is an RFC 3339 instant; a key with none never expires. A field
  * left `undefined` is not sent. The private key is generated and kept by the
  * holder and is never sent; a public key registers once across the network.
  */
-export interface CreateAccessKeyRequest {
+export type CreateAccessKeyRequest = {
   readonly name: string;
   readonly description?: string;
-  readonly publicKey: PublicJwk;
   readonly expiresAt?: string;
-}
+} & (
+  | { readonly publicKey: PublicJwk; readonly bearer?: false }
+  | { readonly bearer: true; readonly publicKey?: never }
+);
 
 /** The registered key's record, under the wire key `accessKey`. */
 export interface CreateAccessKeyResponse {
   readonly accessKey: AccessKey;
+  /** Only on the response to bearer issuance. */
+  readonly apiKey?: string;
 }
 
 /** The access keys of one principal, under the wire key `accessKeys`. */

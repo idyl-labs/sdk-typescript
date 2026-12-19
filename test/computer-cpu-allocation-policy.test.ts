@@ -16,7 +16,6 @@ import {
   validateComputerExecutionSettings,
 } from "../src/resource/computer-execution-settings.js";
 import { decodeText } from "../src/internal/strictdecode.js";
-import { StrictDecodeError } from "../src/resource/decode-error.js";
 import { type JsonObject } from "../src/resource/json.js";
 import { json } from "./fakes/control-plane.js";
 import { FakeNetwork, computerRecord, computersPath } from "./fakes/network.js";
@@ -94,11 +93,10 @@ describe("CPU allocation policies", () => {
     );
   });
 
-  // Contract: an update states the policy after the tier, never as null; an
-  // empty policy states nothing; an unknown policy is refused under the
-  // update's own field, cpuAllocationPolicy.
+  // Null restores the tier's allocation. Empty leaves the policy unchanged.
   it("are changed by an update", () => {
     for (const request of [
+      { cpuAllocationPolicy: null },
       { cpuAllocationPolicy: "full-cores" },
       { cpuAllocationPolicy: "spread-cores" },
       { tier: "performance", cpuAllocationPolicy: "spread-cores" },
@@ -147,13 +145,16 @@ describe("CPU allocation policies", () => {
         updateComputerRequestShape,
       ),
     ).toEqual({ cpuAllocationPolicy: "full-cores" });
-    expect(() =>
+    expect(
       decodeText('{"cpuAllocationPolicy":null}', updateComputerRequestShape),
-    ).toThrow(StrictDecodeError);
+    ).toEqual({ cpuAllocationPolicy: null });
+    expect(encodeUpdateComputerRequest({ cpuAllocationPolicy: null })).toEqual({
+      cpuAllocationPolicy: null,
+    });
   });
 
-  // Contract: a read carries the policy the next start uses, a newer policy
-  // included, and writes it back as read.
+  // A read carries the stated policy, including an unfamiliar one, and
+  // writes it back as read.
   it("are read from a Computer", () => {
     const read = decodeComputer({
       ...computerRecord(),
@@ -188,10 +189,9 @@ describe("CPU allocation policies", () => {
 });
 
 describe("Computer CPU allocation policies", () => {
-  // Contract: a create states the policy under
-  // spec.execution.cpuAllocationPolicy; a create that states none sends no
-  // policy and runs under full-cores; an unknown policy is refused before
-  // any request.
+  // A create sends an explicit policy in spec.execution.cpuAllocationPolicy
+  // and omits the field when the tier decides. An unknown policy is refused
+  // before any request.
   it("are stated on create", async () => {
     const bodies: unknown[] = [];
     const network = new FakeNetwork((request, body) => {
@@ -242,6 +242,7 @@ describe("Computer CPU allocation policies", () => {
     });
     const computer = await network.client().computers.get("api-dev");
     await computer.update({ cpuAllocationPolicy: "spread-cores" });
+    await computer.update({ cpuAllocationPolicy: null });
     await computer.update({ cpuAllocationPolicy: "full-cores", size: "small" });
     const unknown = "no-such-policy" as "full-cores";
     await expect(
@@ -251,12 +252,13 @@ describe("Computer CPU allocation policies", () => {
     );
     expect(sent).toEqual([
       { cpuAllocationPolicy: "spread-cores", client: "sdk" },
+      { cpuAllocationPolicy: null, client: "sdk" },
       { cpuAllocationPolicy: "full-cores", size: "small", client: "sdk" },
     ]);
   });
 
-  // Contract: the snapshot reports the policy as stated and the policy the
-  // next start uses; a Computer that reports none hands on none.
+  // Both views omit the policy when the tier decides, even when the
+  // effective settings include other defaults.
   it("are read in the snapshot", async () => {
     const network = new FakeNetwork((request) =>
       request.url.pathname === `${computersPath}/api-dev`
@@ -270,7 +272,15 @@ describe("Computer CPU allocation policies", () => {
               },
             }),
           })
-        : json({ computer: computerRecord() }),
+        : json({
+            computer: computerRecord({
+              executionSettings: {
+                revision: 1,
+                pending: false,
+                effective: { tier: "best-available" },
+              },
+            }),
+          }),
     );
     const { computers } = network.client();
     const computer = await computers.get("api-dev");
@@ -282,5 +292,8 @@ describe("Computer CPU allocation policies", () => {
     });
     const fresh = await computers.get("tools");
     expect(fresh.snapshot.settings.cpuAllocationPolicy).toBeUndefined();
+    expect(fresh.snapshot.effectiveSettings).toEqual({
+      tier: "best-available",
+    });
   });
 });

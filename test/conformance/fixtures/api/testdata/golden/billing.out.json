@@ -7,11 +7,11 @@
     "spendCapMicros": 0
   },
   "status": {
-    "plan": "max",
+    "plan": "ultra",
     "periodStart": "2026-10-12T00:00:00Z",
     "periodEnd": "2026-11-12T00:00:00Z",
-    "allowanceMicros": 100000000,
-    "usedMicros": 100000000,
+    "allowanceMicros": 500000000,
+    "usedMicros": 500000000,
     "extraBalanceMicros": 0,
     "extraBoughtMicros": 0,
     "standing": "out",
@@ -19,6 +19,10 @@
     "renewal": "ok",
     "largestSize": "xl",
     "highestTier": "performance",
+    "cpuAllocationPolicies": [
+      "full-cores",
+      "spread-cores"
+    ],
     "storedData": "10Gi",
     "hasInvoices": true,
     "sizePlans": [

@@ -47,11 +47,10 @@ export interface ExecutionSettings {
    * different physical core where the machine has room, which suits work
    * that runs many threads at once; other `spread-cores` Computers may use
    * the other threads of those cores, and the machine may move the
-   * Computer's threads to other cores while the Computer runs. The settings
-   * as stated leave the policy out when they state none; the effective
-   * settings hold the policy the next start uses, `full-cores` when none is
-   * stated. A policy this package does not name is carried unchanged from
-   * IDYL's report.
+   * Computer's threads to other cores while the Computer runs. Both the
+   * stated and effective settings omit the policy when the tier decides.
+   * A policy this package does not name is carried unchanged from IDYL's
+   * report.
    */
   readonly cpuAllocationPolicy?: string;
   /**
@@ -324,24 +323,24 @@ function attachmentsOf(
  * The public view of Secret attachments, by variable. A read names each
  * Secret by ID; a name is shown only where IDYL reported one in its place.
  */
-function attachedOf(
+export function attachedOf(
   attachments: readonly ComputerSecretAttachment[],
 ): Readonly<
   Record<string, { readonly secret: string; readonly version?: number }>
 > {
-  const attached: Record<
-    string,
-    { readonly secret: string; readonly version?: number }
-  > = {};
-  for (const { env, secret } of attachments) {
-    attached[env] = Object.freeze({
-      secret: secret.id ?? secret.name ?? "",
-      ...(secret.version === undefined
-        ? {}
-        : { version: numberOf(secret.version) }),
-    });
-  }
-  return Object.freeze(attached);
+  return Object.freeze(
+    Object.fromEntries(
+      attachments.map(({ env, secret }) => [
+        env,
+        Object.freeze({
+          secret: secret.id ?? secret.name ?? "",
+          ...(secret.version === undefined
+            ? {}
+            : { version: numberOf(secret.version) }),
+        }),
+      ]),
+    ),
+  );
 }
 
 /** The public view of execution settings. */

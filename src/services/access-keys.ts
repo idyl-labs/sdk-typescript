@@ -22,11 +22,11 @@ import { parseAccessKeyId } from "../resource/uuid-id.js";
 export interface AccessKeysService {
   /** The calling person's access key records. */
   list(options?: RequestOptions): Promise<readonly AccessKey[]>;
-  /** Registers the public key the request names as an access key. */
+  /** Registers a public key or issues a bearer API key. */
   create(
     request: CreateAccessKeyRequest,
     options?: RequestOptions,
-  ): Promise<AccessKey>;
+  ): Promise<CreateAccessKeyResponse>;
   /** Revokes one access key. */
   revoke(accessKeyId: string, options?: RequestOptions): Promise<void>;
 }
@@ -51,18 +51,17 @@ export function accessKeysService(state: ServiceState): AccessKeysService {
     async create(
       request: CreateAccessKeyRequest,
       options: RequestOptions = {},
-    ): Promise<AccessKey> {
+    ): Promise<CreateAccessKeyResponse> {
       const response = await transport.json<CreateAccessKeyResponse>(
         "POST",
         endpoints.api,
         ACCESS_KEYS,
         { body: request, ...signalOption(options.signal) },
       );
-      return unwrapObject(
-        response,
-        "accessKey",
-        "create access key",
-      ) as AccessKey;
+      // Only the public client selects fields for the caller. Keep the
+      // one-time value on the creation envelope until that point.
+      unwrapObject(response, "accessKey", "create access key");
+      return response;
     },
     async revoke(
       accessKeyId: string,
