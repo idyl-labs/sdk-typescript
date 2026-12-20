@@ -1056,15 +1056,18 @@ class Connector implements ComputerConnector {
       const docked = this.#dock(trust, closing, backoff);
       // The edge's backoff also gates placement so a grant never spends
       // its lifetime waiting for a connection attempt to be allowed.
-      const canCreate = Promise.race([
-        Promise.all([trust, backoff]),
-        docked,
-      ]).then(() => undefined);
+      // Once renewal has failed, even a later cold open needs proof of
+      // admission before it spends a session grant.
+      const canCreate = this.#failure
+        ? docked
+        : Promise.race([Promise.all([trust, backoff]), docked]);
       void canCreate.catch(() => undefined);
       const ready = { canCreate, docked };
       this.#ready = ready;
-      ready.docked.catch(() => {
-        if (this.#ready === ready) this.#ready = undefined;
+      docked.catch((error: unknown) => {
+        if (this.#ready !== ready) return;
+        this.#ready = undefined;
+        if (this.#failure) this.#failed(error, RENEW_PAUSE_MAX_MS);
       });
     }
     return this.#ready;
@@ -2080,11 +2083,7 @@ class Connector implements ComputerConnector {
     void renewing.then(settled, (error: unknown) => {
       settled();
       if (this.#current !== state || closing.aborted) return;
-      this.#failure =
-        error instanceof Error
-          ? error
-          : new Error("client certificate renewal failed", { cause: error });
-      this.#asked = Date.now() + reattachPause(0, error, Infinity);
+      this.#failed(error, 0);
       const when = Math.max(
         this.#notBeforeMs,
         Date.now() + reattachPause(pause, error, Infinity),
@@ -2092,6 +2091,14 @@ class Connector implements ComputerConnector {
       if (when < boundary)
         this.#schedule(state, when, Math.min(pause * 2, RENEW_PAUSE_MAX_MS));
     });
+  }
+
+  #failed(error: unknown, pause: number): void {
+    this.#failure =
+      error instanceof Error
+        ? error
+        : new Error("client certificate renewal failed", { cause: error });
+    this.#asked = Date.now() + reattachPause(pause, error, Infinity);
   }
 
   #retire(state: Docked): void {

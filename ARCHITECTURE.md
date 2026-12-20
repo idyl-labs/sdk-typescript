@@ -324,6 +324,9 @@ the dock carrying the sessions. It closes on welcome. The original dock
 can admit sessions until expiry. After that, admission requires a fresh
 certificate. Once the requested pause has elapsed, new sessions can prompt
 one shared attempt. Background recovery ends one session lease after expiry.
+Later opens wait for admission before requesting a session. If that attempt
+fails, they share a pause of 150 to 300 seconds or the longer interval the
+platform requested. A successful admission clears the pause.
 An idle connector keeps its dock until expiry. Using it resumes renewal
 in the background.
 

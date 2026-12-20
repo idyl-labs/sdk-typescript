@@ -954,6 +954,77 @@ describe("client dock succession", () => {
     }
   });
 
+  it("keeps late opens behind certification after background recovery ends", async () => {
+    timers();
+    let failure: Error = new Error("issuer unavailable");
+    let attempts = 0;
+    let down = true;
+    let checks = 0;
+    const options = {
+      trustFloor: {
+        accept: () => {
+          checks++;
+          return Promise.resolve();
+        },
+      },
+      certificateGate: Promise.resolve(),
+      certifying: () => {
+        if (++attempts > 1 && down) throw failure;
+      },
+    };
+    const { connector, creates } = await harness(options);
+    try {
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(shell.output, 1);
+      await vi.advanceTimersByTimeAsync(2 * half + 181_000);
+      const before = attempts;
+      let resume!: () => void;
+      options.certificateGate = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const open = () =>
+        connector.open(OTHER, { mode: "exec", command: ["true"] });
+      const verified = checks;
+      const pending = expect(open()).rejects.toBe(failure);
+      await settle(() => checks > verified);
+      await vi.advanceTimersByTimeAsync(0);
+      const beforeReply = creates.length;
+      resume();
+      await pending;
+      expect(checks).toBeGreaterThan(verified);
+      expect(beforeReply).toBe(1);
+      expect(creates).toHaveLength(1);
+      await expect(open()).rejects.toBe(failure);
+      expect(attempts).toBe(before + 1);
+      // A later attempt can extend the pause. Nothing left in the
+      // background spends that time sending more requests.
+      await vi.advanceTimersByTimeAsync(300_000);
+      failure = new ApiError({
+        status: 503,
+        message: "",
+        retryAfterMs: 360_000,
+      });
+      await expect(open()).rejects.toBe(failure);
+      down = false;
+      await vi.advanceTimersByTimeAsync(359_999);
+      await expect(open()).rejects.toBe(failure);
+      expect(attempts).toBe(before + 2);
+      expect(creates).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      const next = await open();
+      expect(creates).toHaveLength(2);
+      next.close();
+      shell.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
   it("allows only one early renewal across successive bursts of expired opens", async () => {
     timers();
     const random = vi.spyOn(Math, "random").mockReturnValue(0);
