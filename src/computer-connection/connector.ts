@@ -581,7 +581,6 @@ interface Docked {
   /** Undefined while upkeep rests on an idle dock. */
   used: boolean | undefined;
   readonly trust: SessionTrust;
-  readonly chain: readonly Uint8Array[];
   /** The client service lane profile the dock's edge serves; empty for none. */
   readonly serviceLaneProfile: string;
 }
@@ -915,7 +914,7 @@ class Connector implements ComputerConnector {
   // the next session docks again.
   #ready:
     | {
-        readonly canCreate: Promise<void>;
+        readonly canCreate: Promise<unknown>;
         readonly docked: Promise<Docked>;
       }
     | undefined;
@@ -940,7 +939,12 @@ class Connector implements ComputerConnector {
     this.#o = options;
     this.#changes = new Listening({
       docked: async () => {
-        const { dock, trust, chain, serviceLaneProfile } = await this.#state();
+        const {
+          dock,
+          trust,
+          certificate: { chain },
+          serviceLaneProfile,
+        } = await this.#state();
         return {
           dock,
           chain,
@@ -1038,11 +1042,7 @@ class Connector implements ComputerConnector {
           }
         }
         const docked = this.#renewing;
-        if (docked !== undefined) {
-          const canCreate = docked.then(() => undefined);
-          void canCreate.catch(() => undefined);
-          return { canCreate, docked };
-        }
+        if (docked !== undefined) return { canCreate: docked, docked };
       }
       this.#retire(current);
     }
@@ -2179,7 +2179,6 @@ class Connector implements ComputerConnector {
     const state: Docked = {
       dock,
       trust: verified,
-      chain: certificate.chain,
       certificate,
       streams: 0,
       used: false,
@@ -2352,7 +2351,11 @@ class Connector implements ComputerConnector {
       const closing = this.#closing.signal;
       const owner = this.#startup();
       const state = await owner.docked;
-      const { dock, trust, chain } = state;
+      const {
+        dock,
+        trust,
+        certificate: { chain },
+      } = state;
       const node = at.placement.node;
       const openOn = (lane: number): Promise<number> => {
         if (this.#current !== state)

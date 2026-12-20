@@ -312,18 +312,20 @@ knows nothing of sessions: a stream is a byte pipe the page frames.
 docks. While sessions are active, the connector requests a certificate
 halfway to expiry and uses the same key to identify the dock it replaces.
 Further sessions use the successor. A replaced dock stays open while it
-carries streams and closes after its last one ends; if the edge ends it
-first, its sessions are reattached as on any lost dock. The session's own
-permission and the connection must still hold. If certification fails,
-the connector retries in the background, after a pause that doubles from
-100 ms to at most five minutes, drawn from the upper half of its bound and
-never shorter than the platform asks. Near expiry it can name a successor
-using the same certificate. That dock admits sessions until the
-certificate expires. After expiry, admission requires a fresh certificate:
-a session can start a renewal once the requested pause has elapsed.
-Sessions opened together share that request. An
-idle connector keeps its dock until expiry. A session that uses the dock
-resumes renewal in the background.
+carries streams and closes after the last one ends. If the edge closes it
+first, its sessions reattach as on any lost dock. Each session still needs
+permission and a live connection.
+
+If certification fails, the connector retries in the background. It waits
+60 to 120 seconds, then 120 to 240 seconds and finally 150 to 300 seconds
+between attempts. A longer pause requested by the platform takes priority.
+Just before expiry, a successor using the current certificate can protect
+the dock carrying the sessions. It closes on welcome. The original dock
+can admit sessions until expiry. After that, admission requires a fresh
+certificate. Once the requested pause has elapsed, new sessions can prompt
+one shared attempt. Background recovery ends one session lease after expiry.
+An idle connector keeps its dock until expiry. Using it resumes renewal
+in the background.
 
 `open` sends the session's create and its
 stream at the same time, named by one request ID that is also the
