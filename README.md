@@ -23,13 +23,22 @@ no runtime dependencies.
 
 ## Quickstart
 
-Run an evaluation script in a fresh Computer and print what it reports. You
-need Node.js 22.3 or later and an API key. Sign in to the
-[IDYL Console](https://console.idyl.sh), open **Account → API keys**,
-then select **Create API key**. Enter `quickstart`, choose an expiry
-and select **Create**. Copy the key into your secret manager as
-`IDYL_API_KEY` before closing the dialog. You cannot retrieve it later.
-Keep it out of client-side code, logs and source control.
+Run an evaluation script in a fresh Computer and print what it reports.
+You need Node.js 22.3 or later and the IDYL CLI.
+
+Sign in as a person to create an API key. Leave `IDYL_API_KEY`,
+`IDYL_ACCESS_KEY` and `IDYL_ACCESS_KEY_FILE` unset in this terminal.
+Choose a new file outside your repository.
+
+```sh
+idyl login
+idyl api-key create --name quickstart --expires 24h --key-file "$HOME/quickstart.key"
+```
+
+The CLI writes the key to the file. You cannot retrieve the value again.
+Store the file's contents in your secret manager as `IDYL_API_KEY`, then
+remove the local file. Keep the key out of client-side code, logs and
+source control.
 
 From an empty directory, install the package and write the script the
 Computer runs:
