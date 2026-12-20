@@ -30,7 +30,12 @@ import {
 } from "../api/computer-session.js";
 import { validateWorkloadSessionTerminalProfile } from "../api/workload-session.js";
 import { ApiError, TransportError } from "../errors.js";
-import { abortReason, abortable, delay } from "../internal/abort.js";
+import {
+  abortReason,
+  abortable,
+  delay,
+  managedSignal,
+} from "../internal/abort.js";
 import {
   isComputerSessionId,
   type ComputerSessionId,
@@ -117,12 +122,15 @@ export interface PlacedSessionTrust {
 /** The platform requests the connector makes, with the page's credential. */
 export interface ConnectorApi {
   /** Issues a client certificate for a DER certificate request. */
-  certify(request: Uint8Array): Promise<IssuedCertificate>;
+  certify(
+    request: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<IssuedCertificate>;
   /**
    * The session trust of the Zone that serves the Account, with that Zone
    * as the client's placement names it.
    */
-  sessionTrust(): Promise<PlacedSessionTrust>;
+  sessionTrust(signal?: AbortSignal): Promise<PlacedSessionTrust>;
   /** Creates a session of a Computer. */
   createSession(
     computer: string,
@@ -528,14 +536,10 @@ const RENEW_EVERY_MS = 60_000;
 const REATTACH_PAUSE_MS = 100;
 const REATTACH_PAUSE_MAX_MS = 2_000;
 const REATTACH_ASKED_MAX_MS = 30_000;
-/**
- * The longest bound of the pause between attempts to renew a client
- * certificate, in milliseconds. A renewal that fails waits from
- * {@link REATTACH_PAUSE_MS}, doubled after each failure up to this bound,
- * drawn from the upper half of its bound, and at least as long as the
- * platform asks; the final opening before the certificate ends keeps its
- * own time.
- */
+// Leave the issuer at least a minute after a failure. Draw from the
+// upper half of the bound and double it up to five minutes. A longer
+// pause requested by the issuer also applies after expiry.
+const RENEW_PAUSE_MS = 2 * RENEW_EVERY_MS;
 const RENEW_PAUSE_MAX_MS = 300_000;
 /**
  * How long one reattach's grant is tried before another is created, in
@@ -921,7 +925,8 @@ class Connector implements ComputerConnector {
   #upkeep: ReturnType<typeof setTimeout> | undefined;
   // The renewal in flight, and the pause bound the next renewal starts from.
   #renewing: Promise<Docked> | undefined;
-  #pause = REATTACH_PAUSE_MS;
+  #pause = RENEW_PAUSE_MS;
+  #prompted = false;
   // The earliest time the last failed renewal's answer allows another.
   #asked = 0;
   #current: Docked | undefined;
@@ -1026,8 +1031,11 @@ class Connector implements ComputerConnector {
         if (this.#renewing === undefined) {
           if (Date.now() < Math.max(this.#notBeforeMs, this.#asked))
             throw failure;
-          if (current.used || this.#active())
+          if (this.#active()) {
+            if (this.#prompted) throw failure;
+            this.#prompted = true;
             this.#renewDock(current, this.#pause);
+          }
         }
         const docked = this.#renewing;
         if (docked !== undefined) {
@@ -1039,6 +1047,8 @@ class Connector implements ComputerConnector {
       this.#retire(current);
     }
     if (this.#ready === undefined) {
+      if (this.#failure !== undefined && Date.now() < this.#asked)
+        throw this.#failure;
       const closing = this.#closing.signal;
       const wait = this.#notBeforeMs - Date.now();
       const backoff = wait > 0 ? delay(wait, closing) : undefined;
@@ -1899,7 +1909,10 @@ class Connector implements ComputerConnector {
     clearTimeout(this.#upkeep);
     this.#ready = undefined;
     this.#current = undefined;
+    this.#renewing = undefined;
     this.#failure = undefined;
+    this.#asked = 0;
+    this.#prompted = false;
     this.#connections.clear();
     for (const dock of this.#docks.keys()) this.#closeDock(dock);
     this.#docks.clear();
@@ -1953,8 +1966,8 @@ class Connector implements ComputerConnector {
   }
 
   /** Verifies the signed trust for the client’s Zone and enforces its floor. */
-  async #verifiedTrust(): Promise<SessionTrust> {
-    const placed = await this.#o.api.sessionTrust();
+  async #verifiedTrust(signal?: AbortSignal): Promise<SessionTrust> {
+    const placed = await this.#o.api.sessionTrust(signal);
     if (placed.scope === "") {
       throw new SessionTrustError(
         "the client's placement names no session trust scope",
@@ -1973,7 +1986,7 @@ class Connector implements ComputerConnector {
 
   // Use the existing credential's end for both the renewal and the final
   // chance to name a successor. Only one callback is armed at a time.
-  #schedule(state: Docked, at: number, pause = REATTACH_PAUSE_MS): void {
+  #schedule(state: Docked, at: number, pause = RENEW_PAUSE_MS): void {
     clearTimeout(this.#upkeep);
     this.#pause = pause;
     this.#upkeep = setTimeout(
@@ -2037,14 +2050,30 @@ class Connector implements ComputerConnector {
     // A silent request cannot postpone the last opening or extend the
     // recovery window. Only an earlier retry replaces this timer.
     const boundary = now < last ? last : until;
+    const floor = Math.max(this.#asked, this.#notBeforeMs);
+    if (floor > now) {
+      this.#schedule(state, Math.min(boundary, floor), pause);
+      return;
+    }
     this.#schedule(state, boundary, pause);
-    const renewing = this.#dock(
-      this.#verifiedTrust(),
+    // End the attempt before the next boundary. A late answer cannot
+    // publish a dock or strand a session waiting for recovery.
+    const attempt = managedSignal(
       closing,
-      undefined,
-      state,
+      Math.min(30_000, boundary - now),
+      "client certificate renewal timed out",
+    );
+    const renewing = abortable(
+      this.#dock(
+        this.#verifiedTrust(attempt.signal),
+        attempt.signal,
+        undefined,
+        state,
+      ),
+      attempt.signal,
     );
     const settled = () => {
+      attempt.cleanup();
       if (this.#renewing === renewing) this.#renewing = undefined;
     };
     this.#renewing = renewing;
@@ -2069,7 +2098,7 @@ class Connector implements ComputerConnector {
     if (this.#current === state) {
       this.#ready = undefined;
       this.#current = undefined;
-      this.#failure = undefined;
+      this.#renewing = undefined;
       this.#connections.clear();
       clearTimeout(this.#upkeep);
     }
@@ -2100,7 +2129,8 @@ class Connector implements ComputerConnector {
   ): Promise<Docked> {
     if (backoff !== undefined) await backoff;
     const [certificate, verified] = await Promise.all([
-      held ?? this.#start().then((request) => this.#o.api.certify(request)),
+      held ??
+        this.#start().then((request) => this.#o.api.certify(request, closing)),
       trust,
     ]);
     closing.throwIfAborted();
@@ -2139,6 +2169,13 @@ class Connector implements ComputerConnector {
       this.#closeDock(dock);
       throw new Error("the dock was replaced");
     }
+    if (held !== undefined && previous !== undefined) {
+      // Only the predecessor is protected at their common deadline.
+      // It stays open for new streams until then. The empty successor
+      // has served its purpose as soon as its welcome arrives.
+      this.#closeDock(dock);
+      return previous;
+    }
     const state: Docked = {
       dock,
       trust: verified,
@@ -2151,7 +2188,9 @@ class Connector implements ComputerConnector {
     };
     this.#docks.set(dock, state);
     this.#current = state;
-    if (held === undefined) this.#failure = undefined;
+    this.#failure = undefined;
+    this.#asked = 0;
+    this.#prompted = false;
     if (previous !== undefined) {
       this.#connections.clear();
       this.#ready = {
@@ -2175,12 +2214,7 @@ class Connector implements ComputerConnector {
     this.#renewer ??= setInterval(() => {
       this.#renew();
     }, this.#o.renewEveryMs ?? RENEW_EVERY_MS);
-    const next =
-      held === undefined
-        ? (received + certificate.notAfterMs) / 2
-        : certificate.notAfterMs;
-    // A dock on the held certificate keeps the renewal pause reached.
-    this.#schedule(state, next, held && this.#pause);
+    this.#schedule(state, (received + certificate.notAfterMs) / 2);
     return state;
   }
 

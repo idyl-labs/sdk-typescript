@@ -870,8 +870,130 @@ describe("client dock succession", () => {
     }
   });
 
+  it("keeps a second Computer on the protected dock during the final seconds", async () => {
+    timers();
+    let available = true;
+    const { worker, connector, creates } = await harness({
+      certifying: () => {
+        if (!available) throw new Error("unavailable");
+      },
+    });
+    try {
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(shell.output, 1);
+      available = false;
+      await vi.advanceTimersByTimeAsync(2 * half - 20_000);
+      await settle(() => openings(worker).length === 2, 500);
+      expect(openings(worker)[1]?.predecessor).toBe(1);
+      const pipe = await connector.open(OTHER, {
+        mode: "exec",
+        command: ["cat"],
+      });
+      pipe.write(enc.encode("before"));
+      await first(pipe.output, 2);
+      await vi.advanceTimersByTimeAsync(20_000);
+      // The last connection made with the expiring certificate has no
+      // successor of its own. Only the predecessor can keep streams.
+      if (!closed(worker).includes(2)) worker.loseDock(2);
+      pipe.write(enc.encode("after"));
+      expect(await first(pipe.output, 1)).toEqual([
+        { type: "stdout", data: enc.encode("after") },
+      ]);
+      expect(paths(worker)).toEqual([1, 1]);
+      expect(creates).toHaveLength(2);
+      pipe.close();
+      shell.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it("keeps an issuer pause longer than both expiry and the recovery window", async () => {
+    timers();
+    const failure = new ApiError({
+      status: 503,
+      message: "",
+      retryAfterMs: 2_400_000,
+    });
+    let attempts = 0;
+    const { worker, connector, creates } = await harness({
+      certifying: () => {
+        if (++attempts === 2) throw failure;
+      },
+    });
+    try {
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(shell.output, 1);
+      await vi.advanceTimersByTimeAsync(2 * half + 1_000);
+      await settle(() => openings(worker).length >= 2, 500);
+      const open = () =>
+        connector.open(OTHER, { mode: "exec", command: ["true"] });
+      expect(attempts).toBe(2);
+      await expect(open()).rejects.toBe(failure);
+      await vi.advanceTimersByTimeAsync(598_999);
+      await expect(open()).rejects.toBe(failure);
+      expect(creates).toHaveLength(1);
+      expect(attempts).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      const next = await open();
+      expect(attempts).toBe(3);
+      shell.close();
+      next.close();
+    } finally {
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it("allows only one early renewal across successive bursts of expired opens", async () => {
+    timers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    const failure = new Error("issuer unavailable");
+    let attempts = 0;
+    const { connector, creates } = await harness({
+      certifying: () => {
+        if (++attempts > 1) throw failure;
+      },
+    });
+    try {
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(shell.output, 1);
+      await vi.advanceTimersByTimeAsync(2 * half + 1_000);
+      const before = attempts;
+      for (let i = 0; i < 3; i++) {
+        const burst = Array.from({ length: 64 }, () =>
+          expect(
+            connector.open(OTHER, { mode: "exec", command: ["true"] }),
+          ).rejects.toBe(failure),
+        );
+        await Promise.all(burst);
+      }
+      expect(attempts).toBe(before + 1);
+      expect(creates).toHaveLength(1);
+      shell.close();
+    } finally {
+      random.mockRestore();
+      connector.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
   it("retries one failed renewal before the final opening", async () => {
     timers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
     let attempts = 0;
     const { worker, connector } = await harness({
       certifying: () => {
@@ -884,14 +1006,15 @@ describe("client dock succession", () => {
         ...TERMINAL,
       });
       await first(shell.output, 1);
-      await vi.advanceTimersByTimeAsync(2 * half - 31_000);
+      // Stop at the retry while the real trust check runs on the fake clock.
+      await vi.advanceTimersByTimeAsync(half + 60_000);
       await settle(() => openings(worker).length === 2, 500);
       expect(attempts).toBe(3);
       expect(openings(worker).map((r) => r.predecessor)).toEqual([
         undefined,
         1,
       ]);
-      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(half - 89_000);
       const next = await connector.open(OTHER, {
         mode: "exec",
         command: ["true"],
@@ -900,6 +1023,7 @@ describe("client dock succession", () => {
       next.close();
       shell.close();
     } finally {
+      random.mockRestore();
       connector.close();
       await vi.advanceTimersByTimeAsync(0);
       expect(vi.getTimerCount()).toBe(0);
@@ -907,13 +1031,12 @@ describe("client dock succession", () => {
   });
 
   // Contract: while the issuer fails, the pause between renewals doubles
-  // from 100 ms to at most five minutes, each drawn from the upper half of
+  // from two minutes to at most five minutes, each drawn from the upper half of
   // its bound, and a pause the platform asks for is kept in full; the final
   // opening on the held certificate still happens 30 s before it ends.
   for (const [name, failure, expected] of [
-    // At half-life, twelve more while the bound doubles to 204.8 s, then
-    // one every 150 s until the final opening.
-    ["fails", new Error("unavailable"), 23],
+    // At half-life, again after 60 s and 120 s, then every 150 s.
+    ["fails", new Error("unavailable"), 13],
     [
       "asks for ten minutes",
       new ApiError({ status: 503, message: "", retryAfterMs: 600_000 }),
@@ -993,7 +1116,7 @@ describe("client dock succession", () => {
         expect(Date.now()).toBe(at);
         expect(attempts).toBe(before + 1);
         expect(openings(worker)).toHaveLength(3);
-        expect(openings(worker)[2]?.predecessor).toBe(2);
+        expect(openings(worker)[2]?.predecessor).toBe(1);
         expect(paths(worker).slice(-count)).toEqual(Array(count).fill(3));
         for (const s of opened) s.close();
         shell.close();
@@ -1125,12 +1248,12 @@ describe("client dock succession", () => {
         mode: "exec",
         command: ["true"],
       });
-      expect(paths(worker)).toEqual([1, 2]);
+      expect(paths(worker)).toEqual([1, 1]);
       admitted.close();
-      worker.endSessionStream(2, 0);
+      worker.endSessionStream(1, 1);
       expect(creates).toHaveLength(2);
       await vi.advanceTimersByTimeAsync(1);
-      worker.loseDock(2);
+      expect(closed(worker)).toContain(2);
       pipe.write(enc.encode("b"));
       expect(await first(pipe.output, 1)).toEqual([
         { type: "stdout", data: enc.encode("b") },
@@ -1140,11 +1263,12 @@ describe("client dock succession", () => {
       ).rejects.toBe(failure);
       expect(creates).toHaveLength(2);
       available = true;
+      await vi.advanceTimersByTimeAsync(180_000);
       const next = await connector.open(COMPUTER, {
         mode: "shell",
         ...TERMINAL,
       });
-      expect(paths(worker)).toEqual([1, 2, 3]);
+      expect(paths(worker)).toEqual([1, 1, 3]);
       next.close();
       pipe.close();
     } finally {
