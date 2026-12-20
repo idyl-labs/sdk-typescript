@@ -1,5 +1,5 @@
 {
-  "revision": "ec871f9acabdc3492d6c32cca6eeee1c2a4fd8aa",
+  "revision": "846b000c6bef5815405baaa8559a4f2a8d4c0a4e",
   "files": {
     "api/testdata/golden/api-key.create.json": "e8eeced9e265cd2429fbe20d31ca55bd8b575c0dd8d9e9c97e15939d7762a2de",
     "api/testdata/golden/api-key.exchange.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
@@ -153,6 +153,7 @@
     "api/testdata/golden/computer.session-notebook-request.json": "97cdd65358dabc05779f9a210dc0caf4ed3bbca29a83292f50dbb3e2c2a7f9a0",
     "api/testdata/golden/computer.storage-names.json": "8dc7e0acd32a8386f438b6d028326ea0e68ef98e91acb67592231f3caebb7193",
     "api/testdata/golden/computer.terminating.json": "4a0dac5cfcb19d5f2806f17cf3dc0730c1f0a45c17c75a0bfc0dfab1ab97bb14",
+    "api/testdata/golden/computer.unreachable.json": "dd95e092b9c82ebefb8c5637e5d8b0e7e6860408f50c101b7357cf3d35165a22",
     "api/testdata/golden/computer.update-computer-default-request.json": "624a5c21341208ce41980eb353037d7c088a32864cfb0cb3e9e52398b5b7e4c6",
     "api/testdata/golden/computer.update-computer-request.json": "b9ee64737c5630b19ee68e3f91a2aeccef0a622b346f16df6b280c4697d2d251",
     "api/testdata/golden/computer.update-identity-default-request.json": "4ad834f8fc1ba88af1174c1ce0bddd994c77ae5c086dc2f716dfde91d00fc707",

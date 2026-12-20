@@ -289,6 +289,7 @@ describe("Computer sessions", () => {
       WaitingForVersion: "progressing",
       PROFILE_FITS_NO_HOST: "blocked",
       WAKE_TIMEOUT: "transient",
+      COMPUTER_UNREACHABLE: "transient",
       EXECUTION_NOT_ENABLED: "blocked",
       OUT_OF_USAGE: "blocked",
       ACCOUNT_UNAVAILABLE: "blocked",

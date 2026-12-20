@@ -85,6 +85,8 @@ export type ComputerCellState =
  *   Subnet.
  * - `execution-not-enabled`: the Computer's Namespace stopped having
  *   execution turned on in the Subnet before the session started.
+ * - `computer-unreachable`: the machine did not answer while the session
+ *   was starting.
  * - `wake-timeout`: the Computer was not ready by the session's ready
  *   deadline.
  * - `out-of-usage`: the Computer's Account had used its month's allowance
@@ -128,6 +130,7 @@ export type ComputerCellErrorReason =
   | "fits-no-host"
   | "execution-not-enabled"
   | "wake-timeout"
+  | "computer-unreachable"
   | "out-of-usage"
   | "account-unavailable"
   | "isolation-class-not-admitted"
@@ -260,6 +263,7 @@ export const validateComputerCellErrorReason: (
   "fits-no-host",
   "execution-not-enabled",
   "wake-timeout",
+  "computer-unreachable",
   "out-of-usage",
   "account-unavailable",
   "isolation-class-not-admitted",

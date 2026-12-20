@@ -154,6 +154,7 @@ export function validateComputerPhase(phase: ComputerPhase): void {
  * - `running`: execution is in progress.
  * - `waiting`: execution is suspended until something it waits on happens.
  *   No compute is held for it while it waits.
+ * - `unreachable`: the machine is not answering. Execution may continue.
  *
  * The union is open: a token the platform reports that this SDK does not
  * know is carried as a string; {@link validateComputerExecution} judges
@@ -161,7 +162,11 @@ export function validateComputerPhase(phase: ComputerPhase): void {
  * running.
  */
 export type ComputerExecution =
-  "dormant" | "running" | "waiting" | (string & Record<never, never>);
+  | "dormant"
+  | "running"
+  | "waiting"
+  | "unreachable"
+  | (string & Record<never, never>);
 
 /**
  * Judges that the execution state is one this SDK names. The empty string
@@ -173,6 +178,7 @@ export function validateComputerExecution(execution: ComputerExecution): void {
     case "dormant":
     case "running":
     case "waiting":
+    case "unreachable":
       return;
     case "":
       throw new TypeError("computer execution is required");

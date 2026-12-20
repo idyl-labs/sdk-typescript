@@ -129,11 +129,16 @@ export interface ComputerInfo {
    */
   readonly phase: "active" | "terminating" | (string & Record<never, never>);
   /**
-   * Whether anything executes for it: `dormant` (nothing runs and no
-   * compute is held), `running`, or `waiting`.
+   * Execution is `dormant` when no compute is held, `running`, `waiting`,
+   * or `unreachable` when the machine is not answering. An unreachable
+   * Computer may still be running.
    */
   readonly execution:
-    "dormant" | "running" | "waiting" | (string & Record<never, never>);
+    | "dormant"
+    | "running"
+    | "waiting"
+    | "unreachable"
+    | (string & Record<never, never>);
   /** The newest saved version of its files; zero is the empty first version. */
   readonly version: number;
   /** The execution settings as stated. */
@@ -388,7 +393,10 @@ export interface WakeOptions extends CallOptions {
    * `DOMException`; the wake goes on.
    */
   readonly timeoutMs?: number;
-  /** Makes the wake safe to repeat: a repeat with the same key returns its outcome. */
+  /**
+   * Repeating a wake with the same key returns its outcome. A wake refused
+   * or failed with `COMPUTER_UNREACHABLE` leaves the key free to try again.
+   */
   readonly idempotencyKey?: string;
   /**
    * The kind of client making the wake, recorded with its entry in the
@@ -661,7 +669,9 @@ export class Computer {
    * @throws {@link ApiError} IDYL refuses the save, or the save fails: status
    * 409 with the reason as `detail`, and for a save refused for size the
    * reason as `code` too, `SAVE_REASON_ACCOUNT_STORAGE_LIMIT`,
-   * `SAVE_REASON_COMPUTER_SIZE` or `SAVE_REASON_NAME_LIMIT`
+   * `SAVE_REASON_COMPUTER_SIZE` or `SAVE_REASON_NAME_LIMIT`. With
+   * `ERROR_CODE_COMPUTER_UNREACHABLE`, a save identified by
+   * `details.operationId` may still finish
    * @throws {@link TransportError} a request does not complete
    * @throws DOMException a `TimeoutError`: the save does not finish
    * within `timeoutMs`; the save goes on
@@ -734,7 +744,8 @@ export class Computer {
    * @throws {@link ApiError} IDYL refuses the wake, or the wake fails:
    * status 409 whose `code` and `detail` are the reason, the code that would
    * fail a command for the same cause, such as
-   * `ERROR_CODE_INSUFFICIENT_CAPACITY` or `ERROR_CODE_WAKE_TIMEOUT`; a
+   * `ERROR_CODE_COMPUTER_UNREACHABLE`, `ERROR_CODE_INSUFFICIENT_CAPACITY`
+   * or `ERROR_CODE_WAKE_TIMEOUT`. A
    * rescue wake is refused with `ERROR_CODE_FULL_VM_REQUIRED` for a Computer
    * that is not a Full VM, and with `ERROR_CODE_COMPUTER_AWAKE` for one that
    * is awake
@@ -798,7 +809,9 @@ export class Computer {
    * status 409 whose `code` and `detail` are the reason,
    * `ERROR_CODE_SAVE_FAILED` when the save failed and nothing was ended, or
    * `ERROR_CODE_SLEEP_TIMEOUT` when the Computer could not be released in
-   * time and goes to sleep after its idle timeout instead
+   * time and goes to sleep after its idle timeout instead. With
+   * `ERROR_CODE_COMPUTER_UNREACHABLE`, a sleep identified by
+   * `details.operationId` may still finish
    * @throws {@link TransportError} a request does not complete
    * @throws DOMException a `TimeoutError`: the Computer is not asleep
    * within `timeoutMs`; the sleep goes on

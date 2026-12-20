@@ -56,6 +56,14 @@ export const ERROR_CODE_PROFILE_FITS_NO_HOST = "PROFILE_FITS_NO_HOST";
 export const ERROR_CODE_WAKE_TIMEOUT = "WAKE_TIMEOUT";
 
 /**
+ * The Computer's machine is not answering (HTTP 409). It may still be
+ * running. Retry later, using `retryAfterMs` as advice. A sleep or save
+ * with an ID in `details.operationId` may still finish. The SDK never
+ * replays a command in response to this refusal.
+ */
+export const ERROR_CODE_COMPUTER_UNREACHABLE = "COMPUTER_UNREACHABLE";
+
+/**
  * A limit on concurrent commands and terminals is reached (HTTP 429).
  * Another can start once one of them ends.
  */
@@ -374,6 +382,7 @@ export type ApiErrorCode =
   | typeof ERROR_CODE_COMPUTER_TERMINATING
   | typeof ERROR_CODE_PROFILE_FITS_NO_HOST
   | typeof ERROR_CODE_WAKE_TIMEOUT
+  | typeof ERROR_CODE_COMPUTER_UNREACHABLE
   | typeof ERROR_CODE_SESSION_BUDGET_EXCEEDED
   | typeof ERROR_CODE_INSUFFICIENT_CAPACITY
   | typeof ERROR_CODE_INSUFFICIENT_DISK

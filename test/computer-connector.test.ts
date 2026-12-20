@@ -3289,6 +3289,28 @@ function moved(session: ServedSession): ServedSession {
 }
 
 describe("a connection attempt", () => {
+  for (const request of [
+    { mode: "shell", ...TERMINAL },
+    { mode: "exec", command: ["true"] },
+  ] as const) {
+    it(`does not retry a refused ${request.mode} when the machine is unreachable`, async () => {
+      const failure = new ApiError({
+        status: 409,
+        code: "COMPUTER_UNREACHABLE",
+        message: "Try again shortly.",
+        retryAfterMs: 60_000,
+      });
+      const h = await harness({ refuseCreate: failure });
+      try {
+        await expect(h.connector.open(COMPUTER, request)).rejects.toBe(failure);
+        expect(h.creates).toHaveLength(1);
+        expect(h.reads).toHaveLength(0);
+      } finally {
+        h.connector.close();
+      }
+    });
+  }
+
   afterEach(() => {
     vi.useRealTimers();
   });
