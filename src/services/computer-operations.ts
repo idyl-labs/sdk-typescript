@@ -3,20 +3,13 @@
 import * as operations from "../api/computer-operations.js";
 import type { NamespaceScope } from "../api/types.js";
 import type { PlacementContext } from "../internal/context.js";
-import {
-  computerById,
-  namespaceResource,
-  storageChild,
-} from "../internal/apipath.js";
+import { namespaceResource, storageChild } from "../internal/apipath.js";
 import { requireNonBlank, signalOption } from "../internal/options.js";
 import { resolvePlacement } from "../internal/routing.js";
 import { decodeValue, type Shape } from "../internal/strictdecode.js";
-import {
-  parseComputerId,
-  parseComputerOperationId,
-} from "../resource/uuid-id.js";
+import { parseComputerOperationId } from "../resource/uuid-id.js";
 import type { RequestOptions } from "../request.js";
-import { sameOperation, submission } from "./storage.js";
+import { pathById, sameOperation, submission } from "./storage.js";
 
 /**
  * Wakes and sleeps of a Computer, each an operation resource as
@@ -89,18 +82,23 @@ export interface ComputerOperationMethods {
 
 type ComputerPath = (scope: NamespaceScope) => string;
 
-/** Composes the wake and sleep routes on the client's placement and transport. */
-export function computerOperationMethods(
+type HandleOperations = Pick<
+  ComputerOperationMethods,
+  "createWakeById" | "getWakeById" | "createSleepById" | "getSleepById"
+>;
+
+/** Wakes and sleeps for a handle always use its ID. */
+export function operationsForHandles(
   context: PlacementContext,
-): ComputerOperationMethods {
-  function computerPath(address: string, byId: boolean): ComputerPath {
-    if (byId) {
-      const id = parseComputerId(address);
-      return (scope) => computerById(scope, id);
-    }
-    requireNonBlank(address, "computer name");
-    return (scope) => namespaceResource(scope, "computers", address);
-  }
+): HandleOperations {
+  return operationsAt(context, pathById);
+}
+
+/** Composes the wake and sleep routes on the client's placement and transport. */
+function operationsAt(
+  context: PlacementContext,
+  computerPath: (address: string) => ComputerPath,
+): HandleOperations {
   async function exchange<T>(
     path: ComputerPath,
     method: "GET" | "POST",
@@ -125,133 +123,85 @@ export function computerOperationMethods(
     );
     return decodeValue(value, shape, "lenient");
   }
-  async function createWake(
-    path: ComputerPath,
-    request: operations.CreateComputerWakeRequest,
-    requestOptions: RequestOptions,
-  ): Promise<operations.ComputerWake> {
-    const body = submission(request, operations.createComputerWakeRequestShape);
-    return await exchange(
-      path,
-      "POST",
-      "wakes",
-      operations.computerWakeShape,
-      requestOptions,
-      undefined,
-      body,
-    );
-  }
-  async function getWake(
-    path: ComputerPath,
-    operation: string,
-    requestOptions: RequestOptions,
-  ): Promise<operations.ComputerWake> {
-    const id = parseComputerOperationId(operation);
-    return sameOperation(
-      await exchange(
+  return {
+    async createWakeById(address, request, options = {}) {
+      const path = computerPath(address);
+      const body = submission(
+        request,
+        operations.createComputerWakeRequestShape,
+      );
+      return await exchange(
         path,
-        "GET",
+        "POST",
         "wakes",
         operations.computerWakeShape,
-        requestOptions,
+        options,
+        undefined,
+        body,
+      );
+    },
+    async getWakeById(address, operation, options = {}) {
+      const path = computerPath(address);
+      const id = parseComputerOperationId(operation);
+      return sameOperation(
+        await exchange(
+          path,
+          "GET",
+          "wakes",
+          operations.computerWakeShape,
+          options,
+          id,
+        ),
         id,
-      ),
-      id,
-    );
-  }
-  async function createSleep(
-    path: ComputerPath,
-    request: operations.CreateComputerSleepRequest,
-    requestOptions: RequestOptions,
-  ): Promise<operations.ComputerSleep> {
-    const body = submission(
-      request,
-      operations.createComputerSleepRequestShape,
-    );
-    return await exchange(
-      path,
-      "POST",
-      "sleeps",
-      operations.computerSleepShape,
-      requestOptions,
-      undefined,
-      body,
-    );
-  }
-  async function getSleep(
-    path: ComputerPath,
-    operation: string,
-    requestOptions: RequestOptions,
-  ): Promise<operations.ComputerSleep> {
-    const id = parseComputerOperationId(operation);
-    return sameOperation(
-      await exchange(
+      );
+    },
+    async createSleepById(address, request, options = {}) {
+      const path = computerPath(address);
+      const body = submission(
+        request,
+        operations.createComputerSleepRequestShape,
+      );
+      return await exchange(
         path,
-        "GET",
+        "POST",
         "sleeps",
         operations.computerSleepShape,
-        requestOptions,
+        options,
+        undefined,
+        body,
+      );
+    },
+    async getSleepById(address, operation, options = {}) {
+      const path = computerPath(address);
+      const id = parseComputerOperationId(operation);
+      return sameOperation(
+        await exchange(
+          path,
+          "GET",
+          "sleeps",
+          operations.computerSleepShape,
+          options,
+          id,
+        ),
         id,
-      ),
-      id,
-    );
-  }
+      );
+    },
+  };
+}
+
+/** The same operations under both addressing forms. */
+export function computerOperationMethods(
+  context: PlacementContext,
+): ComputerOperationMethods {
+  const named = operationsAt(context, (address) => {
+    requireNonBlank(address, "computer name");
+    return (scope) => namespaceResource(scope, "computers", address);
+  });
   return {
-    async createWake(address, request, requestOptions = {}) {
-      return await createWake(
-        computerPath(address, false),
-        request,
-        requestOptions,
-      );
-    },
-    async createWakeById(address, request, requestOptions = {}) {
-      return await createWake(
-        computerPath(address, true),
-        request,
-        requestOptions,
-      );
-    },
-    async getWake(address, operation, requestOptions = {}) {
-      return await getWake(
-        computerPath(address, false),
-        operation,
-        requestOptions,
-      );
-    },
-    async getWakeById(address, operation, requestOptions = {}) {
-      return await getWake(
-        computerPath(address, true),
-        operation,
-        requestOptions,
-      );
-    },
-    async createSleep(address, request, requestOptions = {}) {
-      return await createSleep(
-        computerPath(address, false),
-        request,
-        requestOptions,
-      );
-    },
-    async createSleepById(address, request, requestOptions = {}) {
-      return await createSleep(
-        computerPath(address, true),
-        request,
-        requestOptions,
-      );
-    },
-    async getSleep(address, operation, requestOptions = {}) {
-      return await getSleep(
-        computerPath(address, false),
-        operation,
-        requestOptions,
-      );
-    },
-    async getSleepById(address, operation, requestOptions = {}) {
-      return await getSleep(
-        computerPath(address, true),
-        operation,
-        requestOptions,
-      );
-    },
+    ...operationsForHandles(context),
+    createWake: named.createWakeById,
+    getWake: named.getWakeById,
+    createSleep: named.createSleepById,
+    getSleep: named.getSleepById,
   };
 }

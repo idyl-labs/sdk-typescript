@@ -416,18 +416,37 @@ export function sameOperation<T extends { readonly id: string }>(
 
 type ResourcePath = (scope: NamespaceScope) => string;
 /** Composes canonical storage operations with one existing placement/credential transport. */
-export function storageMethods(
-  context: PlacementContext,
-  family: "computers",
-): StorageMethods {
-  function resourcePath(address: string, byId: boolean): ResourcePath {
-    if (byId) {
-      const id = parseComputerId(address);
-      return (scope) => computerById(scope, id);
-    }
-    requireNonBlank(address, "computer name");
-    return (scope) => namespaceResource(scope, family, address);
-  }
+export type HandleStorage = Pick<
+  StorageMethods,
+  | "getVersionById"
+  | "listVersionsById"
+  | "updateVersionById"
+  | "createCommitById"
+  | "getCommitById"
+  | "createRestoreById"
+  | "getRestoreById"
+  | "listFilesById"
+  | "watchFilesById"
+  | "createUploadById"
+  | "getUploadById"
+  | "cancelUploadById"
+  | "publishUploadById"
+  | "uploadChangesById"
+  | "headContentById"
+  | "readContentRangeById"
+  | "readFilePiecesById"
+  | "createFileDownloadLinkById"
+  | "uploadFileById"
+  | "uploadArchiveById"
+>;
+
+/** The path of one Computer, validated before a request is made. */
+export function pathById(address: string): ResourcePath {
+  const id = parseComputerId(address);
+  return (scope) => computerById(scope, id);
+}
+
+function storageRoutes(context: PlacementContext) {
   async function exchange<T>(
     path: ResourcePath,
     method: string,
@@ -823,9 +842,359 @@ export function storageMethods(
     );
   }
   return {
+    exchange,
+    list,
+    listFiles,
+    watchFiles,
+    head,
+    readRange,
+    read,
+    streamUpload,
+    createTransfer,
+    getTransfer,
+    partTransfer,
+    completeTransfer,
+  };
+}
+
+/** A handle addresses every saved file and version by its Computer ID. */
+export function storageForHandles(context: PlacementContext): HandleStorage {
+  return storageAt(storageRoutes(context), pathById);
+}
+
+/** A name and an ID select different paths for the same storage operations. */
+function storageAt(
+  routes: ReturnType<typeof storageRoutes>,
+  computerPath: (address: string) => ResourcePath,
+): HandleStorage {
+  const {
+    exchange,
+    list,
+    listFiles,
+    watchFiles,
+    head,
+    readRange,
+    read,
+    streamUpload,
+  } = routes;
+  return {
+    async getVersionById(address, version, requestOptions = {}) {
+      requireNonBlank(version, "version");
+      return await exchange(
+        computerPath(address),
+        "GET",
+        "versions",
+        storage.versionShape,
+        requestOptions,
+        version,
+      );
+    },
+    async listVersionsById(address, options = {}, requestOptions = {}) {
+      const path = computerPath(address);
+      submission(options, storage.pageOptionsShape);
+      return await list(
+        path,
+        "versions",
+        storage.decodeVersion,
+        pageQuery(options),
+        requestOptions,
+      );
+    },
+    async updateVersionById(address, number, request, requestOptions = {}) {
+      const path = computerPath(address);
+      if (!isInt64(number) || number < 0)
+        throw new TypeError("version must be a non-negative integer");
+      return await exchange(
+        path,
+        "PATCH",
+        "versions",
+        storage.versionShape,
+        requestOptions,
+        integerText(number),
+        "",
+        "",
+        submission(request, storage.updateVersionRequestShape),
+      );
+    },
+    async createCommitById(address, request, requestOptions = {}) {
+      const path = computerPath(address);
+      const result = await exchange(
+        path,
+        "POST",
+        "commits",
+        storage.commitShape,
+        requestOptions,
+        undefined,
+        "",
+        "",
+        submission(request, storage.createCommitRequestShape),
+      );
+      return result;
+    },
+    async getCommitById(address, operation, requestOptions = {}) {
+      const path = computerPath(address);
+      const id = parseStorageOperationId(operation);
+      const result = await exchange(
+        path,
+        "GET",
+        "commits",
+        storage.commitShape,
+        requestOptions,
+        id,
+        "",
+        "",
+        undefined,
+      );
+      return sameOperation(result, id);
+    },
+    async createRestoreById(address, request, requestOptions = {}) {
+      const path = computerPath(address);
+      const result = await exchange(
+        path,
+        "POST",
+        "restores",
+        storage.restoreShape,
+        requestOptions,
+        undefined,
+        "",
+        "",
+        submission(
+          request,
+          storage.createRestoreRequestShape,
+          storage.validateCreateRestoreRequest,
+        ),
+      );
+      return result;
+    },
+    async getRestoreById(address, operation, requestOptions = {}) {
+      const path = computerPath(address);
+      const id = parseStorageOperationId(operation);
+      const result = await exchange(
+        path,
+        "GET",
+        "restores",
+        storage.restoreShape,
+        requestOptions,
+        id,
+        "",
+        "",
+        undefined,
+      );
+      return sameOperation(result, id);
+    },
+    async listFilesById(address, options, requestOptions = {}) {
+      return await listFiles(computerPath(address), options, requestOptions);
+    },
+    async watchFilesById(address, options, requestOptions = {}) {
+      return await watchFiles(computerPath(address), options, requestOptions);
+    },
+    async createUploadById(address, request, requestOptions = {}) {
+      const path = computerPath(address);
+      const result = await exchange(
+        path,
+        "POST",
+        "uploads",
+        files.uploadShape,
+        requestOptions,
+        undefined,
+        "",
+        "",
+        submission(
+          request,
+          files.createUploadRequestShape,
+          files.validateCreateUploadRequest,
+        ),
+      );
+      return result;
+    },
+    async getUploadById(address, operation, requestOptions = {}) {
+      const path = computerPath(address);
+      const id = parseStorageOperationId(operation);
+      const result = await exchange(
+        path,
+        "GET",
+        "uploads",
+        files.uploadShape,
+        requestOptions,
+        id,
+        "",
+        "",
+        undefined,
+      );
+      return sameOperation(result, id);
+    },
+    async cancelUploadById(address, operation, requestOptions = {}) {
+      const path = computerPath(address);
+      const id = parseStorageOperationId(operation);
+      const result = await exchange(
+        path,
+        "DELETE",
+        "uploads",
+        files.uploadShape,
+        requestOptions,
+        id,
+        "",
+        "",
+        undefined,
+      );
+      return sameOperation(result, id);
+    },
+    async publishUploadById(address, operation, request, requestOptions = {}) {
+      const path = computerPath(address);
+      const id = parseStorageOperationId(operation);
+      const result = await exchange(
+        path,
+        "POST",
+        "uploads",
+        files.uploadShape,
+        requestOptions,
+        id,
+        "publish",
+        "",
+        submission(request, files.publishUploadRequestShape),
+      );
+      return sameOperation(result, id);
+    },
+    async uploadChangesById(address, operation, request, requestOptions = {}) {
+      const path = computerPath(address);
+      const id = parseStorageOperationId(operation);
+      const result = await exchange(
+        path,
+        "POST",
+        "uploads",
+        files.uploadChangeReceiptShape,
+        requestOptions,
+        id,
+        "changes",
+        "",
+        submission(
+          request,
+          files.uploadChangesRequestShape,
+          files.validateUploadChangesRequest,
+        ),
+      );
+      if (!integerEqual(result.seq, request.seq))
+        throw new TransportError(
+          "invalid_response",
+          "change receipt names a different sequence",
+        );
+      return result;
+    },
+    async headContentById(address, kind, options, requestOptions = {}) {
+      return await head(computerPath(address), kind, options, requestOptions);
+    },
+    async readContentRangeById(
+      address,
+      kind,
+      options,
+      range,
+      requestOptions = {},
+    ) {
+      return await readRange(
+        computerPath(address),
+        kind,
+        options,
+        range,
+        requestOptions,
+      );
+    },
+    async readFilePiecesById(address, options, requestOptions = {}) {
+      return await read(
+        computerPath(address),
+        "files/pieces",
+        options,
+        requestOptions,
+        "application/octet-stream",
+      );
+    },
+    async createFileDownloadLinkById(address, request, requestOptions = {}) {
+      const body = submission(
+        request,
+        files.createFileDownloadLinkRequestShape,
+        files.validateCreateFileDownloadLinkRequest,
+      );
+      return await exchange(
+        computerPath(address),
+        "POST",
+        "files",
+        files.fileDownloadLinkShape,
+        requestOptions,
+        "download-link",
+        "",
+        "",
+        body,
+      );
+    },
+    async uploadFileById(
+      address,
+      operation,
+      options,
+      body,
+      requestOptions = {},
+    ) {
+      const path = computerPath(address);
+      return await streamUpload(
+        path,
+        operation,
+        options,
+        body,
+        requestOptions,
+        false,
+      );
+    },
+    async uploadArchiveById(
+      address,
+      operation,
+      options,
+      body,
+      requestOptions = {},
+    ) {
+      const path = computerPath(address);
+      return await streamUpload(
+        path,
+        operation,
+        options,
+        body,
+        requestOptions,
+        true,
+      );
+    },
+  };
+}
+
+/** The complete storage service also exposes operations by name and individual upload parts. */
+export function storageMethods(
+  context: PlacementContext,
+  family: "computers",
+): StorageMethods {
+  const routes = storageRoutes(context);
+  const { list, createTransfer, getTransfer, partTransfer, completeTransfer } =
+    routes;
+  function pathByName(address: string): ResourcePath {
+    requireNonBlank(address, "computer name");
+    return (scope) => namespaceResource(scope, family, address);
+  }
+  const named = storageAt(routes, pathByName);
+  return {
+    ...storageAt(routes, pathById),
+    listVersions: named.listVersionsById,
+    updateVersion: named.updateVersionById,
+    createCommit: named.createCommitById,
+    getCommit: named.getCommitById,
+    createRestore: named.createRestoreById,
+    getRestore: named.getRestoreById,
+    listFiles: named.listFilesById,
+    watchFiles: named.watchFilesById,
+    createUpload: named.createUploadById,
+    getUpload: named.getUploadById,
+    cancelUpload: named.cancelUploadById,
+    publishUpload: named.publishUploadById,
+    uploadChanges: named.uploadChangesById,
+    uploadFile: named.uploadFileById,
+    uploadArchive: named.uploadArchiveById,
     async createUploadTransfer(address, operation, creation, options = {}) {
       return await createTransfer(
-        resourcePath(address, false),
+        pathByName(address),
         operation,
         creation,
         options,
@@ -833,7 +1202,7 @@ export function storageMethods(
     },
     async createUploadTransferById(address, operation, creation, options = {}) {
       return await createTransfer(
-        resourcePath(address, true),
+        pathById(address),
         operation,
         creation,
         options,
@@ -841,19 +1210,14 @@ export function storageMethods(
     },
     async getUploadTransfer(address, operation, transfer, options = {}) {
       return await getTransfer(
-        resourcePath(address, false),
+        pathByName(address),
         operation,
         transfer,
         options,
       );
     },
     async getUploadTransferById(address, operation, transfer, options = {}) {
-      return await getTransfer(
-        resourcePath(address, true),
-        operation,
-        transfer,
-        options,
-      );
+      return await getTransfer(pathById(address), operation, transfer, options);
     },
     async uploadTransferPart(
       address,
@@ -865,7 +1229,7 @@ export function storageMethods(
       options = {},
     ) {
       return await partTransfer(
-        resourcePath(address, false),
+        pathByName(address),
         operation,
         transfer,
         offset,
@@ -884,7 +1248,7 @@ export function storageMethods(
       options = {},
     ) {
       return await partTransfer(
-        resourcePath(address, true),
+        pathById(address),
         operation,
         transfer,
         offset,
@@ -901,7 +1265,7 @@ export function storageMethods(
       options = {},
     ) {
       return await completeTransfer(
-        resourcePath(address, false),
+        pathByName(address),
         operation,
         transfer,
         completion,
@@ -916,421 +1280,12 @@ export function storageMethods(
       options = {},
     ) {
       return await completeTransfer(
-        resourcePath(address, true),
+        pathById(address),
         operation,
         transfer,
         completion,
         options,
       );
-    },
-    async listVersions(address, options = {}, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      submission(options, storage.pageOptionsShape);
-      return await list(
-        path,
-        "versions",
-        storage.decodeVersion,
-        pageQuery(options),
-        requestOptions,
-      );
-    },
-    async getVersionById(address, version, requestOptions = {}) {
-      requireNonBlank(version, "version");
-      return await exchange(
-        resourcePath(address, true),
-        "GET",
-        "versions",
-        storage.versionShape,
-        requestOptions,
-        version,
-      );
-    },
-    async listVersionsById(address, options = {}, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      submission(options, storage.pageOptionsShape);
-      return await list(
-        path,
-        "versions",
-        storage.decodeVersion,
-        pageQuery(options),
-        requestOptions,
-      );
-    },
-    async updateVersion(address, number, request, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      if (!isInt64(number) || number < 0)
-        throw new TypeError("version must be a non-negative integer");
-      return await exchange(
-        path,
-        "PATCH",
-        "versions",
-        storage.versionShape,
-        requestOptions,
-        integerText(number),
-        "",
-        "",
-        submission(request, storage.updateVersionRequestShape),
-      );
-    },
-    async updateVersionById(address, number, request, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      if (!isInt64(number) || number < 0)
-        throw new TypeError("version must be a non-negative integer");
-      return await exchange(
-        path,
-        "PATCH",
-        "versions",
-        storage.versionShape,
-        requestOptions,
-        integerText(number),
-        "",
-        "",
-        submission(request, storage.updateVersionRequestShape),
-      );
-    },
-    async createCommit(address, request, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      const result = await exchange(
-        path,
-        "POST",
-        "commits",
-        storage.commitShape,
-        requestOptions,
-        undefined,
-        "",
-        "",
-        submission(request, storage.createCommitRequestShape),
-      );
-      return result;
-    },
-    async createCommitById(address, request, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      const result = await exchange(
-        path,
-        "POST",
-        "commits",
-        storage.commitShape,
-        requestOptions,
-        undefined,
-        "",
-        "",
-        submission(request, storage.createCommitRequestShape),
-      );
-      return result;
-    },
-    async getCommit(address, operation, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "GET",
-        "commits",
-        storage.commitShape,
-        requestOptions,
-        id,
-        "",
-        "",
-        undefined,
-      );
-      return sameOperation(result, id);
-    },
-    async getCommitById(address, operation, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "GET",
-        "commits",
-        storage.commitShape,
-        requestOptions,
-        id,
-        "",
-        "",
-        undefined,
-      );
-      return sameOperation(result, id);
-    },
-    async createRestore(address, request, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      const result = await exchange(
-        path,
-        "POST",
-        "restores",
-        storage.restoreShape,
-        requestOptions,
-        undefined,
-        "",
-        "",
-        submission(
-          request,
-          storage.createRestoreRequestShape,
-          storage.validateCreateRestoreRequest,
-        ),
-      );
-      return result;
-    },
-    async createRestoreById(address, request, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      const result = await exchange(
-        path,
-        "POST",
-        "restores",
-        storage.restoreShape,
-        requestOptions,
-        undefined,
-        "",
-        "",
-        submission(
-          request,
-          storage.createRestoreRequestShape,
-          storage.validateCreateRestoreRequest,
-        ),
-      );
-      return result;
-    },
-    async getRestore(address, operation, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "GET",
-        "restores",
-        storage.restoreShape,
-        requestOptions,
-        id,
-        "",
-        "",
-        undefined,
-      );
-      return sameOperation(result, id);
-    },
-    async getRestoreById(address, operation, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "GET",
-        "restores",
-        storage.restoreShape,
-        requestOptions,
-        id,
-        "",
-        "",
-        undefined,
-      );
-      return sameOperation(result, id);
-    },
-    async listFiles(address, options, requestOptions = {}) {
-      return await listFiles(
-        resourcePath(address, false),
-        options,
-        requestOptions,
-      );
-    },
-    async listFilesById(address, options, requestOptions = {}) {
-      return await listFiles(
-        resourcePath(address, true),
-        options,
-        requestOptions,
-      );
-    },
-    async watchFiles(address, options, requestOptions = {}) {
-      return await watchFiles(
-        resourcePath(address, false),
-        options,
-        requestOptions,
-      );
-    },
-    async watchFilesById(address, options, requestOptions = {}) {
-      return await watchFiles(
-        resourcePath(address, true),
-        options,
-        requestOptions,
-      );
-    },
-    async createUpload(address, request, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      const result = await exchange(
-        path,
-        "POST",
-        "uploads",
-        files.uploadShape,
-        requestOptions,
-        undefined,
-        "",
-        "",
-        submission(
-          request,
-          files.createUploadRequestShape,
-          files.validateCreateUploadRequest,
-        ),
-      );
-      return result;
-    },
-    async createUploadById(address, request, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      const result = await exchange(
-        path,
-        "POST",
-        "uploads",
-        files.uploadShape,
-        requestOptions,
-        undefined,
-        "",
-        "",
-        submission(
-          request,
-          files.createUploadRequestShape,
-          files.validateCreateUploadRequest,
-        ),
-      );
-      return result;
-    },
-    async getUpload(address, operation, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "GET",
-        "uploads",
-        files.uploadShape,
-        requestOptions,
-        id,
-        "",
-        "",
-        undefined,
-      );
-      return sameOperation(result, id);
-    },
-    async getUploadById(address, operation, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "GET",
-        "uploads",
-        files.uploadShape,
-        requestOptions,
-        id,
-        "",
-        "",
-        undefined,
-      );
-      return sameOperation(result, id);
-    },
-    async cancelUpload(address, operation, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "DELETE",
-        "uploads",
-        files.uploadShape,
-        requestOptions,
-        id,
-        "",
-        "",
-        undefined,
-      );
-      return sameOperation(result, id);
-    },
-    async cancelUploadById(address, operation, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "DELETE",
-        "uploads",
-        files.uploadShape,
-        requestOptions,
-        id,
-        "",
-        "",
-        undefined,
-      );
-      return sameOperation(result, id);
-    },
-    async publishUpload(address, operation, request, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "POST",
-        "uploads",
-        files.uploadShape,
-        requestOptions,
-        id,
-        "publish",
-        "",
-        submission(request, files.publishUploadRequestShape),
-      );
-      return sameOperation(result, id);
-    },
-    async publishUploadById(address, operation, request, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "POST",
-        "uploads",
-        files.uploadShape,
-        requestOptions,
-        id,
-        "publish",
-        "",
-        submission(request, files.publishUploadRequestShape),
-      );
-      return sameOperation(result, id);
-    },
-    async uploadChanges(address, operation, request, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "POST",
-        "uploads",
-        files.uploadChangeReceiptShape,
-        requestOptions,
-        id,
-        "changes",
-        "",
-        submission(
-          request,
-          files.uploadChangesRequestShape,
-          files.validateUploadChangesRequest,
-        ),
-      );
-      if (!integerEqual(result.seq, request.seq))
-        throw new TransportError(
-          "invalid_response",
-          "change receipt names a different sequence",
-        );
-      return result;
-    },
-    async uploadChangesById(address, operation, request, requestOptions = {}) {
-      const path = resourcePath(address, true);
-      const id = parseStorageOperationId(operation);
-      const result = await exchange(
-        path,
-        "POST",
-        "uploads",
-        files.uploadChangeReceiptShape,
-        requestOptions,
-        id,
-        "changes",
-        "",
-        submission(
-          request,
-          files.uploadChangesRequestShape,
-          files.validateUploadChangesRequest,
-        ),
-      );
-      if (!integerEqual(result.seq, request.seq))
-        throw new TransportError(
-          "invalid_response",
-          "change receipt names a different sequence",
-        );
-      return result;
     },
     async listUploadReplaced(
       address,
@@ -1338,7 +1293,7 @@ export function storageMethods(
       options = {},
       requestOptions = {},
     ) {
-      const path = resourcePath(address, false);
+      const path = pathByName(address);
       const id = parseStorageOperationId(operation);
       return await list(
         path,
@@ -1356,7 +1311,7 @@ export function storageMethods(
       options = {},
       requestOptions = {},
     ) {
-      const path = resourcePath(address, true);
+      const path = pathById(address);
       const id = parseStorageOperationId(operation);
       return await list(
         path,
@@ -1366,118 +1321,6 @@ export function storageMethods(
         requestOptions,
         id,
         "replaced",
-      );
-    },
-    async headContentById(address, kind, options, requestOptions = {}) {
-      return await head(
-        resourcePath(address, true),
-        kind,
-        options,
-        requestOptions,
-      );
-    },
-    async readContentRangeById(
-      address,
-      kind,
-      options,
-      range,
-      requestOptions = {},
-    ) {
-      return await readRange(
-        resourcePath(address, true),
-        kind,
-        options,
-        range,
-        requestOptions,
-      );
-    },
-    async readFilePiecesById(address, options, requestOptions = {}) {
-      return await read(
-        resourcePath(address, true),
-        "files/pieces",
-        options,
-        requestOptions,
-        "application/octet-stream",
-      );
-    },
-    async createFileDownloadLinkById(address, request, requestOptions = {}) {
-      const body = submission(
-        request,
-        files.createFileDownloadLinkRequestShape,
-        files.validateCreateFileDownloadLinkRequest,
-      );
-      return await exchange(
-        resourcePath(address, true),
-        "POST",
-        "files",
-        files.fileDownloadLinkShape,
-        requestOptions,
-        "download-link",
-        "",
-        "",
-        body,
-      );
-    },
-    async uploadFile(address, operation, options, body, requestOptions = {}) {
-      const path = resourcePath(address, false);
-      return await streamUpload(
-        path,
-        operation,
-        options,
-        body,
-        requestOptions,
-        false,
-      );
-    },
-    async uploadFileById(
-      address,
-      operation,
-      options,
-      body,
-      requestOptions = {},
-    ) {
-      const path = resourcePath(address, true);
-      return await streamUpload(
-        path,
-        operation,
-        options,
-        body,
-        requestOptions,
-        false,
-      );
-    },
-    async uploadArchive(
-      address,
-      operation,
-      options,
-      body,
-      requestOptions = {},
-    ) {
-      const path = resourcePath(address, false);
-      return await streamUpload(
-        path,
-        operation,
-        options,
-        body,
-        requestOptions,
-        true,
-      );
-    },
-    async uploadArchiveById(
-      address,
-      operation,
-      options,
-      body,
-      requestOptions = {},
-    ) {
-      const path = resourcePath(address, true);
-      return await streamUpload(
-        path,
-        operation,
-        options,
-        body,
-        requestOptions,
-        true,
       );
     },
   };

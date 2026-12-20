@@ -8,7 +8,7 @@
  * its path is built from.
  *
  * `ZoneCollection` is the shape of a collection that is created into, read,
- * changed, and deleted by name, and listed within a Namespace or across the
+ * changed, and deleted by name or ID, and listed within a Namespace or across the
  * Account, each resource travelling under its own envelope key. It is read
  * through the kind's lenient decoder, so what the platform adds survives the
  * read; the rest of every envelope is carried as it arrived.
@@ -22,17 +22,14 @@
  */
 import { TransportError } from "../errors.js";
 import { signalOption } from "../internal/options.js";
-import type { ComputerListOptions } from "../api/computer.js";
 import type { DeleteResponse } from "../api/types.js";
-import { accountSubnet, namespace, namespaceResource } from "./apipath.js";
+import { namespace } from "./apipath.js";
 import type { PlacementContext } from "./context.js";
 import {
   readCountedPage,
   readEnvelope,
   type CountedPage,
 } from "./envelopes.js";
-import { requireNonBlank } from "./options.js";
-import { computerListQuery } from "./listquery.js";
 import { resolvePlacement } from "./routing.js";
 import type { ResolvedPlacement, ResolvePlacementOptions } from "./routing.js";
 
@@ -174,15 +171,6 @@ export class ZoneCollection<K extends string, T> {
     );
   }
 
-  /** Reads the named resource. Throws a `TypeError` when `name` is blank. */
-  async get(name: string, signal?: AbortSignal): Promise<Envelope<K, T>> {
-    this.#requireName(name);
-    return await this.read(
-      (resolved) => this.#resourcePath(resolved, name),
-      signal,
-    );
-  }
-
   /** Reads the one resource `path` addresses on the resolved Subnet. */
   async read(
     path: (resolved: ResolvedPlacement) => string,
@@ -190,24 +178,6 @@ export class ZoneCollection<K extends string, T> {
   ): Promise<Envelope<K, T>> {
     return this.#envelope(
       await exchange(this.#context, "GET", path, {}, signalOption(signal)),
-    );
-  }
-
-  /**
-   * Applies a partial change, `body`, to the named resource with a PATCH
-   * and reads back the resource as the change left it. Throws a
-   * `TypeError` when `name` is blank.
-   */
-  async patch(
-    name: string,
-    body: unknown,
-    signal?: AbortSignal,
-  ): Promise<Envelope<K, T>> {
-    this.#requireName(name);
-    return await this.change(
-      (resolved) => this.#resourcePath(resolved, name),
-      body,
-      signal,
     );
   }
 
@@ -233,18 +203,6 @@ export class ZoneCollection<K extends string, T> {
   }
 
   /**
-   * Asks the platform to remove the named resource and returns its answer.
-   * Throws a `TypeError` when `name` is blank.
-   */
-  async delete(name: string, signal?: AbortSignal): Promise<DeleteResponse> {
-    this.#requireName(name);
-    return await this.remove(
-      (resolved) => this.#resourcePath(resolved, name),
-      signal,
-    );
-  }
-
-  /**
    * Asks the platform to remove the one resource `path` addresses on the
    * resolved Subnet and returns its answer.
    */
@@ -261,48 +219,26 @@ export class ZoneCollection<K extends string, T> {
     );
   }
 
-  /** One page of the collection within the Namespace. */
+  /** Reads a page from the scope and path the caller selected. */
   async list(
-    options: ComputerListOptions,
+    path: (resolved: ResolvedPlacement) => string,
+    resolve: Omit<ResolvePlacementOptions, "signal">,
     signal?: AbortSignal,
   ): Promise<CountedPage<T>> {
-    return this.#page(
-      await exchange(
-        this.#context,
-        "GET",
-        (resolved) =>
-          namespace(resolved.scope, this.#spec.plural) +
-          computerListQuery(options, resolved.subnet),
-        {},
-        signalOption(signal),
-      ),
+    const exchanged = await exchange(
+      this.#context,
+      "GET",
+      path,
+      resolve,
+      signalOption(signal),
     );
-  }
-
-  /**
-   * One page of the collection across every Namespace in the Account, in
-   * the client's Subnet. The client's Namespace is not consulted: the path
-   * addresses the Account and the Subnet directly, and each item carries
-   * its own Namespace.
-   */
-  async listAllNamespaces(
-    options: ComputerListOptions,
-    signal?: AbortSignal,
-  ): Promise<CountedPage<T>> {
-    return this.#page(
-      await exchange(
-        this.#context,
-        "GET",
-        (resolved) =>
-          accountSubnet(
-            resolved.scope.accountId,
-            resolved.subnet,
-            this.#spec.plural,
-          ) + computerListQuery(options),
-        { requireNamespace: false },
-        signalOption(signal),
-      ),
+    const page = readCountedPage(
+      exchanged.response,
+      this.#spec.plural,
+      this.#spec.decode,
     );
+    this.#requireServed(exchanged.resolved, page.items);
+    return page;
   }
 
   #envelope(exchanged: Exchanged): Envelope<K, T> {
@@ -315,16 +251,6 @@ export class ZoneCollection<K extends string, T> {
     return envelope;
   }
 
-  #page(exchanged: Exchanged): CountedPage<T> {
-    const page = readCountedPage(
-      exchanged.response,
-      this.#spec.plural,
-      this.#spec.decode,
-    );
-    this.#requireServed(exchanged.resolved, page.items);
-    return page;
-  }
-
   #requireServed(resolved: ResolvedPlacement, served: readonly T[]): void {
     const subnetOf = this.#spec.subnetOf;
     if (subnetOf === undefined) return;
@@ -333,14 +259,6 @@ export class ZoneCollection<K extends string, T> {
       resolved.subnet,
       served.map(subnetOf),
     );
-  }
-
-  #requireName(name: string): void {
-    requireNonBlank(name, `${this.#spec.label} name`);
-  }
-
-  #resourcePath(resolved: ResolvedPlacement, name: string): string {
-    return namespaceResource(resolved.scope, this.#spec.plural, name);
   }
 }
 

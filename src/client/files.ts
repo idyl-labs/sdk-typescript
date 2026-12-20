@@ -29,7 +29,7 @@ import {
   UploadTransferFailedError,
 } from "../errors.js";
 import { delay } from "../internal/abort.js";
-import type { ComputersService } from "../services/computers.js";
+import type { ComputerHandleService } from "../services/computers.js";
 import type { UploadRequestOptions } from "../services/storage.js";
 import { operationPauses, pollUntil } from "../wait.js";
 import {
@@ -588,8 +588,8 @@ export function files(state: HandleState, computerId: string): Files {
    */
   const publish = async (
     options: UploadOptions | ChangeOptions,
-    send: (service: ComputersService, operation: string) => Promise<void>,
-    check?: (service: ComputersService, base: string) => Promise<void>,
+    send: (service: ComputerHandleService, operation: string) => Promise<void>,
+    check?: (service: ComputerHandleService, base: string) => Promise<void>,
   ): Promise<Uploaded> => {
     const service = await serviceOf(state, options);
     const key =
@@ -848,7 +848,7 @@ export function files(state: HandleState, computerId: string): Files {
 
   /** Whether the folder `directory` holds `name` in the saved `version`. */
   const holds = async (
-    service: ComputersService,
+    service: ComputerHandleService,
     directory: string,
     name: string,
     version: string,

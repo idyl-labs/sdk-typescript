@@ -1,8 +1,14 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
 import { validateComputerOwnerFilter } from "../api/computer-owner.js";
-import { storageMethods, type StorageMethods } from "./storage.js";
 import {
+  storageForHandles,
+  storageMethods,
+  type StorageMethods,
+  type HandleStorage,
+} from "./storage.js";
+import {
+  operationsForHandles,
   computerOperationMethods,
   type ComputerOperationMethods,
 } from "./computer-operations.js";
@@ -37,12 +43,14 @@ import type {
 } from "../api/computer.js";
 import {
   accountSubnet,
+  namespace,
+  namespaceResource,
   computerById,
   computerSecrets,
   computerSecretsById,
 } from "../internal/apipath.js";
 import { listEnvelope } from "../internal/envelopes.js";
-import { imageCatalogQuery } from "../internal/listquery.js";
+import { computerListQuery, imageCatalogQuery } from "../internal/listquery.js";
 import { resolvePlacement } from "../internal/routing.js";
 import {
   decodeListComputerImagesResponse,
@@ -473,15 +481,38 @@ export interface ComputersService
 }
 
 /**
- * Builds the Computer service for `namespaceName` within `accountId`, on
- * the placement `context` holds. With `namespaceName` undefined the service
- * addresses no Namespace.
+ * The subset needed by Computer handles. A handle addresses its Computer
+ * by ID even after a rename. Session creation and renewal belong to the
+ * connector, which already carries its own session routes.
  */
-export function computersService(
+export type ComputerHandleService = HandleStorage &
+  ReturnType<typeof operationsForHandles> &
+  ComputerMethods;
+
+type ComputerMethods = Pick<
+  ComputersService,
+  | "create"
+  | "get"
+  | "getById"
+  | "updateById"
+  | "deleteById"
+  | "list"
+  | "listImages"
+  | "listImagesFor"
+  | "getSessionById"
+  | "listSessionsById"
+  | "listSecretsById"
+  | "listBySecret"
+  | "secretDefaults"
+  | "secretUsage"
+  | "listJournalById"
+>;
+
+function computerCollection(
   context: PlacementContext,
   accountId: AccountId,
   namespaceName: string | undefined,
-): ComputersService {
+) {
   const addressed: PlacementContext = {
     state: context.state,
     scope: {
@@ -497,6 +528,27 @@ export function computersService(
     decode: decodeComputer,
     subnetOf: (computer) => computer.subnet,
   });
+  return { addressed, collection };
+}
+
+/** Builds the service used by the public client. */
+export function computerHandleService(
+  context: PlacementContext,
+  accountId: AccountId,
+  namespaceName: string | undefined,
+): ComputerHandleService {
+  return Object.freeze({
+    ...storageForHandles(context),
+    ...operationsForHandles(context),
+    ...computerMethods(computerCollection(context, accountId, namespaceName)),
+  });
+}
+
+function computerMethods({
+  addressed,
+  collection,
+}: ReturnType<typeof computerCollection>): ComputerMethods {
+  const { accountId, namespace: namespaceName } = addressed.scope;
   /** Reads the resolved Subnet's image catalog with the query given. */
   const listImages = async (
     query: string,
@@ -515,9 +567,7 @@ export function computersService(
     listEnvelope(response, "computer images");
     return decodeListComputerImagesResponse(response);
   };
-  const service: ComputersService = {
-    ...storageMethods(context, "computers"),
-    ...computerOperationMethods(context),
+  return {
     async create(request, options = {}) {
       createComputerRequestShape.unknownFields(request, "");
       requireNonBlank(request.name, "computer name");
@@ -542,23 +592,16 @@ export function computersService(
     async get(name, options = {}) {
       requireNonBlank(name, "computer name");
       requireScope(namespaceName);
-      return await collection.get(name, options.signal);
+      return await collection.read(
+        ({ scope }) => namespaceResource(scope, "computers", name),
+        options.signal,
+      );
     },
     async getById(id, options = {}) {
       const computerId = parseComputerId(id);
       requireScope(namespaceName);
       return await collection.read(
         (resolved) => computerById(resolved.scope, computerId),
-        options.signal,
-      );
-    },
-    async update(name, request, options = {}) {
-      requireNonBlank(name, "computer name");
-      validateUpdateComputerRequest(request);
-      requireScope(namespaceName);
-      return await collection.patch(
-        name,
-        encodeUpdateComputerRequest(request),
         options.signal,
       );
     },
@@ -572,11 +615,6 @@ export function computersService(
         options.signal,
       );
     },
-    async delete(name, options = {}) {
-      requireNonBlank(name, "computer name");
-      requireScope(namespaceName);
-      return await collection.delete(name, options.signal);
-    },
     async deleteById(id, options = {}) {
       const computerId = parseComputerId(id);
       requireScope(namespaceName);
@@ -589,12 +627,12 @@ export function computersService(
       validateComputerListOptions(options);
       validateComputerOwnerFilter(options.filter ?? "");
       requireScope(namespaceName);
-      return await collection.list(options, request.signal);
-    },
-    async listAllNamespaces(options = {}, request = {}) {
-      validateComputerListOptions(options);
-      validateComputerOwnerFilter(options.filter ?? "");
-      return await collection.listAllNamespaces(options, request.signal);
+      return await collection.list(
+        ({ scope, subnet }) =>
+          namespace(scope, "computers") + computerListQuery(options, subnet),
+        {},
+        request.signal,
+      );
     },
     async listImages(request = {}) {
       return await listImages("", request);
@@ -602,54 +640,15 @@ export function computersService(
     async listImagesFor(isolation, request = {}) {
       return await listImages(imageCatalogQuery(isolation), request);
     },
-    async waitUntilDeleted(name, options = {}) {
-      requireNonBlank(name, "computer name");
-      requireScope(namespaceName);
-      await waitForDeletion<Computer>(options, {
-        kind: "Computer",
-        name,
-        read: async (signal) => (await service.get(name, { signal })).computer,
-        evaluate: (computer) => evaluateComputerWait(computer, "deleted"),
-      });
-    },
-    async createSession(name, request, options = {}) {
-      const sessions = sessionsByName(name);
-      requireScope(namespaceName);
-      return await createSession(addressed, sessions, request, options.signal);
-    },
-    async createSessionById(id, request, options = {}) {
-      const sessions = sessionsById(id);
-      requireScope(namespaceName);
-      return await createSession(addressed, sessions, request, options.signal);
-    },
-    async getSession(name, sessionId, options = {}) {
-      const sessions = sessionsByName(name);
-      requireScope(namespaceName);
-      return await getSession(addressed, sessions, sessionId, options.signal);
-    },
     async getSessionById(computerId, sessionId, options = {}) {
       const sessions = sessionsById(computerId);
       requireScope(namespaceName);
       return await getSession(addressed, sessions, sessionId, options.signal);
     },
-    async listSessions(name, options = {}) {
-      const sessions = sessionsByName(name);
-      requireScope(namespaceName);
-      return await listSessions(addressed, sessions, options.signal);
-    },
     async listSessionsById(id, options = {}) {
       const sessions = sessionsById(id);
       requireScope(namespaceName);
       return await listSessions(addressed, sessions, options.signal);
-    },
-    async listSecrets(name, options = {}) {
-      requireNonBlank(name, "computer name");
-      requireScope(namespaceName);
-      return await listSecretAttachments(
-        addressed,
-        (scope) => computerSecrets(scope, name),
-        options.signal,
-      );
     },
     async listSecretsById(id, options = {}) {
       const computerId = parseComputerId(id);
@@ -677,6 +676,97 @@ export function computersService(
         options.signal,
       );
     },
+    async listJournalById(id, options = {}, request = {}) {
+      const journal = journalById(id);
+      requireScope(namespaceName);
+      return await listJournal(addressed, journal, options, request.signal);
+    },
+  };
+}
+
+/** Adds the lower-level routes for a Namespace, including operations by name. */
+export function computersService(
+  context: PlacementContext,
+  accountId: AccountId,
+  namespaceName: string | undefined,
+): ComputersService {
+  const { addressed, collection } = computerCollection(
+    context,
+    accountId,
+    namespaceName,
+  );
+  const service: ComputersService = {
+    ...computerMethods({ addressed, collection }),
+    ...storageMethods(context, "computers"),
+    ...computerOperationMethods(context),
+    async update(name, request, options = {}) {
+      requireNonBlank(name, "computer name");
+      validateUpdateComputerRequest(request);
+      requireScope(namespaceName);
+      return await collection.change(
+        ({ scope }) => namespaceResource(scope, "computers", name),
+        encodeUpdateComputerRequest(request),
+        options.signal,
+      );
+    },
+    async delete(name, options = {}) {
+      requireNonBlank(name, "computer name");
+      requireScope(namespaceName);
+      return await collection.remove(
+        ({ scope }) => namespaceResource(scope, "computers", name),
+        options.signal,
+      );
+    },
+    async listAllNamespaces(options = {}, request = {}) {
+      validateComputerListOptions(options);
+      validateComputerOwnerFilter(options.filter ?? "");
+      return await collection.list(
+        ({ scope, subnet }) =>
+          accountSubnet(scope.accountId, subnet, "computers") +
+          computerListQuery(options),
+        { requireNamespace: false },
+        request.signal,
+      );
+    },
+    async waitUntilDeleted(name, options = {}) {
+      requireNonBlank(name, "computer name");
+      requireScope(namespaceName);
+      await waitForDeletion<Computer>(options, {
+        kind: "Computer",
+        name,
+        read: async (signal) => (await service.get(name, { signal })).computer,
+        evaluate: (computer) => evaluateComputerWait(computer, "deleted"),
+      });
+    },
+    async createSession(name, request, options = {}) {
+      const sessions = sessionsByName(name);
+      requireScope(namespaceName);
+      return await createSession(addressed, sessions, request, options.signal);
+    },
+    async createSessionById(id, request, options = {}) {
+      const sessions = sessionsById(id);
+      requireScope(namespaceName);
+      return await createSession(addressed, sessions, request, options.signal);
+    },
+    async getSession(name, sessionId, options = {}) {
+      const sessions = sessionsByName(name);
+      requireScope(namespaceName);
+      return await getSession(addressed, sessions, sessionId, options.signal);
+    },
+    async listSessions(name, options = {}) {
+      const sessions = sessionsByName(name);
+      requireScope(namespaceName);
+      return await listSessions(addressed, sessions, options.signal);
+    },
+    async listSecrets(name, options = {}) {
+      requireNonBlank(name, "computer name");
+      requireScope(namespaceName);
+      return await listSecretAttachments(
+        addressed,
+        (scope) => computerSecrets(scope, name),
+        options.signal,
+      );
+    },
     async cancelSession(name, sessionId, options = {}) {
       const sessions = sessionsByName(name);
       requireScope(namespaceName);
@@ -699,11 +789,6 @@ export function computersService(
     },
     async listJournal(name, options = {}, request = {}) {
       const journal = journalByName(name);
-      requireScope(namespaceName);
-      return await listJournal(addressed, journal, options, request.signal);
-    },
-    async listJournalById(id, options = {}, request = {}) {
-      const journal = journalById(id);
       requireScope(namespaceName);
       return await listJournal(addressed, journal, options, request.signal);
     },

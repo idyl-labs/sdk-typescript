@@ -26,9 +26,9 @@ import {
   type JournalEntryId,
 } from "../resource/uuid-id.js";
 import { imageCatalogQuery } from "../internal/listquery.js";
-import { computersService } from "../services/computers.js";
+import { computerHandleService } from "../services/computers.js";
 import { vaultSecretsService } from "../services/vault-secrets.js";
-import type { ComputersService } from "../services/computers.js";
+import type { ComputerHandleService } from "../services/computers.js";
 import {
   normalizeWaitOptions,
   operationPauses,
@@ -1314,7 +1314,7 @@ export class Computer {
 
 /** The history entry a fork of the Computer `id` starts from. */
 async function forkPoint(
-  service: ComputersService,
+  service: ComputerHandleService,
   id: string,
   options: ForkOptions,
 ): Promise<JournalEntryId> {
@@ -1350,9 +1350,13 @@ export function handleStateOf(computer: Computer): {
 export async function serviceOf(
   state: HandleState,
   options: CallOptions | undefined,
-): Promise<ComputersService> {
+): Promise<ComputerHandleService> {
   const context = await state.context(signalOf(options));
-  return computersService(context, context.scope.accountId, state.namespace);
+  return computerHandleService(
+    context,
+    context.scope.accountId,
+    state.namespace,
+  );
 }
 
 /**
