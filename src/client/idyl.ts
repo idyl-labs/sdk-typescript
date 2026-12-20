@@ -19,7 +19,7 @@ import { isAccountId, type AccountId } from "../resource/id.js";
 import { deleteAccount, getCurrentAccount } from "../services/account.js";
 import { listComputerSizes } from "../services/computer-sizes.js";
 import { identityService } from "../services/identity.js";
-import { accessKeySource } from "./access-key-file.js";
+import { accessKeySource, apiKeySource } from "./access-key-file.js";
 import { accessKeys, type AccessKeys } from "./access-keys.js";
 import { billing, type Billing } from "./billing.js";
 import { signalOf, type CallOptions } from "./common.js";
@@ -50,6 +50,13 @@ export interface Endpoints {
  */
 export interface IdylOptions {
   /**
+   * A bearer API key or its proxy placeholder, for example
+   * `process.env.IDYL_API_KEY`. Exchanged on first authenticated use.
+   * The client keeps the resulting proof-bound session in memory.
+   * Cannot be combined with `accessKey` or `credential`.
+   */
+  readonly apiKey?: string | undefined;
+  /**
    * An access key: the text of its key file, as it was given when the key
    * was created. The client takes its network from the file, and exchanges
    * the key for access tokens as `accessKeyCredentials` does. Stating it with
@@ -61,10 +68,10 @@ export interface IdylOptions {
    * Supplies the access token and key of every authenticated request,
    * consulted for each one: `accessKeyCredentials` for an access key,
    * `staticCredential` for a fixed token, or a source of the
-   * application's own. Without it, the client signs people in through
-   * {@link Idyl.identity}, lists the sizes a Computer can run at through
-   * `computers.sizes()`, and refuses every other call with a `TypeError`
-   * before anything is sent. Neither one consults `credential`.
+   * application's own. Without `apiKey`, `accessKey` or `credential`, only
+   * sign-in through {@link Idyl.identity} and public calls such as
+   * `computers.sizes()` are available. An authenticated call requires a
+   * credential.
    */
   readonly credential?: CredentialSource;
   /**
@@ -142,7 +149,7 @@ export interface DeleteAccountResult {
  * ```ts
  * import { Idyl } from "@idyl-sh/sdk";
  *
- * const idyl = new Idyl({ accessKey: process.env.IDYL_ACCESS_KEY });
+ * const idyl = new Idyl({ apiKey: process.env.IDYL_API_KEY });
  * const computer = await idyl.computers.create({ name: "eval" });
  * ```
  */
@@ -155,6 +162,8 @@ export class Idyl {
   readonly #secrets: Secrets;
   readonly #placement: PlacementSource;
   #account: Promise<Account> | undefined;
+  readonly #apiKeyAccount:
+    ((signal?: AbortSignal) => Promise<AccountId>) | undefined;
   #context: PlacementContext | undefined;
 
   /**
@@ -170,6 +179,14 @@ export class Idyl {
       (options as unknown) === null
     ) {
       throw new TypeError("options must be an object");
+    }
+    if (
+      "apiKey" in options &&
+      ("accessKey" in options || options.credential !== undefined)
+    ) {
+      throw new TypeError(
+        "apiKey cannot be combined with accessKey or credential",
+      );
     }
     if (options.accessKey !== undefined && options.credential !== undefined) {
       throw new TypeError("state accessKey or credential, not both");
@@ -198,7 +215,6 @@ export class Idyl {
     ) {
       throw new TypeError("This client supports only the default Namespace");
     }
-    const credential = access?.source ?? options.credential;
     const allowHttp = options.allowHttp ?? false;
     if (typeof allowHttp !== "boolean") {
       throw new TypeError("allowHttp must be a boolean");
@@ -230,6 +246,20 @@ export class Idyl {
       allowHttp,
       clock: new ProofClock(),
     };
+    const identityEndpoints = {
+      identity: requireEndpoint(endpoints.identity, "identity"),
+      api: endpoints.api,
+    };
+    let service: ReturnType<typeof identityService> | undefined;
+    const getService = () =>
+      (service ??= identityService(identityEndpoints, transportOptions));
+    this.#identity = identity(getService);
+    const bearer =
+      "apiKey" in options
+        ? apiKeySource(options.apiKey, getService)
+        : undefined;
+    this.#apiKeyAccount = bearer?.accountId;
+    const credential = bearer?.source ?? access?.source ?? options.credential;
     const transport = new Transport({
       ...credentialOption(credential),
       ...transportOptions,
@@ -240,14 +270,6 @@ export class Idyl {
       transport,
     });
     this.#placement = networkPlacement(this.#state);
-    const identityEndpoints = {
-      identity: requireEndpoint(endpoints.identity, "identity"),
-      api: endpoints.api,
-    };
-    let service: ReturnType<typeof identityService> | undefined;
-    this.#identity = identity(
-      () => (service ??= identityService(identityEndpoints, transportOptions)),
-    );
     this.#computers = computers(
       (call) => {
         // Every Computer call resolves the place, so the read that needs no
@@ -345,7 +367,7 @@ export class Idyl {
    *   response is not an object
    */
   async deleteAccount(options?: CallOptions): Promise<DeleteAccountResult> {
-    const accountId = parseAccount(await this.account(signalOf(options)));
+    const accountId = await this.#accountId(options);
     const response: unknown = await deleteAccount(
       this.#state,
       accountId,
@@ -361,9 +383,15 @@ export class Idyl {
     return Object.freeze({ accepted: accepted === true });
   }
 
-  /** The services' view of this client, once the Account is known. */
+  /** The API key exchange already supplies the Account ID. */
+  async #accountId(options?: CallOptions): Promise<AccountId> {
+    if (this.#apiKeyAccount !== undefined)
+      return await this.#apiKeyAccount(options?.signal);
+    return parseAccount(await this.account(signalOf(options)));
+  }
+
   async #contextOf(options?: CallOptions): Promise<PlacementContext> {
-    const accountId = parseAccount(await this.account(signalOf(options)));
+    const accountId = await this.#accountId(options);
     if (this.#context?.scope.accountId !== accountId) {
       this.#context = Object.freeze({
         state: this.#state,

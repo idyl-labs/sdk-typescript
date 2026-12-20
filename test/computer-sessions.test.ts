@@ -294,6 +294,7 @@ describe("Computer sessions", () => {
       ACCOUNT_UNAVAILABLE: "blocked",
       ISOLATION_CLASS_NOT_ADMITTED: "blocked",
       SIZE_NOT_IN_PLAN: "blocked",
+      CPU_ALLOCATION_POLICY_NOT_ADMITTED: "blocked",
       TIER_NOT_IN_PLAN: "blocked",
       VCPU_LIMIT_REACHED: "blocked",
       "mode-unavailable": "transient",

@@ -35,6 +35,7 @@ const manifestFile = join(repository, "test", "conformance", "MANIFEST.json");
 
 /** The fixtures the package implements, by path in the contract tree. */
 export const SELECTED = [
+  /^api\/testdata\/golden\/api-key\.(?:create|exchange|list)\.json$/u,
   /^api\/testdata\/golden\/billing(?:-plan-change|-portal-session|-purchase|-purchases)?\.[a-z0-9-]+\.json$/u,
   /^api\/testdata\/golden\/(?:commit|file|files|files-watch|restore|upload|upload-replaced|version)\.[a-z0-9-]+\.json$/u,
   /^api\/testdata\/golden\/computer(?:-awake|-cell|-images|-journal|-notebook|-operation|-secrets|-session|-sessions|-sizes|-sleep|-wake)?\.[a-z0-9-]+\.json$/u,

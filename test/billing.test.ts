@@ -513,6 +513,33 @@ describe("idyl.billing", () => {
     expect(placementReads()).toBe(1);
   });
 
+  it("carries the plan's CPU allocation choices and validates them separately", async () => {
+    const document = golden("billing.out.json");
+    const read = decodeAccountBilling(document);
+    const policies = ["full-cores", "spread-cores"];
+    expect(read.status.cpuAllocationPolicies).toEqual(policies);
+    expect(() => {
+      validateAccountBilling(read);
+    }).not.toThrow();
+    const { idyl } = network(() => json({ billing: document }));
+    const view = await idyl.billing.get();
+    expect(view.status.cpuAllocationPolicies).toEqual(policies);
+    expect(Object.isFrozen(view.status.cpuAllocationPolicies)).toBe(true);
+    for (const bad of [["full-cores", "full-cores"], [""], ["other"]]) {
+      const invalid = decodeAccountBilling({
+        ...document,
+        status: {
+          ...(document["status"] as JsonObject),
+          cpuAllocationPolicies: bad,
+        },
+      });
+      expect(invalid.status.cpuAllocationPolicies).toEqual(bad);
+      expect(() => {
+        validateAccountBilling(invalid);
+      }).toThrow("cpuAllocationPolicies[");
+    }
+  });
+
   // Contract: each rate carries its size's rate on every machine tier, lowest
   // first, and the status the highest tier the plan may name. A platform
   // that states neither still validates, writes neither back, and its
@@ -535,6 +562,7 @@ describe("idyl.billing", () => {
     };
     const read = decodeAccountBilling(older);
     expect(read.status.highestTier).toBeUndefined();
+    expect(read.status.cpuAllocationPolicies).toBeUndefined();
     expect(
       read.status.sizeRates.every((rate) => rate.tierRates === undefined),
     ).toBe(true);
@@ -543,6 +571,7 @@ describe("idyl.billing", () => {
     }).not.toThrow();
     const written = encodeAccountBilling(read)["status"] as JsonObject;
     expect(written).not.toHaveProperty("highestTier");
+    expect(written).not.toHaveProperty("cpuAllocationPolicies");
     expect(JSON.stringify(written)).not.toContain("tierRates");
 
     const responses = [

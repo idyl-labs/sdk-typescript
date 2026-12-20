@@ -108,14 +108,15 @@ caller passes and present no token, and the code or tokens they issue are
 bound to that key: a code is redeemed only by a verify signed by the key
 that asked for it; every other call presents the `RefreshCredential` it was given,
 the refresh token with its key, for that one request. `idyl.accessKeys`
-creates, lists and revokes the caller's access keys: `create` generates an
+creates, lists and revokes the caller's keys. `createApiKey` returns the
+one-time bearer value and its record. `create` generates an
 Ed25519 key pair with WebCrypto, registers only its public JWK, and returns
 the access key file, whose private key is extractable only long enough to
 be written into it.
 
 ## Authentication
 
-Every token IDYL issues is bound to a key (RFC 9449, DPoP), and every
+Every access or refresh token is bound to a key (RFC 9449, DPoP). Each
 authenticated request proves possession of it. `src/internal/dpop.ts` is
 the one implementation of the proof:
 
@@ -139,7 +140,14 @@ the one implementation of the proof:
 - **The clock.** `iat` is the local clock plus the offset the API's last
   `Date` header showed. One clock is shared by every transport of a client,
   and every response that is not a redirect sets it.
-- **Access keys.** `accessKeyCredentials` exchanges an access key at
+- **API keys.** `apiKey` sends a bearer token only to
+  `POST /token/access-key`. The request proves possession of a fresh
+  non-extractable signing key and covers the empty JSON object. Its proof
+  omits the token hash so an outbound proxy can supply the bearer value.
+  The client learns the Account in this exchange and checks it on renewal.
+  Every authenticated resource request uses the resulting access token
+  and a proof by the same signing key. Nothing is written to disk.
+- **Key files.** `accessKeyCredentials` exchanges an access key at
   `POST /token/access-key`, with a proof by the key and no token, for an
   access token bound to the same key. It keeps the token until five
   minutes before its expiry; exchanges are single-flight, each caller's

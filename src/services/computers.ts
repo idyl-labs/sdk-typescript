@@ -20,6 +20,8 @@ import {
 } from "../api/computer.js";
 import type { ListComputerSessionsResponse } from "../api/computer-awake.js";
 import type {
+  ComputerSecretDefaults,
+  ReplaceComputerSecretDefaultsRequest,
   ListComputerSecretAttachmentsResponse,
   ListComputersBySecretResponse,
 } from "../api/computer-secrets.js";
@@ -71,6 +73,7 @@ import {
   listJournal,
 } from "./computer-journal.js";
 import {
+  computerSecretDefaults,
   computerSecretUsageOf,
   listComputersBySecret,
   listSecretAttachments,
@@ -344,6 +347,11 @@ export interface ComputersService
     secretId: string,
     options?: RequestOptions,
   ): Promise<ListComputersBySecretResponse>;
+  /** Read the defaults, or replace them at the revision last read. */
+  secretDefaults(
+    request: ReplaceComputerSecretDefaultsRequest | undefined,
+    options?: RequestOptions,
+  ): Promise<ComputerSecretDefaults>;
   /**
    * Counts, without listing them, the Computers of the Namespace whose
    * execution settings attach the Secret with ID `secretId`: all of them,
@@ -524,19 +532,9 @@ export function computersService(
             "computer subnet does not match resolved placement subnet",
           );
         }
-        const body: CreateComputerRequest = {
-          name: request.name,
-          subnet: resolved.subnet,
-          ...(request.spec === undefined ? {} : { spec: request.spec }),
-          ...(request.client === undefined ? {} : { client: request.client }),
-          ...(request.forkOf === undefined ? {} : { forkOf: request.forkOf }),
-          ...(request.workspaceOnly === undefined
-            ? {}
-            : { workspaceOnly: request.workspaceOnly }),
-          ...(request.idempotencyKey === undefined
-            ? {}
-            : { idempotencyKey: request.idempotencyKey }),
-        };
+        // The wire shape selects the fields and omits unset options. Only
+        // the Subnet comes from placement.
+        const body = { ...request, subnet: resolved.subnet };
         validateCreateComputerRequest(body);
         return createComputerRequestShape.encode(body);
       }, options.signal);
@@ -665,6 +663,10 @@ export function computersService(
     async listBySecret(secretId, options = {}) {
       requireScope(namespaceName);
       return await listComputersBySecret(addressed, secretId, options.signal);
+    },
+    async secretDefaults(request, options = {}) {
+      requireScope(namespaceName);
+      return await computerSecretDefaults(addressed, request, options.signal);
     },
     async secretUsage(secretId, versions, options = {}) {
       requireScope(namespaceName);

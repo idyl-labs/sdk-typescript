@@ -686,6 +686,7 @@ describe("wake and sleep entries", () => {
     expect(computerSessionReasonClass("TIER_NOT_IN_PLAN")).toBe("blocked");
     expect(() => {
       validateComputerCellErrorReason("tier-not-in-plan");
+      validateComputerCellErrorReason("cpu-allocation-policy-not-admitted");
     }).not.toThrow();
   });
 });

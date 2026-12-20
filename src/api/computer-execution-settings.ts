@@ -17,6 +17,7 @@ import {
   isComputerImageDigestReference,
   validateComputerExecutionSettings,
   validateComputerEnvironmentVariableName,
+  validateComputerSecretVariableName,
   computerExecutionSettingsShape,
   type ComputerExecutionSettings,
 } from "../resource/computer-execution-settings.js";
@@ -347,7 +348,11 @@ function validateChangedPath(path: string): void {
   ]) {
     if (!path.startsWith(prefix)) continue;
     try {
-      validateComputerEnvironmentVariableName(path.slice(prefix.length));
+      const validate =
+        prefix === COMPUTER_EXECUTION_SETTINGS_CHANGED_SECRET_PREFIX
+          ? validateComputerSecretVariableName
+          : validateComputerEnvironmentVariableName;
+      validate(path.slice(prefix.length));
     } catch (cause) {
       throw new TypeError(
         `${JSON.stringify(path)} does not name a variable: ${errorMessage(cause)}`,

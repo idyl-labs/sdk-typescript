@@ -97,6 +97,8 @@ export type ComputerCellState =
  * - `size-not-in-plan`: the Computer runs at a size larger than its
  *   Account's plan includes, as session reason `SIZE_NOT_IN_PLAN`
  *   describes.
+ * - `cpu-allocation-policy-not-admitted` means the Account's plan does
+ *   not include the stated policy.
  * - `tier-not-in-plan`: the Computer names a tier above the highest its
  *   Account's plan may name, as session reason `TIER_NOT_IN_PLAN`
  *   describes.
@@ -130,6 +132,7 @@ export type ComputerCellErrorReason =
   | "account-unavailable"
   | "isolation-class-not-admitted"
   | "size-not-in-plan"
+  | "cpu-allocation-policy-not-admitted"
   | "tier-not-in-plan"
   | "vcpu-limit-reached"
   | "attach-timeout"
@@ -261,6 +264,7 @@ export const validateComputerCellErrorReason: (
   "account-unavailable",
   "isolation-class-not-admitted",
   "size-not-in-plan",
+  "cpu-allocation-policy-not-admitted",
   "tier-not-in-plan",
   "vcpu-limit-reached",
   "attach-timeout",

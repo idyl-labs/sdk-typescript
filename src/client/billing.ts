@@ -430,6 +430,12 @@ export interface AccountBillingStatus {
    */
   readonly highestTier?: string;
   /**
+   * Explicit CPU allocation policies the plan in force includes on any
+   * eligible tier. Omission grants no choices. A Computer can always use
+   * its tier's allocation.
+   */
+  readonly cpuAllocationPolicies?: readonly string[];
+  /**
    * The most data the Account stores across all its Computers under the
    * plan in force, saved history included, such as `400Gi`. `undefined`
    * when the plan has no such limit.
@@ -1074,6 +1080,7 @@ async function billingOf(
       largestSize: text(status["largestSize"]),
       ...networkOf(status["network"]),
       ...optionalText(status, "highestTier"),
+      ...cpuPolicies(status["cpuAllocationPolicies"]),
       ...quantityText(
         "storedData",
         status["storedData"] as VolumeQuantity | undefined,
@@ -1302,6 +1309,19 @@ function objectOf(value: unknown): Record<string, unknown> {
     );
   }
   return value;
+}
+
+function cpuPolicies(
+  value: unknown,
+): Pick<AccountBillingStatus, "cpuAllocationPolicies"> {
+  if (!Array.isArray(value)) return {};
+  const policies = value.filter(
+    (policy): policy is string =>
+      typeof policy === "string" && policy.length > 0,
+  );
+  return policies.length === 0
+    ? {}
+    : { cpuAllocationPolicies: Object.freeze(policies) };
 }
 
 /** A served list of objects, each through `view`; anything else reads as empty. */

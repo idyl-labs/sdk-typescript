@@ -1,8 +1,10 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
 import type { AccessKey as AccessKeyRecord } from "../api/iam-entities.js";
+import { isApiKey } from "../credential.js";
 import { TransportError } from "../errors.js";
 import type { ServiceState } from "../internal/context.js";
+import { isRecord } from "../internal/envelopes.js";
 import { coordinate, keyProfile } from "../internal/dpop.js";
 import { isUuidId } from "../resource/uuid-id.js";
 import { accessKeysService } from "../services/access-keys.js";
@@ -15,9 +17,7 @@ import {
 import { requireText, signalOf, type CallOptions } from "./common.js";
 
 /**
- * The record of an access key. It never carries the private key, which
- * IDYL never holds: `keyThumbprint` is the RFC 7638 thumbprint of the
- * public key IDYL keeps.
+ * The public record of a key, without its bearer value or private key.
  */
 export interface AccessKey {
   /**
@@ -29,7 +29,9 @@ export interface AccessKey {
   readonly name: string;
   /** What the key is for; absent when it was created without one. */
   readonly description?: string;
-  /** The RFC 7638 SHA-256 thumbprint of the key's public half, unpadded base64url. */
+  /** True for a bearer API key. Absent for a key file. */
+  readonly bearer?: boolean;
+  /** The RFC 7638 SHA-256 thumbprint of a registered public key, empty for a bearer API key. */
   readonly keyThumbprint: string;
   /** When it expires, as an RFC 3339 instant; absent for a key with no expiry. */
   readonly expiresAt?: string;
@@ -57,6 +59,14 @@ export interface CreatedAccessKey {
   readonly file: AccessKeyFile;
 }
 
+/** A bearer API key. Store `apiKey` securely at creation. The value is shown only once. */
+export interface CreatedApiKey {
+  /** Public metadata, including the ID to use for revocation. */
+  readonly accessKey: AccessKey;
+  /** The one-time bearer value to put in a secret manager as `IDYL_API_KEY`. */
+  readonly apiKey: string;
+}
+
 /** Creates an access key. */
 export interface CreateAccessKeyOptions extends CallOptions {
   /** The key's name: 1 to 128 characters. */
@@ -69,26 +79,36 @@ export interface CreateAccessKeyOptions extends CallOptions {
 
 /**
  * The access keys of the person the client's credential authenticates as,
- * for programs and servers. An access key is an Ed25519 key pair whose
- * public half is registered with IDYL; whoever holds its private key
- * exchanges it for short-lived access tokens bound to it, which act as
- * that person, with their permissions, until the key expires or is
- * revoked. Every ID is judged before any request: a malformed one throws a
- * `TypeError` and sends nothing.
+ * for programs and servers. Use `createApiKey` for a bearer API key or
+ * `create` for a key file. Both exchange for short-lived tokens bound to
+ * a signing key. Creating or revoking either kind of key requires a
+ * person's sign-in session. A malformed ID throws a `TypeError` before
+ * the client sends a request.
  *
  * @example
  * ```ts
- * import { writeFile } from "node:fs/promises";
- *
- * const { accessKey, keyFile } = await idyl.accessKeys.create({
- *   name: "ci",
- *   expiresAt: "2027-01-01T00:00:00Z",
+ * const issued = await idyl.accessKeys.createApiKey({ name: "agent-key" });
+ * await idyl.secrets.create({
+ *   name: "agent-key",
+ *   value: issued.apiKey,
+ *   origins: ["https://identity.idyl.sh"],
+ *   credential: { type: "authorization-token", scheme: "Bearer" },
  * });
- * await writeFile("ci.idyl-key", keyFile, { mode: 0o600 });
- * console.log(accessKey.id);
+ * console.log(issued.accessKey.id);
  * ```
  */
 export interface AccessKeys {
+  /**
+   * Creates a bearer API key for `IDYL_API_KEY`. Keep the value in a
+   * secret manager. The key inherits the caller's permissions in this
+   * Account. Only the creation response carries the value.
+   *
+   * @throws {@link TypeError} the name, description or expiry is invalid
+   * @throws {@link ApiError} IDYL refuses the request
+   * @throws {@link TransportError} the request fails or the response
+   *   lacks the bearer value or its public record
+   */
+  createApiKey(options: CreateAccessKeyOptions): Promise<CreatedApiKey>;
   /**
    * Creates an access key: generates an Ed25519 key pair with WebCrypto,
    * registers its public half, and returns the record and the key file.
@@ -134,17 +154,39 @@ export interface AccessKeyHost {
   account(options?: CallOptions): Promise<{ readonly id: string }>;
 }
 
+function keyRequest({ name, description, expiresAt }: CreateAccessKeyOptions) {
+  requireText(name, "access key name");
+  if (description !== undefined && typeof description !== "string") {
+    throw new TypeError("description must be a string");
+  }
+  const expiry = instant(expiresAt);
+  return {
+    name,
+    ...(description === undefined || description === "" ? {} : { description }),
+    ...(expiry === undefined ? {} : { expiresAt: expiry }),
+  };
+}
+
 /** Builds the access keys of the person the client's credential authenticates as. */
 export function accessKeys(host: AccessKeyHost): AccessKeys {
   const service = accessKeysService(host.state);
   return Object.freeze({
-    async create(options: CreateAccessKeyOptions) {
-      const { name, description, expiresAt } = options;
-      requireText(name, "access key name");
-      if (description !== undefined && typeof description !== "string") {
-        throw new TypeError("description must be a string");
+    async createApiKey(options: CreateAccessKeyOptions) {
+      const { accessKey, apiKey } = await service.create(
+        { ...keyRequest(options), bearer: true },
+        signalOf(options),
+      );
+      const record = keyOf(accessKey);
+      if (!isApiKey(apiKey) || record.bearer !== true || !isUuidId(record.id)) {
+        throw new TransportError(
+          "invalid_response",
+          "invalid API key creation response",
+        );
       }
-      const expiry = instant(expiresAt);
+      return Object.freeze({ accessKey: record, apiKey });
+    },
+    async create(options: CreateAccessKeyOptions) {
+      const request = keyRequest(options);
       const { network } = host;
       if (network === undefined) {
         throw new TypeError(
@@ -160,19 +202,11 @@ export function accessKeys(host: AccessKeyHost): AccessKeys {
         ["sign", "verify"],
       );
       const { jwk, thumbprint } = await keyProfile(generated.publicKey);
-      const record = keyOf(
-        await service.create(
-          {
-            name,
-            ...(description === undefined || description === ""
-              ? {}
-              : { description }),
-            publicKey: jwk,
-            ...(expiry === undefined ? {} : { expiresAt: expiry }),
-          },
-          signalOf(options),
-        ),
+      const { accessKey } = await service.create(
+        { ...request, publicKey: jwk },
+        signalOf(options),
       );
+      const record = keyOf(accessKey);
       if (record.keyThumbprint !== thumbprint || !isUuidId(record.id)) {
         throw new TransportError(
           "invalid_response",
@@ -234,11 +268,12 @@ function instant(value: Date | string | undefined): string | undefined {
 /** The public view of a served access key record, judged as it is read. */
 function keyOf(record: AccessKeyRecord): AccessKey {
   if (
-    typeof (record as unknown) !== "object" ||
-    (record as unknown) === null ||
+    !isRecord(record) ||
     typeof record.id !== "string" ||
     typeof record.name !== "string" ||
-    typeof record.keyThumbprint !== "string"
+    typeof record.keyThumbprint !== "string" ||
+    (record.bearer !== undefined && typeof record.bearer !== "boolean") ||
+    (record.bearer === true && record.keyThumbprint !== "")
   ) {
     throw new TransportError(
       "invalid_response",
@@ -254,6 +289,7 @@ function keyOf(record: AccessKeyRecord): AccessKey {
     name: record.name,
     ...optional("description"),
     keyThumbprint: record.keyThumbprint,
+    ...(record.bearer === true ? { bearer: true } : {}),
     ...optional("expiresAt"),
     ...optional("createdAt"),
     ...optional("lastUsedAt"),

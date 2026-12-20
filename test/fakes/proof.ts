@@ -118,7 +118,7 @@ const SEMANTIC = [
  */
 export async function checkedProof(
   request: RecordedRequest,
-  presents: "access" | "refresh" | "key",
+  presents: "access" | "refresh" | "key" | "bearer",
 ): Promise<VerifiedProof> {
   const header = request.headers.get("dpop");
   if (header === null) throw new Error("request carries no DPoP proof");
@@ -133,6 +133,9 @@ export async function checkedProof(
   const authorization = request.headers.get("authorization");
   if (presents === "key") {
     if (authorization !== null) throw new Error("a key proof sent a token");
+  } else if (presents === "bearer") {
+    if (authorization?.startsWith("Bearer ") !== true)
+      throw new Error("missing bearer token");
   } else if (authorization?.startsWith("DPoP ") !== true) {
     throw new Error("request presents no DPoP token");
   }

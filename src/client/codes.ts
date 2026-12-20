@@ -103,6 +103,13 @@ export const ERROR_CODE_SESSION_FINAL = "SESSION_FINAL";
 export const ERROR_CODE_IMAGE_NOT_IN_CATALOG = "IMAGE_NOT_IN_CATALOG";
 
 /**
+ * HTTP 422 when the Account's plan does not include the stated CPU
+ * allocation policy. Clear the policy to use the tier's allocation.
+ */
+export const ERROR_CODE_CPU_ALLOCATION_POLICY_NOT_ADMITTED =
+  "CPU_ALLOCATION_POLICY_NOT_ADMITTED";
+
+/**
  * The CPU and memory asked for fit no machine that could run the Computer
  * on its tiers (HTTP 422). The details state the largest size that fits one
  * at the time of the request, the size the snapshot's `largestSize` names,
@@ -375,6 +382,7 @@ export type ApiErrorCode =
   | typeof ERROR_CODE_SLEEP_TIMEOUT
   | typeof ERROR_CODE_SESSION_FINAL
   | typeof ERROR_CODE_IMAGE_NOT_IN_CATALOG
+  | typeof ERROR_CODE_CPU_ALLOCATION_POLICY_NOT_ADMITTED
   | typeof ERROR_CODE_COMPUTER_DOES_NOT_FIT
   | typeof ERROR_CODE_NETWORK_CLASS_NOT_ADMITTED
   | typeof ERROR_CODE_ISOLATION_CLASS_NOT_ADMITTED

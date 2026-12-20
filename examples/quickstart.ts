@@ -3,7 +3,7 @@
 import { readFile } from "node:fs/promises";
 import { Idyl } from "@idyl-sh/sdk";
 
-const idyl = new Idyl({ accessKey: process.env.IDYL_ACCESS_KEY });
+const idyl = new Idyl({ apiKey: process.env.IDYL_API_KEY });
 
 const computer = await idyl.computers.create({
   name: "eval",

@@ -3,10 +3,8 @@
 import type { AccessKeyId } from "../resource/uuid-id.js";
 
 /**
- * The record of an access key: a public key registered for automation.
- * The holder keeps the private key; IDYL keeps only the public key and its
- * thumbprint, so no route can return a secret. The holder exchanges a proof
- * signed with the key for short-lived access tokens bound to that same key.
+ * An automation key's public record. Bearer keys omit a public key and
+ * have an empty thumbprint. Neither kind of record carries a secret.
  *
  * Only the fields the package reads are declared; anything else a served
  * record carries is ignored. `expiresAt` is absent for a key with no
@@ -18,6 +16,7 @@ export interface AccessKey {
   readonly name: string;
   readonly description?: string;
   readonly keyThumbprint: string;
+  readonly bearer?: boolean;
   readonly expiresAt?: string;
   readonly createdAt?: string;
   readonly lastUsedAt?: string;

@@ -1,20 +1,22 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
-/*
- * The reads of a Namespace's Computers by the Secrets they attach: the
- * state of each attachment of one Computer, and every attachment of one
- * Secret across the Computers the caller may read. Both are read when asked
- * for, on the API that serves the Computers; neither reads a Secret's value,
- * and no Computer read carries them.
- */
+// Secret references and usage are scoped to the same placement as Computers.
 import {
+  decodeComputerSecretDefaults,
+  encodeReplaceComputerSecretDefaults,
+  type ComputerSecretDefaults,
+  type ReplaceComputerSecretDefaultsRequest,
   decodeListComputerSecretAttachmentsResponse,
   decodeListComputersBySecretResponse,
   type ListComputerSecretAttachmentsResponse,
   type ListComputersBySecretResponse,
 } from "../api/computer-secrets.js";
 import type { NamespaceScope } from "../api/types.js";
-import { computerSecretUsage, computersBySecret } from "../internal/apipath.js";
+import {
+  computerSecretUsage,
+  computersBySecret,
+  namespace,
+} from "../internal/apipath.js";
 import { usageVersionsQuery } from "../internal/listquery.js";
 import {
   decodeComputerSecretUsageResponse,
@@ -27,21 +29,37 @@ import { resolvePlacement } from "../internal/routing.js";
 import type { Integer } from "../resource/json.js";
 import { parseResourceId } from "../resource/uuid-id.js";
 
+async function secretRequest<T>(
+  context: PlacementContext,
+  signal: AbortSignal | undefined,
+  path: (scope: NamespaceScope) => string,
+  name: string,
+  decode: (response: unknown) => T,
+  body?: unknown,
+): Promise<T> {
+  const options = signalOption(signal);
+  const resolved = await resolvePlacement(context, options);
+  const response = await context.state.transport.json<unknown>(
+    body === undefined ? "GET" : "PUT",
+    resolved.endpoint,
+    path(resolved.scope),
+    body === undefined ? options : { ...options, body },
+  );
+  return served(name, () => decode(response));
+}
+
 /** Reads the attachment states of the Computer `path` addresses. */
 export async function listSecretAttachments(
   context: PlacementContext,
   path: (scope: NamespaceScope) => string,
   signal: AbortSignal | undefined,
 ): Promise<ListComputerSecretAttachmentsResponse> {
-  const resolved = await resolvePlacement(context, signalOption(signal));
-  const response = await context.state.transport.json<unknown>(
-    "GET",
-    resolved.endpoint,
-    path(resolved.scope),
-    signalOption(signal),
-  );
-  return served("computer secrets", () =>
-    decodeListComputerSecretAttachmentsResponse(response),
+  return await secretRequest(
+    context,
+    signal,
+    path,
+    "computer secrets",
+    decodeListComputerSecretAttachmentsResponse,
   );
 }
 
@@ -56,15 +74,12 @@ export async function listComputersBySecret(
   signal: AbortSignal | undefined,
 ): Promise<ListComputersBySecretResponse> {
   const id = parseResourceId(secretId);
-  const resolved = await resolvePlacement(context, signalOption(signal));
-  const response = await context.state.transport.json<unknown>(
-    "GET",
-    resolved.endpoint,
-    computersBySecret(resolved.scope, id),
-    signalOption(signal),
-  );
-  return served("computers by secret", () =>
-    decodeListComputersBySecretResponse(response),
+  return await secretRequest(
+    context,
+    signal,
+    (scope) => computersBySecret(scope, id),
+    "computers by secret",
+    decodeListComputersBySecretResponse,
   );
 }
 
@@ -83,14 +98,31 @@ export async function computerSecretUsageOf(
 ): Promise<ComputerSecretUsageResponse> {
   const id = parseResourceId(secretId);
   const query = usageVersionsQuery(versions);
-  const resolved = await resolvePlacement(context, signalOption(signal));
-  const response = await context.state.transport.json<unknown>(
-    "GET",
-    resolved.endpoint,
-    computerSecretUsage(resolved.scope, id) + query,
-    signalOption(signal),
+  return await secretRequest(
+    context,
+    signal,
+    (scope) => computerSecretUsage(scope, id) + query,
+    "computer secret usage",
+    decodeComputerSecretUsageResponse,
   );
-  return served("computer secret usage", () =>
-    decodeComputerSecretUsageResponse(response),
+}
+
+/** The defaults of one Namespace on its selected subnet. */
+export async function computerSecretDefaults(
+  context: PlacementContext,
+  request: ReplaceComputerSecretDefaultsRequest | undefined,
+  signal: AbortSignal | undefined,
+): Promise<ComputerSecretDefaults> {
+  const body =
+    request === undefined
+      ? undefined
+      : encodeReplaceComputerSecretDefaults(request);
+  return await secretRequest(
+    context,
+    signal,
+    (scope) => namespace(scope, "computer-default-secrets"),
+    "default Secrets",
+    decodeComputerSecretDefaults,
+    body,
   );
 }

@@ -1,6 +1,6 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
-// The README quickstart against the Network an access key names. Each case
+// The README quickstart against the selected Network. Each case
 // runs only when its access key is given, so the ordinary run and CI skip
 // it and make no network call.
 
@@ -18,6 +18,7 @@ const RUN_MS = 10 * 60 * 1000;
 
 /** The access key kinds the package reads, and the variable holding each. */
 const KEYS = [
+  { kind: "bearer", article: "a", variable: "IDYL_QUICKSTART_API_KEY" },
   {
     kind: "Ed25519",
     article: "an",
@@ -37,13 +38,20 @@ interface Ran {
 /**
  * Runs the program on the built package, with nothing in its environment
  * but `PATH`, the access key, the Computer's name and, when given, the
- * Network's trust keys.
+ * Network domain and trust keys.
  */
-function run(accessKey: string, computer: string): Promise<Ran> {
+function run(
+  accessKey: string,
+  computer: string,
+  bearer: boolean,
+): Promise<Ran> {
   const trustKeys = process.env["IDYL_QUICKSTART_TRUST_KEYS"];
   const env: Record<string, string> = {
     PATH: process.env["PATH"] ?? "",
-    IDYL_ACCESS_KEY: accessKey,
+    [bearer ? "IDYL_API_KEY" : "IDYL_ACCESS_KEY"]: accessKey,
+    ...(bearer && process.env["IDYL_QUICKSTART_NETWORK"] !== undefined
+      ? { IDYL_QUICKSTART_NETWORK: process.env["IDYL_QUICKSTART_NETWORK"] }
+      : {}),
     QUICKSTART_COMPUTER: computer,
     ...(trustKeys === undefined
       ? {}
@@ -78,7 +86,7 @@ describe("the quickstart against a Network", () => {
         const accessKey = process.env[variable];
         if (accessKey === undefined || accessKey.trim() === "") {
           skip(
-            `set ${variable} to the contents of ${article} ${kind} access key file to run the quickstart against its Network`,
+            `set ${variable} to ${article} ${kind} credential to run the quickstart against its Network`,
           );
           return;
         }
@@ -86,7 +94,7 @@ describe("the quickstart against a Network", () => {
         const suffix = crypto.randomUUID().slice(0, 8);
         const name = `quickstart-${kind.replace("-", "").toLowerCase()}-${suffix}`;
 
-        const ran = await run(accessKey, name);
+        const ran = await run(accessKey, name, kind === "bearer");
 
         expect(ran.timedOut, "the program did not exit in time").toBe(false);
         expect(ran.code, ran.stderr).toBe(0);

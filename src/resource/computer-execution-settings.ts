@@ -155,9 +155,9 @@ export interface ComputerExecutionSettings {
    * each vCPU on a different physical core where the machine has room,
    * which suits work that runs many threads at once; other `spread-cores`
    * Computers may use the other threads of those cores, and the machine may
-   * move the computer's threads to other cores while the computer runs. One
-   * vCPU is one hardware thread under either policy, and no two Computers
-   * share a thread. `undefined` runs the computer under `full-cores`. A
+   * move the computer's threads to other cores while the computer runs. Both
+   * policies reserve dedicated threads where the plan allows them.
+   * Omission follows the tier's allocation. A
    * change applies at the computer's next start. See
    * {@link ComputerCpuAllocationPolicy}.
    */
@@ -254,7 +254,7 @@ export interface ComputerExecutionSettings {
 export interface ComputerSecretAttachment {
   /**
    * The environment variable that holds the placeholder: a name
-   * {@link validateComputerEnvironmentVariableName} admits. Always written.
+   * {@link validateComputerSecretVariableName} admits. Always written.
    */
   readonly env: string;
   /** The attached Secret. Always written. */
@@ -391,11 +391,10 @@ export function validateComputerTier(tier: ComputerTier): void {
 
 /**
  * How a Computer's vCPUs are arranged on the machine's physical cores, and
- * which Computers may use the hardware threads beside them. Under every
- * policy one vCPU is one hardware thread that the Computer alone runs on,
- * and no thread is time-shared.
+ * which Computers may use the hardware threads beside them. Both policies
+ * require dedicated threads. An omitted policy follows the tier.
  *
- * - `full-cores`, the policy of a Computer that states none, runs the
+ * - `full-cores` runs the
  *   Computer on whole physical cores that no other Computer uses, which
  *   gives the steadiest speed. A vCPU count that does not fill its last core
  *   leaves that core's other threads idle. The machine never moves such a
@@ -776,6 +775,11 @@ export function validateComputerEnvironmentVariableName(name: string): void {
   }
 }
 
+/** The reserved API key name is available only for a Secret placeholder. */
+export function validateComputerSecretVariableName(name: string): void {
+  if (name !== "IDYL_API_KEY") validateComputerEnvironmentVariableName(name);
+}
+
 function validateComputerEnvironmentVariables(
   variables: readonly ComputerEnvironmentVariable[],
 ): void {
@@ -820,7 +824,7 @@ export function validateComputerSecretAttachment(
   attachment: ComputerSecretAttachment,
 ): void {
   try {
-    validateComputerEnvironmentVariableName(attachment.env);
+    validateComputerSecretVariableName(attachment.env);
   } catch (cause) {
     throw new ComputerExecutionSettingsError("env", errorMessage(cause));
   }

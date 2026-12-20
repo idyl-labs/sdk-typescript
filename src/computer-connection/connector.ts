@@ -676,24 +676,23 @@ export interface ComputerConnector {
    * until the Computer's machine is ready, as
    * {@link SessionOpen.waitUntilReady} describes, within `options.signal`.
    *
-   * A `shell` or `exec` session survives the loss of its stream, as when
-   * the connection or the dock carrying it ends: it is reattached on a new
-   * connection, docking again when its dock ended, and its output resumes
-   * after the last byte delivered, as {@link SessionOutput} describes. Its
-   * renewals carry on meanwhile, for at most the session's three-minute
-   * lease from the loss. A reattach resumes the same session under a grant
-   * of its own and never starts another process: a command never runs
-   * twice. Any end of the stream before the session's last frame starts
-   * it; when it fails, `output` ends as that loss would have ended it. A
-   * session without a terminal whose stream carried standard input is not
-   * reattached, since some of that input may not have arrived: its process
-   * is ended, at the latest when its lease lapses.
+   * If the stream ends before the final frame of a `shell` or `exec`
+   * session, the connector reconnects and tries to reattach. It docks
+   * again if the dock closed. Reattachment uses a separate grant for the
+   * same session and never starts the command a second time. Output resumes
+   * after the last byte delivered, as {@link SessionOutput} describes.
+   * Renewals continue for up to three minutes after the loss, the length
+   * of the session lease. If reattachment fails, `output` ends as it
+   * would have on the original stream loss.
    *
-   * `close`, cancelling `output`, and a running command's signal end a
-   * `shell` or `exec` session on purpose: the endpoint is told to end it.
-   * One whose client goes away without ending it, as when a page or a
-   * process is closed, runs until its lease lapses, up to three minutes,
-   * and keeps its Computer awake that long.
+   * A session without a terminal cannot reattach after its stream has
+   * carried standard input. Some input may have failed to reach the
+   * process, so the process ends by the time the lease expires.
+   *
+   * Calling `close`, cancelling `output` or aborting a running command's
+   * signal tells the endpoint to end the session. If the client disappears
+   * without ending the session, the session runs until its lease expires
+   * and keeps the Computer awake for up to three minutes.
    *
    * @param computer the Computer's ID
    * @param open what the session runs
@@ -2929,12 +2928,11 @@ function knownReason(reason: string): boolean {
  * was lost after it carried standard input: some of that input may not
  * have reached the process, so the session was not reattached.
  *
- * A shell or an exec survives the loss of its stream: it is reattached on
- * a new connection, docking again when the connection's dock ended, and its
- * output resumes after the last byte delivered. When output the endpoint
- * no longer held was lost meanwhile, an `opened` frame with `dropped` set
- * comes before the output that follows: the output between the last byte
- * delivered and its `cursor` is gone.
+ * When a shell or exec session reattaches after a disconnect, output
+ * resumes after the last byte delivered. If the endpoint discarded some
+ * of the output during the interruption, an `opened` frame with `dropped`
+ * set precedes the remaining output. The gap runs from the last byte
+ * delivered to the frame's `cursor`.
  */
 export type SessionOutput =
   EndpointFrame | { readonly type: "broken"; readonly inputLost?: true };
