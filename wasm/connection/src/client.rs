@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::computer::{
     ComputerConfig, ComputerEnded, ComputerEvent, ComputerLink, StreamError, StreamRead,
 };
-use crate::dock::LaneCloseCause;
+use crate::dock::{DockGen, LaneCloseCause};
 use crate::edge::{EdgeConfig, EdgeEnded, EdgeEvent, EdgeLink};
 use crate::identity::{ClientKey, ServerIdentity};
 use crate::lane::{self, DataDockReply, LaneAnswer};
@@ -152,6 +152,9 @@ struct Service {
 pub struct Client {
     key: Arc<ClientKey>,
     edge: EdgeLink,
+    // Only the generation from an authenticated welcome can be named
+    // in the proof of a successor.
+    pub(crate) generation: Option<DockGen>,
     lanes: BTreeMap<u32, LaneState>,
     attached: BTreeSet<u64>,
     computers: BTreeMap<u32, Computer>,
@@ -168,6 +171,7 @@ impl Client {
         Ok(Client {
             key,
             edge,
+            generation: None,
             lanes: BTreeMap::new(),
             attached: BTreeSet::new(),
             computers: BTreeMap::new(),
@@ -460,8 +464,10 @@ impl Client {
             match event {
                 EdgeEvent::Docked {
                     service_lane_profile,
+                    generation,
                     ..
                 } => {
+                    self.generation = Some(generation);
                     self.service_lane_profile = service_lane_profile.clone();
                     self.events.push_back(Event::Docked {
                         service_lane_profile,

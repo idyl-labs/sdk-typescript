@@ -178,6 +178,22 @@ pub struct Opening {
     pub predecessor: Option<DockGen>,
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+impl Opening {
+    /// A predecessor belongs to one attempt, including a failed attempt.
+    pub(crate) fn take(
+        lease_envelope: Vec<u8>,
+        keepalive_ms: u32,
+        previous: &mut Option<DockGen>,
+    ) -> Self {
+        Self {
+            lease_envelope,
+            keepalive_ms,
+            predecessor: previous.take(),
+        }
+    }
+}
+
 /// A dock opening refused before anything was sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpeningError {

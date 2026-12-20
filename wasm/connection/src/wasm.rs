@@ -16,7 +16,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::client::{Client, ComputerEnd, Event, LaneEnd, ServiceEnd};
 use crate::computer::{ComputerConfig, StreamRead};
-use crate::dock::Opening;
+use crate::dock::{DockGen, Opening};
 use crate::edge::{EdgeConfig, EdgeEnded};
 use crate::identity::{ClientKey, ServerIdentity};
 use crate::service::ServiceConfig;
@@ -25,6 +25,7 @@ use crate::service::ServiceConfig;
 #[wasm_bindgen]
 pub struct WorkerKey {
     key: Arc<ClientKey>,
+    predecessor: Option<DockGen>,
 }
 
 #[wasm_bindgen]
@@ -33,7 +34,16 @@ impl WorkerKey {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Result<WorkerKey, JsError> {
         let key = ClientKey::generate().map_err(|_| JsError::new("randomness unavailable"))?;
-        Ok(WorkerKey { key: Arc::new(key) })
+        Ok(WorkerKey {
+            key: Arc::new(key),
+            predecessor: None,
+        })
+    }
+
+    /// The next opening alone names the dock that this key replaces.
+    #[wasm_bindgen(js_name = replaceDock)]
+    pub fn replace_dock(&mut self, previous: &WorkerClient) {
+        self.predecessor = previous.client.generation.clone();
     }
 
     /// The PKCS#10 certificate signing request for the key, DER.
@@ -113,7 +123,7 @@ impl WorkerClient {
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(constructor)]
     pub fn new(
-        key: &WorkerKey,
+        key: &mut WorkerKey,
         server_name: String,
         edge_id: String,
         edge_roots: &Array,
@@ -122,16 +132,13 @@ impl WorkerClient {
         keepalive_ms: u32,
         now: f64,
     ) -> Result<WorkerClient, JsError> {
+        let opening = Opening::take(lease, keepalive_ms, &mut key.predecessor);
         let config = EdgeConfig {
             server_name,
             edge_id,
             roots: certificates(edge_roots)?,
             chain: certificates(chain)?,
-            opening: Opening {
-                lease_envelope: lease,
-                keepalive_ms,
-                predecessor: None,
-            },
+            opening,
         };
         let client = Client::new(key.key.clone(), config, ms(now))
             .map_err(|why| JsError::new(&edge_ended(&why)))?;
