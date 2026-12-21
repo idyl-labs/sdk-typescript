@@ -1067,7 +1067,12 @@ class Connector implements ComputerConnector {
       docked.catch((error: unknown) => {
         if (this.#ready !== ready) return;
         this.#ready = undefined;
-        if (this.#failure) this.#failed(error, RENEW_PAUSE_MAX_MS);
+        // A transient refusal also paces a connector without a first dock.
+        if (this.#failure || passing(error))
+          this.#failed(
+            error,
+            this.#failure ? RENEW_PAUSE_MAX_MS : RENEW_PAUSE_MS,
+          );
       });
     }
     return this.#ready;
@@ -1455,10 +1460,10 @@ class Connector implements ComputerConnector {
       this.#released(held);
     }
     // Resume idle upkeep only once the endpoint has answered the open.
-    session.onSettled(() => {
+    session.onSettled((opened) => {
       failure.stop();
       const state = this.#current;
-      if (state?.idle) {
+      if (opened && state?.idle) {
         state.idle = false;
         this.#schedule(state, 0);
       }
@@ -3374,7 +3379,7 @@ class SessionStream implements ComputerSessionStream {
   // The open was given up on: nothing the endpoint sends reaches the output.
   #gaveUp = false;
   // Called once the open is answered, given up on, or the stream ends.
-  #settled: (() => void)[] = [];
+  #settled: ((opened: boolean) => void) | undefined;
   // The Activation epoch of the endpoint the stream was sent to.
   #served = 0;
   // Sends the stream again where the create's answer places the session's
@@ -3752,16 +3757,15 @@ class SessionStream implements ComputerSessionStream {
   }
 
   /** @internal Calls `settled` once the open is answered or ends. */
-  onSettled(settled: () => void): void {
-    if (this.#answered || this.#done || this.#gaveUp) settled();
-    else this.#settled.push(settled);
+  onSettled(settled: (opened: boolean) => void): void {
+    this.#settled = settled;
+    if (this.#answered || this.#done || this.#gaveUp) this.#settle();
   }
 
-  /** Calls each settled callback once. */
   #settle(): void {
     const settled = this.#settled;
-    this.#settled = [];
-    for (const call of settled) call();
+    this.#settled = undefined;
+    settled?.(this.#firstFrame?.type === "opened");
   }
 
   /** Stops the wait for the endpoint's first frame. */
@@ -4104,7 +4108,6 @@ class SessionStream implements ComputerSessionStream {
     this.#pending = undefined;
     this.#resend = undefined;
     this.#kept = undefined;
-    this.#stopAnswerTimer();
     if (frame.type === "opened") {
       try {
         validateOpenedFor(frame, this.#mode);
@@ -4124,6 +4127,7 @@ class SessionStream implements ComputerSessionStream {
       this.#abandonUnstarted();
     }
     this.#firstFrame = frame;
+    this.#stopAnswerTimer();
     this.#answerWith(frame);
   }
 

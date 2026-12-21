@@ -925,6 +925,35 @@ describe("client dock succession", () => {
     }
   });
 
+  it.each([
+    [0, 90_000],
+    [600_000, 675_000],
+  ])(
+    "paces the first certificate failure with a %i ms floor",
+    async (retryAfterMs, wait) => {
+      timers();
+      const failure = new ApiError({ status: 503, message: "", retryAfterMs });
+      let attempts = 0;
+      const { connector, creates } = await harness({
+        certifying: () => {
+          if (++attempts === 1) throw failure;
+        },
+      });
+      try {
+        await expect(connector.ready()).rejects.toBe(failure);
+        await vi.advanceTimersByTimeAsync(wait - 1);
+        await expect(connector.ready()).rejects.toBe(failure);
+        expect(attempts).toBe(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await connector.ready();
+        expect(attempts).toBe(2);
+        expect(creates).toHaveLength(0);
+      } finally {
+        connector.close();
+      }
+    },
+  );
+
   it("keeps an issuer pause longer than both expiry and the recovery window", async () => {
     timers();
     const failure = new ApiError({
