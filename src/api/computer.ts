@@ -1209,8 +1209,8 @@ export interface UpdateComputerResponse {
 
 /** The wire shape of an update response: the Computer under `computer`. */
 export const updateComputerResponseShape: Shape<UpdateComputerResponse> =
-  object<UpdateComputerResponse>({
-    computer: always(computerShape),
+  /* @__PURE__ */ object<UpdateComputerResponse>({
+    computer: /* @__PURE__ */ always(computerShape),
   });
 
 /** The newly recorded Computer, including its server-assigned ID. */

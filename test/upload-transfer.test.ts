@@ -152,6 +152,47 @@ function receiver(options: ReceiverOptions = {}) {
 }
 
 describe("bounded upload streams", () => {
+  for (const method of ["uploadFile", "uploadArchive"] as const) {
+    it(`${method} sends the file and seal by Computer name`, async () => {
+      const test = receiver();
+      const bytes = new Uint8Array([10, 20]);
+      const options = { path: "data", seq: 1 };
+      if (method === "uploadFile")
+        await test.service.uploadFile(
+          "example",
+          OPERATION,
+          { ...options, mode: 0o644 },
+          source(bytes),
+        );
+      else
+        await test.service.uploadArchive(
+          "example",
+          OPERATION,
+          options,
+          source(bytes),
+        );
+      const path = `${namespacePathPrefix}/computers/example/uploads/${OPERATION}/transfers`;
+      expect(
+        test.plane.requests.map((r) => [r.method, r.url.pathname]),
+      ).toEqual([
+        ["POST", path],
+        ["PUT", `${path}/${TRANSFER}/parts/0`],
+        ["POST", `${path}/${TRANSFER}/complete`],
+      ]);
+      expect(test.creation()).toEqual({
+        path: "data",
+        seq: 1,
+        ...(method === "uploadFile"
+          ? { kind: "file", mode: 0o644 }
+          : { kind: "archive" }),
+      });
+      expect(test.accepted()).toEqual(bytes);
+      expect(test.completions).toEqual([
+        { length: "2", sha256: digest(bytes) },
+      ]);
+    });
+  }
+
   // Contract: unknown-length and empty file/archive sources share the same
   // bounded transport and never publish their parent Upload.
   it.each([false, true])(
@@ -505,6 +546,21 @@ describe("upload transfer contracts", () => {
           `${base}/uploads/${OPERATION}/transfers/${TRANSFER}/parts/18446744073709551614`,
           `${base}/uploads/${OPERATION}/transfers/${TRANSFER}/complete`,
         ]);
+        const [creation, read, part, seal] = plane.requests;
+        expect(JSON.parse(creation?.body ?? "null")).toEqual({
+          path: "file",
+          seq: 1,
+          kind: "file",
+        });
+        expect(read?.init.body).toBeUndefined();
+        expect(
+          new Uint8Array(await new Response(part?.init.body).arrayBuffer()),
+        ).toEqual(bytes);
+        expect(part?.url.searchParams.get("sha256")).toBe(digest(bytes));
+        expect(JSON.parse(seal?.body ?? "null")).toEqual({
+          length: "18446744073709551615",
+          sha256: empty,
+        });
         expect(plane.requests.map((req) => req.init.method)).toEqual([
           "POST",
           "GET",

@@ -308,27 +308,24 @@ more path segment, `console`. Each connection accepts only its own
 endpoint's form, so neither endpoint stands in for the other. The Worker
 knows nothing of sessions: a stream is a byte pipe the page frames.
 
-`ready` starts the Worker, obtains the certificate and the trust, and
-docks. While sessions are active, the connector requests a certificate
-halfway to expiry and uses the same key to identify the dock it replaces.
-Further sessions use the successor. A replaced dock stays open while it
-carries streams and closes after the last one ends. If the edge closes it
-first, its sessions reattach as on any lost dock. Each session still needs
-permission and a live connection.
+`ready` starts the Worker and connects to the edge. While sessions are
+active, the connector renews its certificate around halfway to expiry.
+An idle connector keeps its connection until expiry. Renewal resumes
+after the next session opens.
 
-If certification fails, the connector retries in the background. It waits
-60 to 120 seconds, then 120 to 240 seconds and finally 150 to 300 seconds
-between attempts. A longer pause requested by the platform takes priority.
-Just before expiry, a successor using the current certificate can protect
-the dock carrying the sessions. It closes on welcome. The original dock
-can admit sessions until expiry. After that, admission requires a fresh
-certificate. Once the requested pause has elapsed, new sessions can prompt
-one shared attempt. Background recovery ends one session lease after expiry.
-Later opens wait for admission before requesting a session. If that attempt
-fails, they share a pause of 150 to 300 seconds or the longer interval the
-platform requested. A successful admission clears the pause.
-An idle connector keeps its dock until expiry. Using it resumes renewal
-in the background.
+Open sessions stay on their original connection. A session already
+connecting can finish opening there while the certificate is valid.
+New sessions use the replacement connection.
+
+If renewal fails, the connector retries in the background. Retries are
+spaced out with random jitter and bounded by the session lease after
+expiry. The connector honours a longer pause requested by the platform.
+A session can keep running past certificate expiry while its connection
+and session lease remain live.
+
+After expiry a new session needs a fresh certificate. Callers share one
+attempt to connect. If admission fails, the caller receives the error
+before the connector requests a session.
 
 `open` sends the session's create and its
 stream at the same time, named by one request ID that is also the

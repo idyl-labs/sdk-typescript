@@ -941,9 +941,6 @@ function storageAt(
         storage.commitShape,
         requestOptions,
         id,
-        "",
-        "",
-        undefined,
       );
       return sameOperation(result, id);
     },
@@ -976,9 +973,6 @@ function storageAt(
         storage.restoreShape,
         requestOptions,
         id,
-        "",
-        "",
-        undefined,
       );
       return sameOperation(result, id);
     },
@@ -1017,9 +1011,6 @@ function storageAt(
         files.uploadShape,
         requestOptions,
         id,
-        "",
-        "",
-        undefined,
       );
       return sameOperation(result, id);
     },
@@ -1033,9 +1024,6 @@ function storageAt(
         files.uploadShape,
         requestOptions,
         id,
-        "",
-        "",
-        undefined,
       );
       return sameOperation(result, id);
     },

@@ -357,8 +357,17 @@ class FakeWorker implements WorkerPort {
     this.#listener = listener;
   }
 
+  pause?: PageToWorker["type"];
+  resume?: () => void;
+
   postMessage(message: PageToWorker): void {
     this.requests.push(message);
+    if (this.pause === message.type) {
+      this.resume = () => {
+        this.#answer(message);
+      };
+      return;
+    }
     queueMicrotask(() => {
       this.#answer(message);
     });
@@ -790,7 +799,8 @@ async function first(
 
 describe("client dock succession", () => {
   const half = 1_800_000;
-  const timers = () =>
+  const timers = () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
     vi.useFakeTimers({
       toFake: [
         "setTimeout",
@@ -800,6 +810,7 @@ describe("client dock succession", () => {
         "Date",
       ],
     });
+  };
   const openings = (worker: FakeWorker) =>
     worker.requests.filter((r) => r.type === "dock");
   const paths = (worker: FakeWorker) =>
@@ -808,6 +819,7 @@ describe("client dock succession", () => {
     worker.requests.filter((r) => r.type === "close-dock").map((r) => r.dock);
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -938,7 +950,7 @@ describe("client dock succession", () => {
         connector.open(OTHER, { mode: "exec", command: ["true"] });
       expect(attempts).toBe(2);
       await expect(open()).rejects.toBe(failure);
-      await vi.advanceTimersByTimeAsync(598_999);
+      await vi.advanceTimersByTimeAsync(673_999);
       await expect(open()).rejects.toBe(failure);
       expect(creates).toHaveLength(1);
       expect(attempts).toBe(2);
@@ -1009,7 +1021,7 @@ describe("client dock succession", () => {
       });
       await expect(open()).rejects.toBe(failure);
       down = false;
-      await vi.advanceTimersByTimeAsync(359_999);
+      await vi.advanceTimersByTimeAsync(434_999);
       await expect(open()).rejects.toBe(failure);
       expect(attempts).toBe(before + 2);
       expect(creates).toHaveLength(1);
@@ -1027,7 +1039,10 @@ describe("client dock succession", () => {
 
   it("allows only one early renewal across successive bursts of expired opens", async () => {
     timers();
-    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    const random = vi
+      .spyOn(Math, "random")
+      .mockReturnValueOnce(0.5)
+      .mockReturnValue(0);
     const failure = new Error("issuer unavailable");
     let attempts = 0;
     const { connector, creates } = await harness({
@@ -1064,7 +1079,10 @@ describe("client dock succession", () => {
 
   it("retries one failed renewal before the final opening", async () => {
     timers();
-    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    const random = vi
+      .spyOn(Math, "random")
+      .mockReturnValueOnce(0.5)
+      .mockReturnValue(0);
     let attempts = 0;
     const { worker, connector } = await harness({
       certifying: () => {
@@ -1116,7 +1134,10 @@ describe("client dock succession", () => {
   ] as const) {
     it("paces renewals while the issuer " + name, async () => {
       timers();
-      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      const random = vi
+        .spyOn(Math, "random")
+        .mockReturnValueOnce(0.5)
+        .mockReturnValue(0);
       let attempts = 0;
       const { worker, connector } = await harness({
         certifying: () => {
@@ -1152,7 +1173,10 @@ describe("client dock succession", () => {
   for (const count of [1, 2]) {
     it(`renews at once for ${count === 1 ? "one open" : "two opens"} after the certificate ends`, async () => {
       timers();
-      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      const random = vi
+        .spyOn(Math, "random")
+        .mockReturnValueOnce(0.5)
+        .mockReturnValue(0);
       let attempts = 0;
       let available = true;
       const { worker, connector } = await harness({
@@ -1205,7 +1229,10 @@ describe("client dock succession", () => {
   // renewal's failure; the first open after it sends one.
   it("keeps the issuer's pause for opens after the certificate ends", async () => {
     timers();
-    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    const random = vi
+      .spyOn(Math, "random")
+      .mockReturnValueOnce(0.5)
+      .mockReturnValue(0);
     const failure = new ApiError({
       status: 503,
       message: "",
@@ -1566,6 +1593,52 @@ describe("client dock succession", () => {
     }
   });
 
+  for (const events of [false, true]) {
+    for (const pause of [
+      "open-lane",
+      "open-computer",
+      "open-stream",
+    ] as const) {
+      it(`holds the dock during ${pause} with events ${String(events)}`, async () => {
+        timers();
+        const { connector, worker, creates } = await harness({ events });
+        const stop = events
+          ? connector.listen({ onChange: () => undefined })
+          : undefined;
+        try {
+          await connector.ready();
+          if (events)
+            await settle(() => connector.listening === "listening", 500);
+          await vi.advanceTimersByTimeAsync(half - 100);
+          worker.pause = pause;
+          const pending = connector.open(COMPUTER, {
+            mode: "shell",
+            ...TERMINAL,
+          });
+          await settle(() => worker.resume !== undefined, 500);
+          expect(worker.resume).toBeDefined();
+          await vi.advanceTimersByTimeAsync(100);
+          await settle(() => openings(worker).length === 2, 500);
+          expect(openings(worker)[1]?.predecessor).toBe(1);
+          expect(closed(worker)).not.toContain(1);
+          worker.resume?.();
+          const s = await pending;
+          expect(await first(s.output, 1)).toMatchObject([{ type: "opened" }]);
+          expect(creates).toHaveLength(1);
+          expect(paths(worker)).toEqual([1]);
+          s.close();
+          worker.endSessionStream(1, 0);
+          if (events) worker.endEvents();
+          await settle(() => closed(worker).includes(1), 500);
+          expect(closed(worker)).toContain(1);
+        } finally {
+          stop?.();
+          connector.close();
+        }
+      });
+    }
+  }
+
   it("uses the idle dock immediately and resumes upkeep in the background", async () => {
     timers();
     let attempts = 0;
@@ -1578,10 +1651,18 @@ describe("client dock succession", () => {
       await connector.ready();
       await vi.advanceTimersByTimeAsync(half + 60_000);
       expect(closed(worker)).toEqual([]);
-      const session = await connector.open(COMPUTER, {
+      worker.pause = "open-stream";
+      const pending = connector.open(COMPUTER, {
         mode: "shell",
         ...TERMINAL,
       });
+      await settle(() => worker.resume !== undefined, 500);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(attempts).toBe(1);
+      expect(openings(worker)).toHaveLength(1);
+      worker.resume?.();
+      const session = await pending;
+      await first(session.output, 1);
       expect(paths(worker)).toEqual([1]);
       expect(attempts).toBe(1);
       await vi.advanceTimersByTimeAsync(1);

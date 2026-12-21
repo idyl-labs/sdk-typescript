@@ -391,9 +391,11 @@ const vaultDecryptionShape: Shape<VaultDecryption> = object<VaultDecryption>({
 });
 
 const listVaultDecryptionsResponseShape: Shape<ListVaultDecryptionsResponse> =
-  object<ListVaultDecryptionsResponse>({
-    items: always(array(vaultDecryptionShape)),
-    totalCount: always(integer({ unsigned: false, bits: 64 })),
+  /* @__PURE__ */ object<ListVaultDecryptionsResponse>({
+    items: /* @__PURE__ */ always(/* @__PURE__ */ array(vaultDecryptionShape)),
+    totalCount: /* @__PURE__ */ always(
+      /* @__PURE__ */ integer({ unsigned: false, bits: 64 }),
+    ),
     snapshotCursor: omitEmpty(string()),
     continue: omitEmpty(string()),
   });

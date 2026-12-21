@@ -9,6 +9,8 @@
 # and llvm-ar when the default cc has none.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Rust records dependency source locations in panic messages.
+export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 cargo build --locked --release --target wasm32-unknown-unknown -p idyl-computer-connection
 rm -rf pkg
 wasm-bindgen --target web --out-dir pkg --out-name computer_connection \
