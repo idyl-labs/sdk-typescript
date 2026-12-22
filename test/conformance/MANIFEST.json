@@ -1,5 +1,5 @@
 {
-  "revision": "97293f51b806ce591bcbc0621e6a40d3c5f261dc",
+  "revision": "76767534e7d64f17765ac631dbc36654ee55f6f9",
   "files": {
     "api/testdata/golden/api-key.create.json": "e8eeced9e265cd2429fbe20d31ca55bd8b575c0dd8d9e9c97e15939d7762a2de",
     "api/testdata/golden/api-key.exchange.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",

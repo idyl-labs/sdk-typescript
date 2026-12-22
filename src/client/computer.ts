@@ -1,5 +1,6 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
+import { present } from "../resource/validation.js";
 import type {
   ComputerSleep,
   ComputerWake,
@@ -536,9 +537,7 @@ function settleOptions(
 ): WaitOptions {
   const wait: WaitOptions = {
     ...signalOf(options),
-    ...(options.timeoutMs === undefined
-      ? {}
-      : { timeoutMs: options.timeoutMs }),
+    ...present("timeoutMs", options.timeoutMs),
   };
   try {
     normalizeWaitOptions(wait);
@@ -683,9 +682,7 @@ export class Computer {
     const created = await service.createCommitById(
       record.id,
       {
-        ...(options.idempotencyKey === undefined
-          ? {}
-          : { idempotencyKey: options.idempotencyKey }),
+        ...present("idempotencyKey", options.idempotencyKey),
         client: clientOf(options.client),
       },
       signalOf(options),
@@ -760,9 +757,7 @@ export class Computer {
     const created = await service.createWakeById(
       record.id,
       {
-        ...(options.idempotencyKey === undefined
-          ? {}
-          : { idempotencyKey: options.idempotencyKey }),
+        ...present("idempotencyKey", options.idempotencyKey),
         client: clientOf(options.client),
         ...(options.rescue === true ? { rescue: true } : {}),
       },
@@ -823,9 +818,7 @@ export class Computer {
     const created = await service.createSleepById(
       record.id,
       {
-        ...(options.idempotencyKey === undefined
-          ? {}
-          : { idempotencyKey: options.idempotencyKey }),
+        ...present("idempotencyKey", options.idempotencyKey),
         client: clientOf(options.client),
         ...(options.discardUnsavedChanges === true
           ? { discardUnsavedChanges: true }
@@ -859,7 +852,7 @@ export class Computer {
     const version = optionalNumber(settled.version);
     return Object.freeze({
       state: settled.state,
-      ...(version === undefined ? {} : { version }),
+      ...present("version", version),
     });
   }
 
@@ -1221,9 +1214,7 @@ export class Computer {
       record.id,
       {
         from,
-        ...(options.idempotencyKey === undefined
-          ? {}
-          : { idempotencyKey: options.idempotencyKey }),
+        ...present("idempotencyKey", options.idempotencyKey),
         client: clientOf(options.client),
       },
       signalOf(options),
@@ -1246,7 +1237,7 @@ export class Computer {
     return Object.freeze({
       state: settled.state,
       version: published,
-      ...(settled.restart === undefined ? {} : { restart: settled.restart }),
+      ...present("restart", settled.restart),
     });
   }
 
@@ -1284,8 +1275,8 @@ export class Computer {
       {
         name: forkName,
         forkOf: { source: { computer: record.id }, entry },
-        ...(workspaceOnly === undefined ? {} : { workspaceOnly }),
-        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        ...present("workspaceOnly", workspaceOnly),
+        ...present("idempotencyKey", idempotencyKey),
       },
       signalOf(options),
     );
@@ -1432,8 +1423,8 @@ export function computerInfoOf(record: ComputerRecord): ComputerInfo {
       : { largestSize: executionSettings.largestSize }),
     idleTimeout: spec.idleTimeout ?? DEFAULT_IDLE_TIMEOUT,
     autoSave: spec.autoSave !== false,
-    ...optional("saveQuiet", spelled(spec.saveQuiet, formatDuration)),
-    ...optional(
+    ...present("saveQuiet", spelled(spec.saveQuiet, formatDuration)),
+    ...present(
       "saveMaxInterval",
       spelled(spec.saveMaxInterval, formatDuration),
     ),
@@ -1452,9 +1443,7 @@ export function computerInfoOf(record: ComputerRecord): ComputerInfo {
       ? {}
       : {
           forkOf: Object.freeze({
-            ...(forkOf.computer === undefined
-              ? {}
-              : { computerId: forkOf.computer }),
+            ...present("computerId", forkOf.computer),
             version: numberOf(forkOf.version),
           }),
         }),
@@ -1469,12 +1458,8 @@ export function computerInfoOf(record: ComputerRecord): ComputerInfo {
         }),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
-    ...(record.terminatingAt === undefined
-      ? {}
-      : { terminatingAt: record.terminatingAt }),
-    ...(record.lastUsedAt === undefined
-      ? {}
-      : { lastUsedAt: record.lastUsedAt }),
+    ...present("terminatingAt", record.terminatingAt),
+    ...present("lastUsedAt", record.lastUsedAt),
     ...(record.goingToSleep === true ? { goingToSleep: true } : {}),
     ...(record.awake === undefined ? {} : { awake: awakeOf(record.awake) }),
   });
@@ -1781,13 +1766,9 @@ export function computers(
       module: options.module,
       network: options.network,
       trustKeys: options.trustKeys,
-      ...(options.placements === undefined
-        ? {}
-        : { placements: options.placements }),
+      ...present("placements", options.placements),
       client: clientOf(options.client),
-      ...(options.trustFloor === undefined
-        ? {}
-        : { trustFloor: options.trustFloor }),
+      ...present("trustFloor", options.trustFloor),
       account: async () => (await context()).scope.accountId,
       api: computerEndpointApi(() => context()),
     });
@@ -1824,10 +1805,8 @@ export function computers(
       await serviceOf(state, options)
     ).list(
       {
-        ...(limit === undefined ? {} : { limit }),
-        ...(options.continue === undefined
-          ? {}
-          : { continue: options.continue }),
+        ...present("limit", limit),
+        ...present("continue", options.continue),
       },
       signalOf(options),
     );
@@ -1849,9 +1828,9 @@ export function computers(
         {
           name,
           ...(Object.keys(spec).length === 0 ? {} : { spec }),
-          ...(workspaceOnly === undefined ? {} : { workspaceOnly }),
-          ...(noDefaultSecrets === undefined ? {} : { noDefaultSecrets }),
-          ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+          ...present("workspaceOnly", workspaceOnly),
+          ...present("noDefaultSecrets", noDefaultSecrets),
+          ...present("idempotencyKey", idempotencyKey),
           client,
         },
         signalOf(options),
@@ -1882,7 +1861,7 @@ export function computers(
       return await defaults(options, {
         revision,
         secrets: secretAttachments(secrets),
-        ...(allowIdylApiKey === undefined ? {} : { allowIdylApiKey }),
+        ...present("allowIdylApiKey", allowIdylApiKey),
       });
     },
     async secretUsage(secretId: string, options: UsageOptions = {}) {
@@ -1945,9 +1924,7 @@ export function computers(
           Object.freeze({
             name: image.name,
             displayName: image.displayName,
-            ...(image.description === undefined
-              ? {}
-              : { description: image.description }),
+            ...present("description", image.description),
             os: Object.freeze({
               name: image.os.name,
               version: image.os.version,
@@ -2020,13 +1997,4 @@ function outcomeRefused(
     message: reason ?? `${operation} ended ${state}`,
     ...(coded && reason !== undefined ? { code: reason } : {}),
   });
-}
-
-function optional<K extends string>(
-  key: K,
-  value: string | undefined,
-): Readonly<Partial<Record<K, string>>> {
-  return (value === undefined ? {} : { [key]: value }) as Readonly<
-    Partial<Record<K, string>>
-  >;
 }

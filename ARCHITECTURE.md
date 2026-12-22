@@ -313,8 +313,8 @@ active, the connector renews its certificate around halfway to expiry.
 An idle connector keeps its connection until expiry. Renewal resumes
 after the next session opens.
 
-Open sessions stay on their original connection. A session already
-connecting can finish opening there while the certificate is valid.
+Open sessions stay on their original connection. An admitted session
+can finish opening there even if the certificate expires.
 New sessions use the replacement connection.
 
 If renewal fails, the connector retries in the background. Retries are
@@ -324,8 +324,8 @@ A session can keep running past certificate expiry while its connection
 and session lease remain live.
 
 After expiry a new session needs a fresh certificate. Callers share one
-attempt to connect. If admission fails, the caller receives the error
-before the connector requests a session.
+attempt to connect. After a failed admission, the connector waits for
+a successful admission before requesting another session.
 
 `open` sends the session's create and its
 stream at the same time, named by one request ID that is also the

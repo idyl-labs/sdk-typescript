@@ -61,3 +61,13 @@ export function isWellFormed(value: string): boolean {
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/** Include a field only when it has a value, preserving false and zero. */
+export function present<K extends string, T>(
+  key: K,
+  value: T | undefined,
+): Readonly<Partial<Record<K, T>>> {
+  return (value === undefined ? {} : { [key]: value }) as Readonly<
+    Partial<Record<K, T>>
+  >;
+}

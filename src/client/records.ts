@@ -17,6 +17,7 @@ import type {
   ComputerExecutionSettings,
   ComputerSecretAttachment,
 } from "../resource/computer-execution-settings.js";
+import { present } from "../resource/validation.js";
 import { formatCpu } from "../resource/cpu.js";
 import type { Integer } from "../resource/json.js";
 import { formatMemory } from "../resource/memory.js";
@@ -275,16 +276,6 @@ export function numberOf(value: Integer): number {
 /** An optional integer the platform served, as a number. */
 export function optionalNumber(value: Integer | undefined): number | undefined {
   return value === undefined ? undefined : numberOf(value);
-}
-
-/** Copies `value` into `target` under `key` when it is present. */
-function present<K extends string, V>(
-  key: K,
-  value: V | undefined,
-): Readonly<Partial<Record<K, V>>> {
-  return (value === undefined ? {} : { [key]: value }) as Readonly<
-    Partial<Record<K, V>>
-  >;
 }
 
 /**

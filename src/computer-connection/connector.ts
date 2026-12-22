@@ -536,9 +536,9 @@ const RENEW_EVERY_MS = 60_000;
 const REATTACH_PAUSE_MS = 100;
 const REATTACH_PAUSE_MAX_MS = 2_000;
 const REATTACH_ASKED_MAX_MS = 30_000;
-// Leave the issuer at least a minute after a failure. Draw from the
-// upper half of the bound and double it up to five minutes. A longer
-// pause requested by the issuer also applies after expiry.
+// A first admission has no usable certificate to fall back on. Start
+// with a shorter pause. Both bounds double and honour the issuer's floor.
+const FIRST_PAUSE_MS = 4_000;
 const RENEW_PAUSE_MS = 2 * RENEW_EVERY_MS;
 const RENEW_PAUSE_MAX_MS = 300_000;
 /**
@@ -578,6 +578,7 @@ interface Docked {
   readonly dock: number;
   readonly certificate: IssuedCertificate;
   streams: number;
+  /** Absent until attempted. True only after the successor's welcome. */
   protected?: boolean;
   idle?: boolean;
   readonly trust: SessionTrust;
@@ -925,6 +926,7 @@ class Connector implements ComputerConnector {
   // The renewal in flight, and the pause bound the next renewal starts from.
   #renewing: Promise<Docked> | undefined;
   #pause = RENEW_PAUSE_MS;
+  #cold = FIRST_PAUSE_MS;
   #prompted = false;
   // The earliest time the last failed renewal's answer allows another.
   #asked = 0;
@@ -1038,6 +1040,7 @@ class Connector implements ComputerConnector {
           if (this.#active()) {
             if (this.#prompted) throw failure;
             this.#prompted = true;
+            current.idle = false;
             this.#renewDock(current, this.#pause);
           }
         }
@@ -1068,11 +1071,10 @@ class Connector implements ComputerConnector {
         if (this.#ready !== ready) return;
         this.#ready = undefined;
         // A transient refusal also paces a connector without a first dock.
-        if (this.#failure || passing(error))
-          this.#failed(
-            error,
-            this.#failure ? RENEW_PAUSE_MAX_MS : RENEW_PAUSE_MS,
-          );
+        if (this.#failure || passing(error)) {
+          this.#failed(error, this.#cold);
+          this.#cold = Math.min(this.#cold * 2, RENEW_PAUSE_MAX_MS);
+        }
       });
     }
     return this.#ready;
@@ -1266,118 +1268,117 @@ class Connector implements ComputerConnector {
     validateCreateComputerSessionRequest(request);
     const closing = this.#closing.signal;
     const { ready } = await this.#admission();
-    // A desktop's stream opens only once its session is created, so a
-    // desktop that IDYL refuses never reaches the endpoint. It waits for the
-    // create as an open with no remembered placement does.
-    const remembered =
-      open.mode === "desktop"
-        ? undefined
-        : (this.#known.get(computer) ?? this.#recall(computer));
-    const created = this.#o.api.createSession(computer, request);
-    try {
-      // Every stream waits for admission. A remembered placement lets the
-      // stream open while the create is pending, but a refused create
-      // still ends the wait immediately.
-      const admitted: Promise<unknown> =
-        remembered === undefined
-          ? Promise.all([ready, created])
-          : new Promise<void>((resolve, reject) => {
-              void ready.then(resolve, reject);
-              void created.catch(reject);
-            });
-      await abortable(admitted, closing);
-      closing.throwIfAborted();
-    } catch (error) {
-      // No stream has opened. A grant that arrives after the failure is
-      // still ours to release.
-      void created
-        .then((s) => this.#o.api.cancelSession(computer, s.id))
-        .catch(() => undefined);
-      throw error;
-    }
-    // A pending answer bound to its Activation carries its endpoint as a
-    // ready one does; the endpoint holds the stream until the grant is
-    // installed, so either is connected to at once. Only a pending answer
-    // without its endpoint is read again, until the session is bound.
-    const placed = (session: ServedSession): ComputerSessionEndpoint => {
-      const endpoint = session.status.endpoint;
-      if (endpoint === undefined) {
-        const phase = session.status.phase;
-        if (isEndedPhase(phase)) {
-          throw new ComputerSessionEndedError({
-            session: session.id,
-            phase,
-            ...(session.status.reason === undefined
-              ? {}
-              : { reason: session.status.reason }),
-          });
-        }
-        throw new Error("the session was created without its endpoint");
-      }
-      this.#remember(computer, endpoint);
-      this.#track(computer, session.id);
-      return endpoint;
-    };
-    let pending: PendingOpen | undefined;
-    const answered = created.then((initial) => {
-      if (!unbound(initial)) return placed(initial);
-      const stop = new AbortController();
-      const signal = AbortSignal.any([closing, stop.signal]);
-      const read = this.#bound(computer, initial, signal);
-      if (
-        remembered !== undefined &&
-        (open.mode === "shell" || open.mode === "exec") &&
-        initial.computer === computer &&
-        initial.spec.idempotencyKey === requestID &&
-        initial.spec.endpoint?.mode === open.mode
-      ) {
-        pending = {
-          stop,
-          closing,
-          reopen: async () => {
-            const bound = await read;
-            const endpoint = bound.status.endpoint;
-            if (
-              bound.status.phase !== "ready" ||
-              bound.spec.endpoint?.mode !== open.mode ||
-              endpoint?.requestId !== requestID ||
-              endpoint.mode !== open.mode ||
-              endpoint.epoch !== connection.epoch ||
-              endpoint.placement.node !== connection.node
-            ) {
-              // The original refusal remains the answer while the
-              // connector is open; a closed connector reads this error.
-              throw new Error(
-                "the pending session is not ready on this connection",
-              );
-            }
-            await this.#replacePath(
-              connection,
-              requestID,
-              open,
-              session,
-              signal,
-            );
-          },
-        };
-      }
-      return read.then(placed);
-    });
-    answered.catch(() => undefined);
-    // A session event for this session makes the read that tells whether it
-    // failed at once, while its connection is made and its stream answered.
-    const failure = this.#endedOnEvent(computer, created);
-    const watched = Promise.race([answered, failure.ended]);
-    watched.catch(() => undefined);
-    // The client connects where it last saw the Computer; with no place
-    // known it waits for the create. The endpoint's certificate must name
-    // an Activation epoch at least the one known, so a command never
-    // reaches an earlier Activation.
-    const known = this.#known.get(computer) ?? remembered ?? (await answered);
-    let connection: Connection;
+    // Count this open before its create, even when placement is unknown.
     let held = this.#reserve();
-    let session: SessionStream;
     try {
+      // A desktop's stream opens only once its session is created, so a
+      // desktop that IDYL refuses never reaches the endpoint. It waits for the
+      // create as an open with no remembered placement does.
+      const remembered =
+        open.mode === "desktop"
+          ? undefined
+          : (this.#known.get(computer) ?? this.#recall(computer));
+      const created = this.#o.api.createSession(computer, request);
+      try {
+        // Every stream waits for admission. A remembered placement lets the
+        // stream open while the create is pending, but a refused create
+        // still ends the wait immediately.
+        const admitted: Promise<unknown> =
+          remembered === undefined
+            ? Promise.all([ready, created])
+            : new Promise<void>((resolve, reject) => {
+                void ready.then(resolve, reject);
+                void created.catch(reject);
+              });
+        await abortable(admitted, closing);
+        closing.throwIfAborted();
+      } catch (error) {
+        // No stream has opened. A grant that arrives after the failure is
+        // still ours to release.
+        void created
+          .then((s) => this.#o.api.cancelSession(computer, s.id))
+          .catch(() => undefined);
+        throw error;
+      }
+      // A pending answer bound to its Activation carries its endpoint as a
+      // ready one does; the endpoint holds the stream until the grant is
+      // installed, so either is connected to at once. Only a pending answer
+      // without its endpoint is read again, until the session is bound.
+      const placed = (session: ServedSession): ComputerSessionEndpoint => {
+        const endpoint = sessionEndpoint(session);
+        this.#remember(computer, endpoint);
+        this.#track(computer, session.id);
+        return endpoint;
+      };
+      let pending: PendingOpen | undefined;
+      const answered = created.then((initial) => {
+        if (!unbound(initial)) return placed(initial);
+        const stop = new AbortController();
+        const signal = AbortSignal.any([closing, stop.signal]);
+        const read = this.#bound(computer, initial, signal);
+        if (
+          remembered !== undefined &&
+          (open.mode === "shell" || open.mode === "exec") &&
+          initial.computer === computer &&
+          initial.spec.idempotencyKey === requestID &&
+          initial.spec.endpoint?.mode === open.mode
+        ) {
+          pending = {
+            stop,
+            closing,
+            reopen: async () => {
+              // Keep this connection's dock through the detached interval.
+              const state = this.#docks.get(connection.dock);
+              if (state) state.streams++;
+              try {
+                const bound = await read;
+                const endpoint = bound.status.endpoint;
+                if (
+                  bound.status.phase !== "ready" ||
+                  bound.spec.endpoint?.mode !== open.mode ||
+                  endpoint?.requestId !== requestID ||
+                  endpoint.mode !== open.mode ||
+                  endpoint.epoch !== connection.epoch ||
+                  endpoint.placement.node !== connection.node
+                ) {
+                  // The original refusal remains the answer while the
+                  // connector is open; a closed connector reads this error.
+                  throw new Error(
+                    "the pending session is not ready on this connection",
+                  );
+                }
+                await this.#replacePath(
+                  connection,
+                  requestID,
+                  open,
+                  session,
+                  signal,
+                );
+              } finally {
+                this.#released(state);
+              }
+            },
+          };
+        }
+        return read.then(placed);
+      });
+      answered.catch(() => undefined);
+      // A session event for this session makes the read that tells whether it
+      // failed at once, while its connection is made and its stream answered.
+      const failure = this.#endedOnEvent(computer, created);
+      const watched = Promise.race([answered, failure.ended]);
+      watched.catch(() => undefined);
+      // The client connects where it last saw the Computer; with no place
+      // known it waits for the create. The endpoint's certificate must name
+      // an Activation epoch at least the one known, so a command never
+      // reaches an earlier Activation.
+      const known = this.#known.get(computer) ?? remembered ?? (await answered);
+      let connection: Connection;
+      if (held !== this.#current) {
+        this.#released(held);
+        held = this.#reserve();
+      }
+      let session: SessionStream;
       let deadline = Date.now() + OPEN_WAIT_MS;
       try {
         try {
@@ -1389,6 +1390,7 @@ class Connector implements ComputerConnector {
             known,
             watched,
             deadline,
+            held,
             false,
             (endpoint) => !sameEndpoint(endpoint, known),
           );
@@ -1406,6 +1408,7 @@ class Connector implements ComputerConnector {
             endpoint,
             watched,
             deadline,
+            held,
             true,
           );
         }
@@ -1435,6 +1438,7 @@ class Connector implements ComputerConnector {
             this.#known.get(computer) ?? known,
             watched,
             deadline,
+            held,
             true,
           );
           session = await this.#stream(
@@ -1456,42 +1460,42 @@ class Connector implements ComputerConnector {
       if (open.waitUntilReady !== true) {
         session.answerBy(deadline, () => this.#late(computer, created));
       }
+      // Resume idle upkeep only once the endpoint has answered the open.
+      session.onSettled((opened) => {
+        failure.stop();
+        const state = this.#current;
+        if (opened && state?.idle) {
+          state.idle = false;
+          this.#schedule(state, 0);
+        }
+      });
+      failure.ended.catch((error: unknown) => {
+        session.fail(error);
+      });
+      created.then(
+        (served) => {
+          session.served(served.id, pending);
+        },
+        (error: unknown) => {
+          session.fail(error);
+        },
+      );
+      // The answer names where the session's grant is installed, which
+      // decides whether a stream not yet answered is sent again there. A
+      // stream sent before the answer is ended at once by a session that
+      // ended before it opened, as a refused create ends it.
+      answered.then(
+        (endpoint) => {
+          session.answered(endpoint);
+        },
+        (error: unknown) => {
+          session.unanswered(error);
+        },
+      );
+      return session;
     } finally {
       this.#released(held);
     }
-    // Resume idle upkeep only once the endpoint has answered the open.
-    session.onSettled((opened) => {
-      failure.stop();
-      const state = this.#current;
-      if (opened && state?.idle) {
-        state.idle = false;
-        this.#schedule(state, 0);
-      }
-    });
-    failure.ended.catch((error: unknown) => {
-      session.fail(error);
-    });
-    created.then(
-      (served) => {
-        session.served(served.id, pending);
-      },
-      (error: unknown) => {
-        session.fail(error);
-      },
-    );
-    // The answer names where the session's grant is installed, which
-    // decides whether a stream not yet answered is sent again there. A
-    // stream sent before the answer is ended at once by a session that
-    // ended before it opened, as a refused create ends it.
-    answered.then(
-      (endpoint) => {
-        session.answered(endpoint);
-      },
-      (error: unknown) => {
-        session.unanswered(error);
-      },
-    );
-    return session;
   }
 
   /**
@@ -1638,10 +1642,11 @@ class Connector implements ComputerConnector {
     at: ComputerSessionEndpoint,
     answered: Promise<ComputerSessionEndpoint>,
     deadline: number,
+    reserved?: Docked,
     fresh = false,
     moved?: (endpoint: ComputerSessionEndpoint) => boolean,
   ): Promise<Connection> {
-    const opened = this.#connection(computer, target, at, fresh);
+    const opened = this.#connection(computer, target, at, fresh, reserved);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<never>((_, reject) => {
       timer = setTimeout(
@@ -1943,6 +1948,7 @@ class Connector implements ComputerConnector {
     this.#renewing = undefined;
     this.#failure = undefined;
     this.#asked = 0;
+    this.#cold = FIRST_PAUSE_MS;
     this.#prompted = false;
     this.#connections.clear();
     for (const dock of this.#docks.keys()) this.#closeDock(dock);
@@ -2037,13 +2043,25 @@ class Connector implements ComputerConnector {
   // arrive before the lane, handshake or stream request answers.
   #reserve(): Docked | undefined {
     const state = this.#current;
-    if (state) state.streams++;
+    if (
+      state &&
+      state.streams++ === 0 &&
+      state.idle &&
+      state.protected === undefined
+    )
+      this.#schedule(
+        state,
+        state.certificate.notAfterMs - REATTACH_ASKED_MAX_MS,
+      );
     return state;
   }
 
+  // Only work that already passed admission can finish on a protected
+  // predecessor after expiry. New creates still go through #startup.
   #admitted(state: Docked): boolean {
     return (
-      this.#docks.has(state.dock) && Date.now() < state.certificate.notAfterMs
+      this.#docks.has(state.dock) &&
+      (state.protected === true || Date.now() < state.certificate.notAfterMs)
     );
   }
 
@@ -2071,14 +2089,20 @@ class Connector implements ComputerConnector {
       this.#retire(state);
       return;
     }
+    // Only a successful first frame resumes idle renewal. Bound the
+    // reservation even if a pending open never answers.
+    if (state.idle && now >= end) {
+      this.#schedule(state, until);
+      return;
+    }
     if (now >= last && now < end) {
       this.#failure ??= new DOMException(
         "client certificate renewal timed out",
         "TimeoutError",
       );
       this.#schedule(state, end, pause);
-      if (state.protected) return;
-      state.protected = true;
+      if (state.protected !== undefined) return;
+      state.protected = false;
       void this.#dock(
         Promise.resolve(state.trust),
         closing,
@@ -2138,13 +2162,16 @@ class Connector implements ComputerConnector {
       error instanceof Error
         ? error
         : new Error("client certificate renewal failed", { cause: error });
-    const wait = reattachPause(pause, error, Infinity);
-    this.#asked =
-      Date.now() +
-      wait +
-      (wait > RENEW_PAUSE_MAX_MS
-        ? Math.floor((Math.random() * RENEW_PAUSE_MAX_MS) / 2)
-        : 0);
+    let wait = reattachPause(pause, undefined);
+    const asked = error instanceof ApiError ? (error.retryAfterMs ?? 0) : 0;
+    if (asked > wait) {
+      wait = asked;
+      if (pause > 0 || asked > RENEW_PAUSE_MAX_MS)
+        wait += Math.floor(
+          (Math.random() * Math.min(asked, RENEW_PAUSE_MAX_MS)) / 2,
+        );
+    }
+    this.#asked = Date.now() + wait;
   }
 
   #retire(state: Docked): void {
@@ -2181,7 +2208,11 @@ class Connector implements ComputerConnector {
     previous?: Docked,
     held?: IssuedCertificate,
   ): Promise<Docked> {
-    if (backoff !== undefined) await backoff;
+    if (backoff !== undefined) {
+      // Trust can fail while the edge is still deferring admission.
+      void trust.catch(() => undefined);
+      await backoff;
+    }
     const [certificate, verified] = await Promise.all([
       held ??
         this.#start().then((request) => this.#o.api.certify(request, closing)),
@@ -2227,6 +2258,7 @@ class Connector implements ComputerConnector {
       // Only the predecessor is protected at their common deadline.
       // It stays open for new streams until then. The empty successor
       // has served its purpose as soon as its welcome arrives.
+      previous.protected = true;
       this.#closeDock(dock);
       return previous;
     }
@@ -2240,6 +2272,7 @@ class Connector implements ComputerConnector {
     };
     this.#docks.set(dock, state);
     this.#current = state;
+    this.#cold = RENEW_PAUSE_MAX_MS;
     this.#failure = undefined;
     this.#asked = 0;
     this.#prompted = false;
@@ -2398,14 +2431,19 @@ class Connector implements ComputerConnector {
     target: ConnectionTarget,
     at: ComputerSessionEndpoint,
     fresh = false,
+    reserved?: Docked,
   ): Promise<Connection> {
     const key = connectionKey(computer, target);
     const current = this.#connections.get(key);
     if (current !== undefined && !fresh) return current;
     const opened = (async () => {
       const closing = this.#closing.signal;
-      const owner = this.#startup();
-      const state = await owner.docked;
+      // A create admitted before expiry can finish on the live dock.
+      // A new create still needs current credentials at admission.
+      const state =
+        reserved && reserved === this.#current
+          ? reserved
+          : await this.#startup().docked;
       const {
         dock,
         trust,
@@ -2661,20 +2699,7 @@ class Connector implements ComputerConnector {
           const bound = unbound(first)
             ? await this.#bound(computer, first)
             : first;
-          const endpoint = bound.status.endpoint;
-          if (endpoint === undefined) {
-            const phase = bound.status.phase;
-            if (isEndedPhase(phase)) {
-              throw new ComputerSessionEndedError({
-                session: bound.id,
-                phase,
-                ...(bound.status.reason === undefined
-                  ? {}
-                  : { reason: bound.status.reason }),
-              });
-            }
-            throw new Error("the session was created without its endpoint");
-          }
+          const endpoint = sessionEndpoint(bound);
           this.#remember(computer, endpoint);
           return { requestID, endpoint };
         } catch (cause) {
@@ -3066,16 +3091,12 @@ function reattachFinal(error: unknown): boolean {
 /**
  * The pause before the next attempt, in milliseconds: drawn from the upper
  * half of `bound`, and raised to the pause the platform asked for with
- * `error`, at most `askedMax`.
+ * `error`, at most {@link REATTACH_ASKED_MAX_MS}.
  */
-function reattachPause(
-  bound: number,
-  error: unknown,
-  askedMax = REATTACH_ASKED_MAX_MS,
-): number {
+function reattachPause(bound: number, error: unknown): number {
   const drawn = bound / 2 + Math.random() * (bound / 2);
   const asked = error instanceof ApiError ? (error.retryAfterMs ?? 0) : 0;
-  return asked > drawn ? Math.min(asked, askedMax) : drawn;
+  return asked > drawn ? Math.min(asked, REATTACH_ASKED_MAX_MS) : drawn;
 }
 
 class CreateFailure extends Error {
@@ -3102,6 +3123,24 @@ function passing(error: unknown): boolean {
 /** Whether the Worker's event `m` is about the dock `dock`. */
 function onDock(m: WorkerToPage, dock: number): boolean {
   return "dock" in m && m.dock === dock;
+}
+
+function sessionEndpoint(session: ServedSession): ComputerSessionEndpoint {
+  const endpoint = session.status.endpoint;
+  if (endpoint === undefined) {
+    const phase = session.status.phase;
+    if (isEndedPhase(phase)) {
+      throw new ComputerSessionEndedError({
+        session: session.id,
+        phase,
+        ...(session.status.reason === undefined
+          ? {}
+          : { reason: session.status.reason }),
+      });
+    }
+    throw new Error("the session was created without its endpoint");
+  }
+  return endpoint;
 }
 
 function sameEndpoint(
@@ -4168,6 +4207,8 @@ class SessionStream implements ComputerSessionStream {
     this.#pending = undefined;
     this.#resend = undefined;
     this.#moving = pending.stop;
+    // Acquire the reservation before detaching the last stream.
+    const opening = pending.reopen();
     this.#path.detach();
     this.#release();
     this.#reader = new FrameReader(false);
@@ -4187,7 +4228,7 @@ class SessionStream implements ComputerSessionStream {
     this.#answerTimer = setTimeout(() => {
       this.fail(refusal);
     }, 20_000);
-    pending.reopen().catch((error: unknown) => {
+    opening.catch((error: unknown) => {
       if (!pending.stop.signal.aborted) this.fail(error);
     });
     return true;

@@ -249,6 +249,12 @@ class FakeWorker implements WorkerPort {
   readonly openedStreams: { dock: number; computer: number; stream: number }[] =
     [];
 
+  answerStream(index: number, answer: unknown): void {
+    const path = this.openedStreams[index];
+    if (!path) throw new Error("no such stream");
+    this.#emit({ type: "data", ...path, bytes: frame(answer) });
+  }
+
   endSessionStream(dock: number, index: number): void {
     const path = this.openedStreams.filter((s) => s.dock === dock)[index];
     if (path === undefined) throw new Error("no such stream");
@@ -926,7 +932,8 @@ describe("client dock succession", () => {
   });
 
   it.each([
-    [0, 90_000],
+    [0, 3_000],
+    [5_000, 6_250],
     [600_000, 675_000],
   ])(
     "paces the first certificate failure with a %i ms floor",
@@ -953,6 +960,101 @@ describe("client dock succession", () => {
       }
     },
   );
+
+  it("doubles the cold pause to its cap and shares each attempt", async () => {
+    timers();
+    const error = new ApiError({ status: 503, message: "" });
+    let attempts = 0;
+    let down = true;
+    const { connector, creates } = await harness({
+      certifying: () => {
+        attempts++;
+        if (down) throw error;
+      },
+    });
+    try {
+      for (const ms of [
+        3000, 6000, 12000, 24000, 48000, 96000, 192000, 225000, 225000,
+      ]) {
+        await expect(connector.ready()).rejects.toBe(error);
+        const before = attempts;
+        await vi.advanceTimersByTimeAsync(ms - 1);
+        await expect(
+          connector.open(COMPUTER, { mode: "shell", ...TERMINAL }),
+        ).rejects.toBe(error);
+        expect(attempts).toBe(before);
+        expect(creates).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      down = false;
+      await Promise.all(Array.from({ length: 32 }, () => connector.ready()));
+      expect(attempts).toBe(10);
+    } finally {
+      connector.close();
+    }
+  });
+
+  it("handles failed trust during an edge pause after a recorded failure", async () => {
+    timers();
+    const error = new ApiError({ status: 503, message: "" });
+    let attempts = 0;
+    const options = {
+      failTrustOnce: false,
+      certifying: () => {
+        if (++attempts === 2) throw error;
+      },
+    };
+    const { connector, worker, creates } = await harness(options);
+    try {
+      await connector.ready();
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(shell.output, 1);
+      await vi.advanceTimersByTimeAsync(half);
+      expect(attempts).toBe(2);
+      shell.close();
+      worker.endStream();
+      options.failTrustOnce = true;
+      worker.endDock(10_000);
+      const retry = connector.ready().catch((e: unknown) => e as Error);
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(attempts).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await retry).toEqual(new Error("unavailable"));
+      expect(creates).toHaveLength(1);
+    } finally {
+      connector.close();
+    }
+  });
+
+  it.each([
+    [0, 1_620_000],
+    [1, 1_980_000],
+  ])("draws the renewal boundary with random value %i", async (draw, ms) => {
+    timers();
+    vi.mocked(Math.random).mockReturnValue(draw);
+    let attempts = 0;
+    const { connector } = await harness({
+      certifying: () => {
+        attempts++;
+      },
+    });
+    try {
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(shell.output, 1);
+      await vi.advanceTimersByTimeAsync(ms - 1);
+      expect(attempts).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(attempts).toBe(2);
+    } finally {
+      connector.close();
+    }
+  });
 
   it("keeps an issuer pause longer than both expiry and the recovery window", async () => {
     timers();
@@ -1623,6 +1725,49 @@ describe("client dock succession", () => {
   });
 
   for (const events of [false, true]) {
+    it(`keeps an unplaced open through idle expiry with events ${String(events)}`, async () => {
+      timers();
+      let issued = 0;
+      const h = await harness({
+        events,
+        holdCreate: true,
+        certifying: () => {
+          issued++;
+        },
+      });
+      const { connector, worker, creates } = h;
+      const stop = events
+        ? connector.listen({ onChange: () => undefined })
+        : undefined;
+      try {
+        await connector.ready();
+        if (events)
+          await settle(() => connector.listening === "listening", 500);
+        await vi.advanceTimersByTimeAsync(2 * half - 10_000);
+        const opening = connector.open(COMPUTER, {
+          mode: "shell",
+          ...TERMINAL,
+        });
+        await settle(() => h.release !== undefined, 500);
+        expect(creates).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(10_001);
+        h.release?.();
+        const shell = await opening;
+        expect(await first(shell.output, 1)).toMatchObject([
+          { type: "opened" },
+        ]);
+        expect(paths(worker)).toEqual([1]);
+        expect(closed(worker)).not.toContain(1);
+        expect(openings(worker)).toHaveLength(2);
+        expect(issued).toBe(1);
+        expect(creates).toHaveLength(1);
+        shell.close();
+      } finally {
+        stop?.();
+        connector.close();
+      }
+    });
+
     for (const pause of [
       "open-lane",
       "open-computer",
@@ -1667,6 +1812,171 @@ describe("client dock succession", () => {
       });
     }
   }
+
+  it.each([45_000, 10_000])(
+    "protects an idle dock %i ms from expiry without waiting for the handshake",
+    async (remaining) => {
+      timers();
+      let issued = 0;
+      let reads = 0;
+      const { connector, worker, creates } = await harness({
+        known: { epoch: 12, sequence: 3 },
+        certifying: () => {
+          issued++;
+        },
+        trustFloor: {
+          accept: () => {
+            reads++;
+            return Promise.resolve();
+          },
+        },
+      });
+      try {
+        await connector.ready();
+        await vi.advanceTimersByTimeAsync(2 * half - remaining);
+        worker.pause = "dock";
+        worker.answerOpen = undefined;
+        const opening = connector.open(COMPUTER, {
+          mode: "shell",
+          ...TERMINAL,
+          waitUntilReady: true,
+        });
+        if (remaining > 30_000) {
+          await vi.advanceTimersByTimeAsync(0);
+          expect(openings(worker)).toHaveLength(1);
+        }
+        await vi.advanceTimersByTimeAsync(Math.max(0, remaining - 30_000));
+        expect(openings(worker)[1]).toMatchObject({
+          predecessor: 1,
+          chain: [Uint8Array.of(5)],
+          lease: Uint8Array.of(6),
+        });
+        await vi.advanceTimersByTimeAsync(1000);
+        const pipe = await connector.open(OTHER, {
+          mode: "exec",
+          command: ["cat"],
+        });
+        expect(paths(worker)).toEqual([1, 1]);
+        worker.resume?.();
+        // The second open started a second into the protective window.
+        await vi.advanceTimersByTimeAsync(
+          Math.min(remaining, 30_000) - 1000 + 1,
+        );
+        expect(openings(worker)).toHaveLength(2);
+        expect(closed(worker)).toEqual([2]);
+        expect(issued).toBe(1);
+        expect(reads).toBe(1);
+        worker.answerStream(0, { type: "opened", session: "s-1" });
+        const shell = await opening;
+        worker.deliver({ type: "opened", session: "s-1" });
+        pipe.write(enc.encode("alive"));
+        expect(await first(pipe.output, 2)).toEqual([
+          { type: "opened", session: "s-1" },
+          { type: "stdout", data: enc.encode("alive") },
+        ]);
+        expect(creates).toHaveLength(2);
+        shell.close();
+        pipe.close();
+      } finally {
+        connector.close();
+      }
+    },
+  );
+
+  it.each(["open-lane", "open-computer", "open-stream"] as const)(
+    "finishes %s through idle expiry",
+    async (pause) => {
+      timers();
+      const { connector, worker, creates } = await harness({
+        known: { epoch: 12, sequence: 3 },
+      });
+      try {
+        await connector.ready();
+        await vi.advanceTimersByTimeAsync(2 * half - 10_000);
+        worker.pause = pause;
+        const pending = connector.open(COMPUTER, {
+          mode: "shell",
+          ...TERMINAL,
+        });
+        await vi.advanceTimersByTimeAsync(10_001);
+        expect(closed(worker)).toEqual([2]);
+        expect(worker.resume).toBeDefined();
+        worker.resume?.();
+        const shell = await pending;
+        expect(await first(shell.output, 1)).toMatchObject([
+          { type: "opened" },
+        ]);
+        expect(paths(worker)).toEqual([1]);
+        expect(creates).toHaveLength(1);
+        shell.close();
+      } finally {
+        connector.close();
+      }
+    },
+  );
+
+  it("does not resume idle upkeep on an error first frame", async () => {
+    timers();
+    const { connector, worker } = await harness();
+    try {
+      await connector.ready();
+      await vi.advanceTimersByTimeAsync(half + 1);
+      worker.answerOpen = { type: "error", code: "busy", message: "busy" };
+      const shell = await connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      expect(await first(shell.output, 1)).toMatchObject([{ type: "error" }]);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(openings(worker)).toHaveLength(1);
+    } finally {
+      connector.close();
+    }
+  });
+
+  it("holds the replaced dock between a pending refusal and the same grant reopening", async () => {
+    timers();
+    let ready = false;
+    const h = await harness({
+      known: { epoch: 12, sequence: 3 },
+      holdCreate: true,
+      answer: unbound,
+      reads: [(s) => (ready ? s : unbound(s))],
+    });
+    const { connector, worker, creates } = h;
+    try {
+      await connector.ready();
+      await vi.advanceTimersByTimeAsync(half - 100);
+      worker.answers.push({
+        frame: { type: "error", code: "not_granted", message: "refused" },
+        afterMs: 1000,
+      });
+      const session = await connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      h.release?.();
+      await vi.advanceTimersByTimeAsync(100);
+      await settle(() => openings(worker).length === 2, 500);
+      expect(openings(worker)).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(950);
+      expect(closed(worker)).not.toContain(1);
+      ready = true;
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(await first(session.output, 1)).toMatchObject([
+        { type: "opened" },
+      ]);
+      expect(paths(worker)).toEqual([1, 1]);
+      expect(creates).toHaveLength(1);
+      for (const frames of worker.sent.values())
+        expect(frames[0]).toMatchObject({ requestID: session.requestId });
+      session.close();
+      worker.endSessionStream(1, 1);
+      expect(closed(worker)).toEqual([1]);
+    } finally {
+      connector.close();
+    }
+  });
 
   it("uses the idle dock immediately and resumes upkeep in the background", async () => {
     timers();
