@@ -29,6 +29,7 @@ import {
   UploadTransferFailedError,
 } from "../errors.js";
 import { delay } from "../internal/abort.js";
+import { present } from "../resource/validation.js";
 import type { ComputerHandleService } from "../services/computers.js";
 import type { UploadRequestOptions } from "../services/storage.js";
 import { operationPauses, pollUntil } from "../wait.js";
@@ -650,9 +651,7 @@ export function files(state: HandleState, computerId: string): Files {
         : {
             delivery: Object.freeze({
               state: delivery.state,
-              ...(delivery.reason === undefined
-                ? {}
-                : { reason: delivery.reason }),
+              ...present("reason", delivery.reason),
               replacedCount: numberOf(delivery.replacedCount),
               replaced: Object.freeze(
                 (delivery.replaced ?? []).map((p) =>
@@ -749,11 +748,9 @@ export function files(state: HandleState, computerId: string): Files {
       computerId,
       {
         path,
-        ...(version === undefined ? {} : { version }),
-        ...(limit === undefined ? {} : { limit }),
-        ...(options.continue === undefined
-          ? {}
-          : { continue: options.continue }),
+        ...present("version", version),
+        ...present("limit", limit),
+        ...present("continue", options.continue),
       },
       signalOf(options),
     );
@@ -787,7 +784,7 @@ export function files(state: HandleState, computerId: string): Files {
       (page) => listedPage(path, version, page),
       {
         ...signalOf(options),
-        ...(options.limit === undefined ? {} : { limit: options.limit }),
+        ...present("limit", options.limit),
       },
     )) {
       yield entry;
@@ -861,7 +858,7 @@ export function files(state: HandleState, computerId: string): Files {
         {
           path: directory,
           version,
-          ...(next === undefined ? {} : { continue: next }),
+          ...present("continue", next),
         },
         signalOf(options),
       );
@@ -1129,7 +1126,7 @@ function transferOf(
         Object.freeze({
           path,
           sent: Number(bytes),
-          ...(size === undefined ? {} : { size }),
+          ...present("size", size),
         }),
       );
     },
@@ -1182,14 +1179,12 @@ function listed(directory: string, entry: FileEntryRecord): Listed {
       type: entry.type,
       size: numberOf(entry.size),
       mode: entry.mode,
-      ...(entry.tag === undefined ? {} : { tag: entry.tag }),
-      ...(entry.target === undefined ? {} : { target: entry.target }),
+      ...present("tag", entry.tag),
+      ...present("target", entry.target),
       ...(entry.status === undefined || entry.status === ""
         ? {}
         : { status: entry.status }),
-      ...(entry.statusReason === undefined
-        ? {}
-        : { statusReason: entry.statusReason }),
+      ...present("statusReason", entry.statusReason),
     }),
     addressable,
   };
@@ -1216,13 +1211,9 @@ function folderStatus({
           ...(change.change === "changed" || change.size !== undefined
             ? { size: numberOf(change.size ?? 0) }
             : {}),
-          ...(change.modified === undefined
-            ? {}
-            : { modified: change.modified }),
+          ...present("modified", change.modified),
           status: change.status,
-          ...(change.statusReason === undefined
-            ? {}
-            : { statusReason: change.statusReason }),
+          ...present("statusReason", change.statusReason),
         }),
       ),
     ),
@@ -1297,7 +1288,7 @@ function unpublished(upload: Upload): ApiError {
             : undefined;
   return new ApiError({
     status: 409,
-    ...(code === undefined ? {} : { code }),
+    ...present("code", code),
     message: upload.reason ?? `upload ended ${upload.state}`,
   });
 }

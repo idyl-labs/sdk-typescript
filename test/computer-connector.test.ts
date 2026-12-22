@@ -932,14 +932,15 @@ describe("client dock succession", () => {
   });
 
   it.each([
-    [0, 3_000],
-    [5_000, 6_250],
-    [600_000, 675_000],
+    [0, 3_000, 503],
+    [5_000, 6_250, 503],
+    [600_000, 675_000, 503],
+    [10_000, 12_500, 409],
   ])(
     "paces the first certificate failure with a %i ms floor",
-    async (retryAfterMs, wait) => {
+    async (retryAfterMs, wait, status) => {
       timers();
-      const failure = new ApiError({ status: 503, message: "", retryAfterMs });
+      const failure = new ApiError({ status, message: "", retryAfterMs });
       let attempts = 0;
       const { connector, creates } = await harness({
         certifying: () => {

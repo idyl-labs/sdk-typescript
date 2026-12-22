@@ -1071,7 +1071,7 @@ class Connector implements ComputerConnector {
         if (this.#ready !== ready) return;
         this.#ready = undefined;
         // A transient refusal also paces a connector without a first dock.
-        if (this.#failure || passing(error)) {
+        if (this.#failure || passing(error) || retryAfter(error) > 0) {
           this.#failed(error, this.#cold);
           this.#cold = Math.min(this.#cold * 2, RENEW_PAUSE_MAX_MS);
         }
@@ -2163,7 +2163,7 @@ class Connector implements ComputerConnector {
         ? error
         : new Error("client certificate renewal failed", { cause: error });
     let wait = reattachPause(pause, undefined);
-    const asked = error instanceof ApiError ? (error.retryAfterMs ?? 0) : 0;
+    const asked = retryAfter(error);
     if (asked > wait) {
       wait = asked;
       if (pause > 0 || asked > RENEW_PAUSE_MAX_MS)
@@ -3088,6 +3088,10 @@ function reattachFinal(error: unknown): boolean {
   );
 }
 
+function retryAfter(error: unknown): number {
+  return error instanceof ApiError ? (error.retryAfterMs ?? 0) : 0;
+}
+
 /**
  * The pause before the next attempt, in milliseconds: drawn from the upper
  * half of `bound`, and raised to the pause the platform asked for with
@@ -3095,7 +3099,7 @@ function reattachFinal(error: unknown): boolean {
  */
 function reattachPause(bound: number, error: unknown): number {
   const drawn = bound / 2 + Math.random() * (bound / 2);
-  const asked = error instanceof ApiError ? (error.retryAfterMs ?? 0) : 0;
+  const asked = retryAfter(error);
   return asked > drawn ? Math.min(asked, REATTACH_ASKED_MAX_MS) : drawn;
 }
 

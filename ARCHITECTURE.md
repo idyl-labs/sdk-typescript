@@ -324,8 +324,9 @@ A session can keep running past certificate expiry while its connection
 and session lease remain live.
 
 After expiry a new session needs a fresh certificate. Callers share one
-attempt to connect. After a failed admission, the connector waits for
-a successful admission before requesting another session.
+attempt to connect. The first session request may overlap admission,
+but after a recorded failure the connector waits for admission to
+succeed before requesting another session.
 
 `open` sends the session's create and its
 stream at the same time, named by one request ID that is also the
