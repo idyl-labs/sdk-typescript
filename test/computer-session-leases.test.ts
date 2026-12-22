@@ -1,12 +1,12 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   COMPUTER_SESSION_LEASE_MS,
   ERROR_CODE_SESSION_FINAL,
 } from "../src/api/computer-session.js";
-import { isApiCode } from "../src/errors.js";
+import { ApiError, isApiCode } from "../src/errors.js";
 import { type JsonObject } from "../src/resource/json.js";
 import {
   FakeControlPlane,
@@ -157,7 +157,11 @@ describe("Computer connection renewals", () => {
     });
     const { context } = plane.client();
     const api = computerEndpointApi(() => Promise.resolve(context));
-    await api.renewSessions(COMPUTER_ID, [SESSION_ID, OTHER_ID]);
+    const over: string[] = [];
+    await api.renewSessions(COMPUTER_ID, [SESSION_ID, OTHER_ID], (id) => {
+      over.push(id);
+    });
+    expect(over).toEqual([]);
     expect(
       plane.requests
         .filter((request) => request.url.host === subnetHost)
@@ -170,10 +174,11 @@ describe("Computer connection renewals", () => {
   });
 
   // Contract: no session's failure keeps the others from being sent, and
-  // the call resolves to the sessions renewing again cannot keep: HTTP
-  // 404, HTTP 409 with SESSION_FINAL, and a session answered in a final
-  // phase. A network-class failure (HTTP 429, a server error) and any
-  // other conflict leave the session to be renewed again.
+  // the call names the sessions renewing again cannot keep: HTTP 404, HTTP
+  // 409 with SESSION_FINAL, and a session answered in a final phase. A
+  // network-class failure (HTTP 429, a server error) and any other conflict
+  // leave the session to be renewed again, and the call rejects with the
+  // first of them.
   it("reports the sessions renewing cannot keep", async () => {
     const id = (n: number): string =>
       `01954e20-7540-7ec4-93ec-14f783e6ab${String(30 + n)}`;
@@ -202,8 +207,15 @@ describe("Computer connection renewals", () => {
     });
     const { context } = plane.client();
     const api = computerEndpointApi(() => Promise.resolve(context));
-    const over = await api.renewSessions(COMPUTER_ID, ids);
-    expect([...over].sort()).toEqual([id(0), id(1), id(6)]);
+    const over: string[] = [];
+    await expect(
+      api.renewSessions(COMPUTER_ID, ids, (session) => {
+        over.push(session);
+      }),
+    ).rejects.toBeInstanceOf(ApiError);
+    await vi.waitFor(() => {
+      expect([...over].sort()).toEqual([id(0), id(1), id(6)]);
+    });
     expect(
       plane.requests
         .filter(
@@ -225,9 +237,12 @@ describe("Computer connection renewals", () => {
         request.url.host === subnetHost ? json(renewed()) : undefined,
     });
     const client = plane.client();
-    const over = await computerEndpointApi(() =>
+    const over: string[] = [];
+    await computerEndpointApi(() =>
       Promise.resolve(client.context),
-    ).renewSessions(COMPUTER_ID, ["s-1", SESSION_ID]);
+    ).renewSessions(COMPUTER_ID, ["s-1", SESSION_ID], (id) => {
+      over.push(id);
+    });
     expect(over).toEqual(["s-1"]);
     expect(
       plane.requests
@@ -243,9 +258,12 @@ describe("Computer connection renewals", () => {
       routes: () => json(renewed()),
     });
     const client = plane.client();
-    const over = await computerEndpointApi(() =>
+    const over: string[] = [];
+    await computerEndpointApi(() =>
       Promise.resolve(client.context),
-    ).renewSessions(COMPUTER_ID, ["s-1", "s-2"]);
+    ).renewSessions(COMPUTER_ID, ["s-1", "s-2"], (id) => {
+      over.push(id);
+    });
     expect(over).toEqual(["s-1", "s-2"]);
     expect(plane.requests).toEqual([]);
   });

@@ -82,11 +82,12 @@ export function computerEndpointApi(
         signal,
       );
     },
-    async renewSessions(computer, sessions) {
-      return await renewSessions(
+    async renewSessions(computer, sessions, over) {
+      await renewSessions(
         await context(),
         sessionsById(computer),
         sessions,
+        over,
       );
     },
     async createWatch() {

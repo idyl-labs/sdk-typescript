@@ -149,14 +149,15 @@ export interface ConnectorApi {
   ): Promise<ServedSession>;
   /**
    * Renews the named sessions of a Computer, each on its own renew route.
-   * Resolves to those that renewing again cannot keep: the platform does
-   * not know them or holds them as final. A session left out failed only
-   * for now, such as on a network failure or a server error.
+   * Calls `over` with each that renewing again cannot keep: the platform
+   * does not know it or holds it as final. Rejects when one failed only for
+   * now, such as on a network failure or a server error.
    */
   renewSessions(
     computer: string,
     sessions: readonly string[],
-  ): Promise<readonly string[]>;
+    over: (session: string) => void,
+  ): Promise<void>;
   /** Cancels one session of a Computer; cancelling an ended one is a no-op. */
   cancelSession(computer: string, session: string): Promise<void>;
   /** Creates the Computer watch of the connector's Namespace. */
@@ -202,8 +203,6 @@ export interface ComputerConnectorOptions {
   readonly client?: ComputerSessionClient;
   /** The edge's browser listener; derived from the Zone when absent. */
   readonly edgeUrl?: (zone: string) => string;
-  /** The renewal interval of open sessions, in milliseconds. */
-  readonly renewEveryMs?: number;
   /**
    * Where the highest accepted session trust version is kept per Network
    * and Zone; when absent, the page's IndexedDB floor, or its memory where
@@ -942,7 +941,7 @@ class Connector implements ComputerConnector {
     | undefined;
   // The edge's earliest time to dock again, from the last dock's end.
   #notBeforeMs = 0;
-  #renewer: ReturnType<typeof setInterval> | undefined;
+  #renewer: ReturnType<typeof setTimeout> | undefined;
   #upkeep: ReturnType<typeof setTimeout> | undefined;
   // Where new work goes. Its certificate is always current.
   #current: Docked | undefined;
@@ -1938,8 +1937,7 @@ class Connector implements ComputerConnector {
   /** Ends every connection, the event stream and the dock. */
   close(): void {
     this.#changes.stop();
-    clearInterval(this.#renewer);
-    this.#renewer = undefined;
+    clearTimeout(this.#renewer);
     this.#closing.abort();
     for (const stop of this.#reattaching.values()) stop();
     this.#closing = new AbortController();
@@ -2297,9 +2295,8 @@ class Connector implements ComputerConnector {
       this.#ended(m);
     };
     this.#listeners.add(ending);
-    this.#renewer ??= setInterval(() => {
-      this.#renew();
-    }, this.#o.renewEveryMs ?? RENEW_EVERY_MS);
+    // Sessions may have gone unrenewed while no dock could be reached.
+    if (previous === undefined) void this.#renew();
     const life = certificate.notAfterMs - received;
     this.#schedule(state, received + life * (0.45 + Math.random() / 10));
     return state;
@@ -2346,27 +2343,44 @@ class Connector implements ComputerConnector {
   }
 
   /**
-   * Renews every session the page holds. A session the platform does not
-   * know or holds as final is never renewed again; its stream is left to
-   * the endpoint, which ends it when its permit runs out, so output still
-   * on the way, such as a command's exit and save result, is not cut off. A
-   * session whose renewal failed for any other reason is renewed at the
-   * next interval. A session being reattached is renewed as any other, and
-   * its reattach is given up once the platform no longer holds it.
+   * Renews every session the page holds, and again each minute. A session
+   * the platform does not know or holds as final is never renewed again; its
+   * stream is left to the endpoint, which ends it when its permit runs out,
+   * so output still on the way, such as a command's exit and save result, is
+   * not cut off. After a renewal that failed for any other reason the next
+   * follows within seconds, after a pause whose bound starts at `pause` and
+   * doubles up to {@link NEEDED_PAUSE_MAX_MS}, so a permit outlasts a
+   * network that was away. A session being reattached is renewed as any
+   * other, and its reattach is given up once the platform no longer holds it.
    */
-  #renew(): void {
-    for (const [computer, sessions] of this.#sessions) {
-      if (sessions.size === 0) continue;
-      void this.#o.api.renewSessions(computer, [...sessions]).then(
-        (over) => {
-          for (const session of over) {
-            sessions.delete(session);
-            this.#reattaching.get(`${computer} ${session}`)?.();
-          }
-        },
-        () => undefined,
-      );
-    }
+  async #renew(pause = FIRST_PAUSE_MS): Promise<void> {
+    const closing = this.#closing.signal;
+    const again = (wait: number, next?: number): void => {
+      if (closing.aborted) return;
+      clearTimeout(this.#renewer);
+      this.#renewer = setTimeout(() => {
+        void this.#renew(next);
+      }, wait);
+    };
+    // A renewal that is never answered holds up no later one.
+    again(RENEW_EVERY_MS);
+    let wait = RENEW_EVERY_MS;
+    let next: number | undefined;
+    await Promise.all(
+      Array.from(this.#sessions, async ([computer, sessions]) => {
+        if (sessions.size === 0) return;
+        await this.#o.api.renewSessions(computer, [...sessions], (id) => {
+          sessions.delete(id);
+          this.#reattaching.get(`${computer} ${id}`)?.();
+        });
+      }),
+    ).catch((error: unknown) => {
+      wait = reattachPause(pause, error);
+      next = Math.min(2 * pause, NEEDED_PAUSE_MAX_MS);
+    });
+    // Set from an answer, not from the timer before it: a browser holds a
+    // hidden page's chain of timers back to one a minute.
+    again(wait, next);
   }
 
   /**

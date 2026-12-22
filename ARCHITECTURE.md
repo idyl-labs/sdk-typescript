@@ -443,8 +443,10 @@ and `SESSION_FINAL`, or in a final phase is never renewed again; its
 stream is left to the endpoint, which ends it when its permit runs out, so
 output still on the way, such as a command's exit and save result, is not cut
 off. Any other failed renewal, such as a network failure, HTTP 429 or a
-server error, is sent again at the next minute. A session left unrenewed
-ends about three minutes after its last renewal. A `files` session lists folders from a Computer that is awake and
+server error, is sent again within seconds, at pauses that double up to 32
+seconds or are as long as the platform asks, up to 30 seconds. The first
+dock after a lost one renews every session at once. A session left
+unrenewed ends about three minutes after its last renewal. A `files` session lists folders from a Computer that is awake and
 neither wakes it nor keeps it awake; a Computer that is not awake refuses
 it with a `ComputerNotAwakeError`.
 

@@ -797,8 +797,6 @@ async function harness(
     refuseCreateAt?: { readonly n: number; readonly error: Error };
     /** Holds only the nth create, counted from 1, until `release`. */
     holdCreateAt?: number;
-    /** How often the connector renews its sessions, in milliseconds. */
-    renewEveryMs?: number;
     renewals?: string[][];
     renew?: ConnectorApi["renewSessions"];
     /** Records each cancel as [computer, session]. */
@@ -886,9 +884,9 @@ async function harness(
         ? Promise.reject(read)
         : Promise.resolve(read);
     },
-    renewSessions: (computer, sessions) => {
+    renewSessions: (computer, sessions, over) => {
       options.renewals?.push([...sessions]);
-      return options.renew?.(computer, sessions) ?? Promise.resolve([]);
+      return options.renew?.(computer, sessions, over) ?? Promise.resolve();
     },
     cancelSession: (computer, session) => {
       options.cancels?.push([computer, session]);
@@ -919,9 +917,6 @@ async function harness(
     account: () => Promise.resolve("550000000001"),
     api,
     ...(options.client === undefined ? {} : { client: options.client }),
-    ...(options.renewEveryMs === undefined
-      ? {}
-      : { renewEveryMs: options.renewEveryMs }),
     edgeUrl: (zone) =>
       `wss://edge.${zone}.zone.example.test/hyperplane/fallback/1`,
     ...(known === undefined
@@ -4093,7 +4088,7 @@ describe("computer files sessions", () => {
   // while open and no longer once closed, including when it is closed
   // before its create answers.
   it("is renewed while open and not after it closes", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const renewals: string[][] = [];
     const open = await harness({ renewals });
     const files = await open.connector.openFiles(COMPUTER, {
@@ -4127,9 +4122,9 @@ describe("computer files sessions", () => {
   // Contract: a session whose renewal the platform answers with HTTP 404,
   // or with HTTP 409 and SESSION_FINAL, is never renewed again, and its
   // stream is left open for the endpoint to end; a session whose renewal
-  // failed with a server error is renewed at the next interval.
+  // failed with a server error is renewed again within seconds.
   it("stops renewing a session the platform no longer holds", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const [unknown, final, failing] = [
       "01954e20-7540-7ec4-93ec-14f783e6ab21",
       "01954e20-7540-7ec4-93ec-14f783e6ab22",
@@ -4153,9 +4148,6 @@ describe("computer files sessions", () => {
     });
     const { context } = plane.client();
     const endpoint = computerEndpointApi(() => Promise.resolve(context));
-    // The renewals the connector sent, held so the test waits for each
-    // round to settle before the next interval.
-    const sent: Promise<readonly string[]>[] = [];
     const renewals: string[][] = [];
     const ids = [unknown, final, failing];
     const h = await harness({
@@ -4165,11 +4157,8 @@ describe("computer files sessions", () => {
         id: (ids.shift() ?? "") as ServedSession["id"],
       }),
       renewals,
-      renew: (computer, held) => {
-        const renewed = endpoint.renewSessions(computer, held);
-        sent.push(renewed);
-        return renewed;
-      },
+      renew: (computer, held, over) =>
+        endpoint.renewSessions(computer, held, over),
     });
     for (let n = 0; n < 3; n++) {
       await h.connector.open(COMPUTER, {
@@ -4177,13 +4166,8 @@ describe("computer files sessions", () => {
         command: ["true"],
       });
     }
-    await Promise.resolve();
-    vi.advanceTimersByTime(60_000);
-    await Promise.allSettled(sent.splice(0));
-    vi.advanceTimersByTime(60_000);
-    await Promise.allSettled(sent.splice(0));
-    vi.advanceTimersByTime(60_000);
-    await Promise.allSettled(sent.splice(0));
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle(() => renewals.length === 3, 15_000, 100);
     expect(renewals.map((round) => [...round].sort())).toEqual([
       [unknown, final, failing],
       [failing],
@@ -4199,7 +4183,7 @@ describe("computer files sessions", () => {
   // it holds nothing until its attach deadline. Any other first error
   // leaves the session to the platform.
   it("cancels a session whose open the endpoint refused before it started", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const id = "01954e20-7540-7ec4-93ec-14f783e6ab20";
     const codes = [
       ["invalid_request", true],
@@ -4238,7 +4222,7 @@ describe("computer files sessions", () => {
   // with a fixed sentence, finishes the stream, and leaves the session
   // unrenewed; the opened of the stream's own mode is taken.
   it("refuses an opened that carries a host key on a stream that is not ssh", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const renewals: string[][] = [];
     const h = await harness({ renewals });
     h.worker.answerOpen = {
@@ -6576,13 +6560,16 @@ describe("a session whose stream is lost", () => {
   // answers that the platform no longer holds it, its reattach is given up,
   // its output ends as broken, and it is never renewed again.
   it("ends a session the platform no longer holds and stops renewing it", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const renewals: string[][] = [];
-    let over: string[] = [];
+    let gone = false;
     const h = await harness({
       holdCreateAt: 2,
       renewals,
-      renew: () => Promise.resolve(over),
+      renew: (_computer, held, over) => {
+        if (gone) held.forEach(over);
+        return Promise.resolve();
+      },
     });
     const session = await h.connector.open(COMPUTER, {
       mode: "shell",
@@ -6593,13 +6580,142 @@ describe("a session whose stream is lost", () => {
     await vi.waitFor(() => {
       expect(h.creates).toHaveLength(2);
     });
+    // The first answers the new dock, the second the minute after it.
     vi.advanceTimersByTime(60_000);
-    expect(renewals).toEqual([[SESSION]]);
-    over = [SESSION];
+    expect(renewals).toEqual([[SESSION], [SESSION]]);
+    gone = true;
     vi.advanceTimersByTime(60_000);
     expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
     vi.advanceTimersByTime(60_000);
-    expect(renewals).toEqual([[SESSION], [SESSION]]);
+    expect(renewals).toEqual([[SESSION], [SESSION], [SESSION]]);
+    h.connector.close();
+  });
+
+  /**
+   * A shell whose permit lasts three minutes from the last renewal the
+   * platform answered, as the platform's does. Time runs a second at a
+   * time; `away` says whether the network is.
+   */
+  async function permitted(
+    away: (second: number) => boolean,
+    options: { readonly failure?: Error; readonly dock?: boolean } = {},
+  ) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let second = 0;
+    let renewedAt = 0;
+    let lapsed = false;
+    const tries: number[] = [];
+    const h = await harness({
+      renew: (_computer, held, over) => {
+        tries.push(second);
+        if (away(second))
+          return Promise.reject(options.failure ?? new TypeError("no network"));
+        lapsed ||= second - renewedAt >= 180;
+        if (lapsed) held.forEach(over);
+        else renewedAt = second;
+        return Promise.resolve();
+      },
+    });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    return {
+      h,
+      tries,
+      renewedAt: () => renewedAt,
+      held: () => !lapsed && second - renewedAt < 180,
+      run: async (seconds: number) => {
+        for (let n = 0; n < seconds; n++) {
+          second++;
+          await vi.advanceTimersByTimeAsync(1_000);
+          lapsed ||= second - renewedAt >= 180;
+        }
+      },
+    };
+  }
+
+  // Contract: the platform ends a session three minutes after its last
+  // renewal. A network that was away for up to 85 seconds, whichever
+  // renewals it met, costs no session: a renewal that failed is tried again
+  // within seconds.
+  it.each([0, 20, 40, 55, 59])(
+    "keeps a shell whose network is away from second %i",
+    async (from) => {
+      for (const seconds of [61, 85]) {
+        const shell = await permitted(
+          (now) => now > from && now <= from + seconds,
+        );
+        await shell.run(400);
+        expect(shell.held(), String(seconds)).toBe(true);
+        shell.h.connector.close();
+      }
+    },
+    30_000,
+  );
+
+  // Contract: a network away for up to 110 seconds that took the dock with
+  // it costs no session either: the first dock after it renews at once,
+  // whatever pause a failed renewal left.
+  it("renews at once on the dock after a lost one", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.99);
+    const shell = await permitted((now) => now > 59 && now < 169);
+    await shell.run(169);
+    expect(shell.renewedAt()).toBe(0);
+    shell.h.worker.answerOpen = { type: "opened", session: SESSION };
+    shell.h.worker.endDock();
+    await settle(() => shell.renewedAt() > 0);
+    expect(shell.renewedAt()).toBe(169);
+    await shell.run(200);
+    expect(shell.held()).toBe(true);
+    shell.h.connector.close();
+  });
+
+  // Contract: while renewals fail the pause between them doubles from
+  // seconds to 32, so an outage costs the platform at most ten requests a
+  // session for as long as a session can outlast it.
+  it("spaces out renewals that keep failing", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.99);
+    const shell = await permitted(() => true);
+    await shell.run(179);
+    const gaps = shell.tries
+      .slice(1)
+      .map((at, n) => at - (shell.tries[n] ?? 0));
+    expect(shell.tries[0]).toBe(60);
+    expect(gaps).toEqual([4, 8, 16, 32, 32]);
+    shell.h.connector.close();
+    const sent = shell.tries.length;
+    await shell.run(120);
+    expect(shell.tries).toHaveLength(sent);
+  });
+
+  // Contract: a longer pause the platform asks for is kept.
+  it("waits as long as the platform asks after a refused renewal", async () => {
+    const shell = await permitted((now) => now === 60, {
+      failure: new ApiError({
+        status: 429,
+        message: "slow down",
+        retryAfterMs: 20_000,
+      }),
+    });
+    await shell.run(100);
+    expect(shell.tries).toEqual([60, 80]);
+    shell.h.connector.close();
+  });
+
+  // Contract: a renewal that is never answered holds up no later one, and a
+  // successor that replaces a working dock renews nothing.
+  it("renews each minute whatever the renewal before it does", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const renewals: string[][] = [];
+    const h = await harness({
+      renewals,
+      renew: () => new Promise<void>(() => undefined),
+    });
+    await h.connector.open(COMPUTER, { mode: "shell", ...TERMINAL });
+    await vi.advanceTimersByTimeAsync(180_500);
+    expect(renewals).toEqual([[SESSION], [SESSION], [SESSION]]);
     h.connector.close();
   });
 
@@ -6608,7 +6724,7 @@ describe("a session whose stream is lost", () => {
   // waits for: its output ends as broken and it is no longer renewed.
   it("gives a session up at the bound of its lease", async () => {
     vi.useFakeTimers({
-      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+      toFake: ["setTimeout", "clearTimeout"],
     });
     const renewals: string[][] = [];
     const h = await harness({ holdCreateAt: 2, renewals });
@@ -6633,7 +6749,7 @@ describe("a session whose stream is lost", () => {
   // Contract: a reattach the endpoint refuses for good ends the session's
   // output as broken and stops its renewals; nothing is created again.
   it("ends a session whose reattach the endpoint refuses", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const renewals: string[][] = [];
     const h = await harness({ renewals });
     const session = await h.connector.open(COMPUTER, {
@@ -6644,8 +6760,9 @@ describe("a session whose stream is lost", () => {
     h.worker.answers.push({ frame: { type: "error", code: "ended" } });
     h.worker.endDock();
     expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    // The new dock renewed it before the endpoint refused it.
     vi.advanceTimersByTime(60_000);
-    expect(renewals).toEqual([]);
+    expect(renewals).toEqual([[SESSION]]);
     expect(h.creates.map((c) => c.endpoint?.mode)).toEqual([
       "shell",
       "reattach",
@@ -6925,7 +7042,7 @@ describe("a lost session's reattach, case by case", () => {
   // Contract: a stream lost before its first frame, whose session the
   // caller never closes, leaves the renewals at once.
   it("stops renewing a session whose output ends broken", async () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const renewals: string[][] = [];
     const h = await harness({ renewals });
     h.worker.answerOpen = undefined;
