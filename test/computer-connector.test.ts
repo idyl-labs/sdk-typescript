@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { computerConnector } from "../src/computer-connection/connector.js";
 import type {
   ComputerConnector,
+  ComputerSessionStream,
   ConnectorApi,
   SessionOpen,
   SessionOutput,
@@ -42,6 +43,7 @@ import {
   ApiError,
   CommandSessionError,
   ComputerNotAwakeError,
+  TransportError,
 } from "../src/errors.js";
 import {
   ComputerEndpointUnavailableError,
@@ -69,10 +71,14 @@ const realSetTimeout = globalThis.setTimeout;
  * asynchronous work, such as a new dock's certificate and verified trust,
  * gets that time whatever the runner's speed.
  */
-async function settle(done: () => boolean, realMs = 15_000): Promise<void> {
+async function settle(
+  done: () => boolean,
+  realMs = 15_000,
+  stepMs = 10,
+): Promise<void> {
   const until = performance.now() + realMs;
   while (!done() && performance.now() < until) {
-    await vi.advanceTimersByTimeAsync(10);
+    await vi.advanceTimersByTimeAsync(stepMs);
     await new Promise<void>((resolve) => {
       realSetTimeout(resolve, 5);
     });
@@ -150,13 +156,33 @@ function frame(json: unknown): Uint8Array {
   return out;
 }
 
+/** What the edge holds of one dock. */
+interface EdgeDock {
+  readonly notAfterMs: number;
+  /** A successor was welcomed while both certificates were current. */
+  replaced: boolean;
+  sealed: boolean;
+  /** The Computer connections and service streams its lanes carry. */
+  readonly streams: Set<string>;
+  readonly expiry: ReturnType<typeof setTimeout>;
+}
+
 /**
  * A Worker that answers like the real one: it docks, opens lanes and
  * Computer connections, and runs an endpoint that answers `open` with
  * `opened` and echoes stdin as stdout. Every request is recorded.
+ *
+ * Behind it, the edge ends a dock when its certificate ends. A dock that
+ * was replaced in time and still carries a stream is sealed: its streams go
+ * on, every new lane and Computer connection is refused, and it closes with
+ * its last stream. Any other dock is closed. An endpoint refuses a client
+ * whose certificate has ended.
  */
 class FakeWorker implements WorkerPort {
   readonly requests: PageToWorker[] = [];
+  /** When each certificate ends, by its chain's first bytes. */
+  readonly certificates = new WeakMap<Uint8Array, number>();
+  readonly #edge = new Map<number, EdgeDock>();
   /**
    * What the next Computer connections reach, in order: an epoch, a
    * refusal, or silence, a connection that is never established; after
@@ -175,6 +201,15 @@ class FakeWorker implements WorkerPort {
   readonly streamsOn = new Map<number, number>();
   /** Whether the endpoint answers stdin with the same bytes as stdout. */
   echo = true;
+  /** How long an endpoint takes to answer a new connection, in milliseconds. */
+  bootMs = 0;
+  /** How many of the next docks fail to reach the edge. */
+  unreachable = 0;
+  /** How far the edge's clock runs ahead of the page's, in milliseconds. */
+  aheadMs = 0;
+  #edgeNow(): number {
+    return Date.now() + this.aheadMs;
+  }
   /**
    * Whether a write or finish on a stream the endpoint has ended is refused,
    * as the Worker refuses one on a stream it no longer holds; `refused`
@@ -260,9 +295,36 @@ class FakeWorker implements WorkerPort {
     if (path === undefined) throw new Error("no such stream");
     this.#emit({ type: "stream-ended", ...path, broken: false });
   }
-  loseDock(dock: number): void {
+  loseDock(dock: number, reason = "connection closed"): void {
+    this.#forget(dock);
+    this.#emit({ type: "dock-ended", dock, reason });
+  }
+
+  #forget(dock: number): void {
     this.#ended.add(dock);
-    this.#emit({ type: "dock-ended", dock, reason: "connection closed" });
+    clearTimeout(this.#edge.get(dock)?.expiry);
+    this.#edge.delete(dock);
+  }
+
+  #endOf(chain: readonly Uint8Array[]): number {
+    const leaf = chain[0];
+    return (leaf && this.certificates.get(leaf)) ?? Infinity;
+  }
+
+  /** Ends, as the edge does, every dock whose certificate has ended. */
+  expire(): void {
+    for (const [dock, held] of [...this.#edge]) {
+      if (held.sealed || this.#edgeNow() < held.notAfterMs) continue;
+      if (held.replaced && held.streams.size > 0) held.sealed = true;
+      else this.loseDock(dock, "dock authorization expired");
+    }
+  }
+
+  /** Ends a lane's stream on `dock`, and a sealed dock with its last one. */
+  #streamEnded(dock: number, stream: string): void {
+    const held = this.#edge.get(dock);
+    if (held?.streams.delete(stream) && held.sealed && held.streams.size === 0)
+      this.loseDock(dock, "dock authorization expired");
   }
 
   /** Sends `json` as one frame on the last stream opened. */
@@ -320,40 +382,68 @@ class FakeWorker implements WorkerPort {
   /** Requests the Worker refused because they named a dock that had ended. */
   deadDock = 0;
 
-  /**
-   * Ends the current dock, as a closed WebSocket does. With `asWorker`, it
-   * first ends each Computer connection and lane on it, in the order the
-   * Worker reports them, then the dock.
-   */
-  endDock(retryAfterMs?: number, asWorker = false): void {
-    this.#ended.add(this.#dock);
-    if (asWorker) {
-      for (const [computer, lane] of this.#computersOn) {
-        if (this.#endedLanes.has(lane)) continue;
-        this.#emit({
-          type: "computer-ended",
-          dock: this.#dock,
-          computer,
-          reason: "transport",
-        });
-      }
-      for (const lane of this.lanes) {
-        if (this.#endedLanes.has(lane)) continue;
-        this.#endedLanes.add(lane);
-        this.#emit({
-          type: "lane-ended",
-          dock: this.#dock,
-          lane,
-          reason: "closed",
-        });
-      }
-    }
+  /** Ends the dock the last Computer connection was opened on. */
+  endCurrent(retryAfterMs: number): void {
+    const dock = this.openedStreams.at(-1)?.dock ?? this.#dock;
+    this.#forget(dock);
     this.#emit({
       type: "dock-ended",
-      dock: this.#dock,
+      dock,
       reason: "connection closed",
-      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      retryAfterMs,
     });
+  }
+
+  /**
+   * Ends the current dock, as a closed WebSocket does. With `asWorker` it
+   * then ends each Computer connection and lane on it, in the order the
+   * Worker reports a dock the edge closed: the dock comes first.
+   */
+  endDock(retryAfterMs?: number, asWorker = false): void {
+    for (const message of this.#dockEnd(retryAfterMs, asWorker))
+      this.#emit(message);
+  }
+
+  /**
+   * Ends the current dock as the Worker tells a page of it: each message is
+   * a task of its own, and promises settle between two of them.
+   */
+  async endDockByTasks(): Promise<void> {
+    for (const message of this.#dockEnd(undefined, true)) {
+      this.#emit(message);
+      await new Promise<void>((resolve) => {
+        realSetTimeout(resolve, 0);
+      });
+    }
+  }
+
+  #dockEnd(retryAfterMs: number | undefined, asWorker: boolean) {
+    const dock = this.#dock;
+    this.#forget(dock);
+    const messages: WorkerToPage[] = [
+      {
+        type: "dock-ended",
+        dock,
+        reason: "connection closed",
+        ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      },
+    ];
+    if (!asWorker) return messages;
+    for (const [computer, lane] of this.#computersOn) {
+      if (this.#endedLanes.has(lane)) continue;
+      messages.push({
+        type: "computer-ended",
+        dock,
+        computer,
+        reason: "transport",
+      });
+    }
+    for (const lane of this.lanes) {
+      if (this.#endedLanes.has(lane)) continue;
+      this.#endedLanes.add(lane);
+      messages.push({ type: "lane-ended", dock, lane, reason: "closed" });
+    }
+    return messages;
   }
 
   addEventListener(
@@ -368,6 +458,8 @@ class FakeWorker implements WorkerPort {
 
   postMessage(message: PageToWorker): void {
     this.requests.push(message);
+    if (message.type === "close-dock")
+      clearTimeout(this.#edge.get(message.dock)?.expiry);
     if (this.pause === message.type) {
       this.resume = () => {
         this.#answer(message);
@@ -381,12 +473,17 @@ class FakeWorker implements WorkerPort {
 
   #emit(message: WorkerToPage): void {
     this.#listener?.({ data: message } as MessageEvent<WorkerToPage>);
+    if (message.type === "computer-ended")
+      this.#streamEnded(message.dock, `computer ${String(message.computer)}`);
+    if (message.type === "service-ended")
+      this.#streamEnded(message.dock, "service");
   }
 
   #answer(m: PageToWorker): void {
     const reply = (value?: unknown): void => {
       this.#emit({ type: "reply", ref: m.ref, value });
     };
+    this.expire();
     if ("dock" in m && this.#ended.has(m.dock)) {
       this.deadDock++;
       this.#emit({ type: "reply", ref: m.ref, error: "no such dock" });
@@ -404,6 +501,32 @@ class FakeWorker implements WorkerPort {
       case "dock": {
         const dock = ++this.#dock;
         reply(dock);
+        const notAfterMs = this.#endOf(m.chain);
+        if (this.unreachable > 0) {
+          this.unreachable--;
+          this.loseDock(dock);
+          return;
+        }
+        if (notAfterMs <= this.#edgeNow()) {
+          this.loseDock(dock, "dock authorization expired");
+          return;
+        }
+        const previous = this.#edge.get(m.predecessor ?? 0);
+        if (previous && this.#edgeNow() < previous.notAfterMs)
+          previous.replaced = true;
+        this.#edge.set(dock, {
+          notAfterMs,
+          replaced: false,
+          sealed: false,
+          streams: new Set(),
+          // Node.js keeps a timer this long only when it fits 31 bits.
+          expiry: setTimeout(
+            () => {
+              this.expire();
+            },
+            Math.min(notAfterMs - Date.now(), 2 ** 31 - 1),
+          ),
+        });
         this.#emit({
           type: "docked",
           dock,
@@ -417,7 +540,16 @@ class FakeWorker implements WorkerPort {
         return;
       case "open-service":
         this.#eventDock = m.dock;
+        this.#edge.get(m.dock)?.streams.add("service");
         reply(1);
+        return;
+      case "close-service":
+        reply();
+        this.#streamEnded(m.dock, "service");
+        return;
+      case "close-computer":
+        reply();
+        this.#streamEnded(m.dock, `computer ${String(m.computer)}`);
         return;
       case "service-write":
         reply();
@@ -428,7 +560,11 @@ class FakeWorker implements WorkerPort {
         const lane = this.#handle++;
         this.lanes.push(lane);
         reply(lane);
-        this.#emit({ type: "lane-ready", dock: m.dock, lane });
+        this.#emit(
+          this.#edge.get(m.dock)?.sealed === true
+            ? { type: "lane-ended", dock: m.dock, lane, reason: "refused" }
+            : { type: "lane-ready", dock: m.dock, lane },
+        );
         return;
       }
       case "open-computer": {
@@ -452,6 +588,18 @@ class FakeWorker implements WorkerPort {
           reset();
           return;
         }
+        const held = this.#edge.get(m.dock);
+        if (held?.sealed === true) {
+          this.#emit({
+            type: "computer-ended",
+            dock: m.dock,
+            computer,
+            reason: "transport",
+            reset: 0x20,
+          });
+          return;
+        }
+        held?.streams.add(`computer ${String(computer)}`);
         const next = this.next.shift() ?? { epoch: 12 };
         if ("holdReset" in next) {
           next.holdReset(reset);
@@ -468,12 +616,27 @@ class FakeWorker implements WorkerPort {
           return;
         }
         if ("epoch" in next) {
-          this.#emit({
-            type: "computer-established",
-            dock: m.dock,
-            computer,
-            epoch: String(next.epoch),
-          });
+          const { epoch } = next;
+          const answer = (): void => {
+            if (this.#ended.has(m.dock)) return;
+            this.#emit(
+              this.#endOf(m.chain) <= Date.now()
+                ? {
+                    type: "computer-ended",
+                    dock: m.dock,
+                    computer,
+                    reason: "certificate expired",
+                  }
+                : {
+                    type: "computer-established",
+                    dock: m.dock,
+                    computer,
+                    epoch: String(epoch),
+                  },
+            );
+          };
+          if (this.bootMs === 0) answer();
+          else setTimeout(answer, this.bootMs);
         } else {
           this.#emit({
             type: "computer-ended",
@@ -673,10 +836,13 @@ async function harness(
       await options.certificateGate;
       options.certifying?.();
       expect(request).toEqual(Uint8Array.of(9, 9));
+      const leaf = Uint8Array.of(5);
+      const notAfterMs = Date.now() + 3_600_000;
+      worker.certificates.set(leaf, notAfterMs);
       return {
-        chain: [Uint8Array.of(5)],
+        chain: [leaf],
         admissionLease: Uint8Array.of(6),
-        notAfterMs: Date.now() + 3_600_000,
+        notAfterMs,
       };
     },
     sessionTrust: () => {
@@ -962,7 +1128,11 @@ describe("client dock succession", () => {
     },
   );
 
-  it("doubles the cold pause to its cap and shares each attempt", async () => {
+  // Contract: with no certificate in use, the pause between requests starts
+  // in seconds and doubles, and an open never waits out more than half a
+  // minute of it. Opens inside the pause send nothing, and opens after it
+  // share one request.
+  it("doubles the first pause and shares each attempt", async () => {
     timers();
     const error = new ApiError({ status: 503, message: "" });
     let attempts = 0;
@@ -975,7 +1145,7 @@ describe("client dock succession", () => {
     });
     try {
       for (const ms of [
-        3000, 6000, 12000, 24000, 48000, 96000, 192000, 225000, 225000,
+        3000, 6000, 12000, 24000, 24000, 24000, 24000, 24000, 24000,
       ]) {
         await expect(connector.ready()).rejects.toBe(error);
         const before = attempts;
@@ -1002,7 +1172,7 @@ describe("client dock succession", () => {
     const options = {
       failTrustOnce: false,
       certifying: () => {
-        if (++attempts === 2) throw error;
+        if (++attempts > 1) throw error;
       },
     };
     const { connector, worker, creates } = await harness(options);
@@ -1013,15 +1183,18 @@ describe("client dock succession", () => {
         ...TERMINAL,
       });
       await first(shell.output, 1);
-      await vi.advanceTimersByTimeAsync(half);
-      expect(attempts).toBe(2);
+      await vi.advanceTimersByTimeAsync(2 * half - 10_000);
+      const failed = attempts;
+      expect(failed).toBeGreaterThan(1);
       shell.close();
       worker.endStream();
+      worker.endCurrent(20_000);
+      // The certificate ends while the edge still defers the next dock.
+      await vi.advanceTimersByTimeAsync(10_000);
       options.failTrustOnce = true;
-      worker.endDock(10_000);
       const retry = connector.ready().catch((e: unknown) => e as Error);
       await vi.advanceTimersByTimeAsync(9_999);
-      expect(attempts).toBe(2);
+      expect(attempts).toBe(failed);
       await vi.advanceTimersByTimeAsync(1);
       expect(await retry).toEqual(new Error("unavailable"));
       expect(creates).toHaveLength(1);
@@ -1169,7 +1342,7 @@ describe("client dock succession", () => {
     }
   });
 
-  it("allows only one early renewal across successive bursts of expired opens", async () => {
+  it("sends one request a pause across successive bursts of expired opens", async () => {
     timers();
     const random = vi
       .spyOn(Math, "random")
@@ -1190,14 +1363,21 @@ describe("client dock succession", () => {
       await first(shell.output, 1);
       await vi.advanceTimersByTimeAsync(2 * half + 1_000);
       const before = attempts;
-      for (let i = 0; i < 3; i++) {
-        const burst = Array.from({ length: 64 }, () =>
-          expect(
-            connector.open(OTHER, { mode: "exec", command: ["true"] }),
-          ).rejects.toBe(failure),
-        );
-        await Promise.all(burst);
-      }
+      const bursts = async () => {
+        for (let i = 0; i < 3; i++) {
+          const burst = Array.from({ length: 64 }, () =>
+            expect(
+              connector.open(OTHER, { mode: "exec", command: ["true"] }),
+            ).rejects.toBe(failure),
+          );
+          await Promise.all(burst);
+        }
+      };
+      await bursts();
+      expect(attempts).toBe(before);
+      // The first pause after the end is two seconds here, the next four.
+      await vi.advanceTimersByTimeAsync(1_001);
+      await bursts();
       expect(attempts).toBe(before + 1);
       expect(creates).toHaveLength(1);
       shell.close();
@@ -1299,41 +1479,22 @@ describe("client dock succession", () => {
     });
   }
 
-  // Contract: once the certificate has ended after failed renewals, an open
-  // starts one renewal at once instead of waiting for the paced attempt,
-  // and opens started together share that one certificate request.
+  // Contract: a machine that slept past its certificate's end finds it
+  // ended, although no timer has run. Opens started together ask for one
+  // certificate at once and share its dock.
   for (const count of [1, 2]) {
-    it(`renews at once for ${count === 1 ? "one open" : "two opens"} after the certificate ends`, async () => {
+    it(`asks once and at once for ${count === 1 ? "one open" : "two opens"} after a long sleep`, async () => {
       timers();
-      const random = vi
-        .spyOn(Math, "random")
-        .mockReturnValueOnce(0.5)
-        .mockReturnValue(0);
       let attempts = 0;
-      let available = true;
       const { worker, connector } = await harness({
         certifying: () => {
           attempts++;
-          if (!available) throw new Error("unavailable");
         },
       });
       try {
-        const shell = await connector.open(COMPUTER, {
-          mode: "shell",
-          ...TERMINAL,
-        });
-        await first(shell.output, 1);
-        available = false;
-        // The pause reached before the end carries past it: the paced
-        // attempt after the one at the end waits 150 s.
-        await vi.advanceTimersByTimeAsync(2 * half);
-        await settle(() => openings(worker).length === 2, 500);
-        const ended = attempts;
-        await vi.advanceTimersByTimeAsync(13_000);
-        expect(attempts).toBe(ended);
-        available = true;
-        await vi.advanceTimersByTimeAsync(1_000);
-        const before = attempts;
+        await connector.ready();
+        await vi.advanceTimersByTimeAsync(600_000);
+        vi.setSystemTime(Date.now() + 4 * 3_600_000);
         const at = Date.now();
         const opened = await Promise.all(
           Array.from({ length: count }, () =>
@@ -1341,14 +1502,11 @@ describe("client dock succession", () => {
           ),
         );
         expect(Date.now()).toBe(at);
-        expect(attempts).toBe(before + 1);
-        expect(openings(worker)).toHaveLength(3);
-        expect(openings(worker)[2]?.predecessor).toBe(1);
-        expect(paths(worker).slice(-count)).toEqual(Array(count).fill(3));
+        expect(attempts).toBe(2);
+        expect(openings(worker)).toHaveLength(2);
+        expect(paths(worker)).toEqual(Array(count).fill(2));
         for (const s of opened) s.close();
-        shell.close();
       } finally {
-        random.mockRestore();
         connector.close();
         await vi.advanceTimersByTimeAsync(0);
         expect(vi.getTimerCount()).toBe(0);
@@ -1435,6 +1593,8 @@ describe("client dock succession", () => {
       shell.close();
       worker.endSessionStream(1, 0);
       available = true;
+      // The last request failed at the end. The first pause is seconds.
+      await vi.advanceTimersByTimeAsync(3_000);
       const next = await connector.open(OTHER, {
         mode: "exec",
         command: ["true"],
@@ -1493,7 +1653,8 @@ describe("client dock succession", () => {
       ).rejects.toBe(failure);
       expect(creates).toHaveLength(2);
       available = true;
-      await vi.advanceTimersByTimeAsync(180_000);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await settle(() => openings(worker).length === 3, 500);
       const next = await connector.open(COMPUTER, {
         mode: "shell",
         ...TERMINAL,
@@ -1709,7 +1870,9 @@ describe("client dock succession", () => {
       options.certificateGate = new Promise<void>(() => undefined);
       await vi.advanceTimersByTimeAsync(2 * half - 1);
       await settle(() => openings(worker).length === 2, 500);
-      await vi.advanceTimersByTimeAsync(180_001);
+      // Each background request is given up after thirty seconds, and the
+      // last one starts within the session's lease of the end.
+      await vi.advanceTimersByTimeAsync(220_000);
       options.certificateGate = Promise.resolve();
       const next = await connector.open(COMPUTER, {
         mode: "exec",
@@ -1726,7 +1889,7 @@ describe("client dock succession", () => {
   });
 
   for (const events of [false, true]) {
-    it(`keeps an unplaced open through idle expiry with events ${String(events)}`, async () => {
+    it(`moves an unplaced open to a current dock at idle expiry with events ${String(events)}`, async () => {
       timers();
       let issued = 0;
       const h = await harness({
@@ -1752,15 +1915,15 @@ describe("client dock succession", () => {
         await settle(() => h.release !== undefined, 500);
         expect(creates).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(10_001);
+        // The edge takes no new connection on the first dock any more.
         h.release?.();
         const shell = await opening;
         expect(await first(shell.output, 1)).toMatchObject([
           { type: "opened" },
         ]);
-        expect(paths(worker)).toEqual([1]);
-        expect(closed(worker)).not.toContain(1);
-        expect(openings(worker)).toHaveLength(2);
-        expect(issued).toBe(1);
+        expect(paths(worker)).toEqual([3]);
+        expect(openings(worker)).toHaveLength(3);
+        expect(issued).toBe(2);
         expect(creates).toHaveLength(1);
         shell.close();
       } finally {
@@ -1902,13 +2065,19 @@ describe("client dock succession", () => {
         await vi.advanceTimersByTimeAsync(10_001);
         expect(closed(worker)).toEqual([2]);
         expect(worker.resume).toBeDefined();
+        delete worker.pause;
         worker.resume?.();
         const shell = await pending;
         expect(await first(shell.output, 1)).toMatchObject([
           { type: "opened" },
         ]);
-        expect(paths(worker)).toEqual([1]);
+        // Only a stream inside a connection already made stays.
+        expect(paths(worker)).toEqual([pause === "open-stream" ? 1 : 3]);
         expect(creates).toHaveLength(1);
+        for (const frames of worker.sent.values())
+          expect(frames[0]).toMatchObject({
+            requestID: creates[0]?.idempotencyKey,
+          });
         shell.close();
       } finally {
         connector.close();
@@ -2025,8 +2194,8 @@ describe("client dock succession", () => {
       await vi.advanceTimersByTimeAsync(2 * half - 1);
       expect(closed(worker)).toEqual([]);
       await vi.advanceTimersByTimeAsync(half + 1);
-      expect(closed(worker)).toEqual([1]);
       expect(openings(worker)).toHaveLength(1);
+      expect(vi.getTimerCount()).toBe(0);
       const s = await connector.open(COMPUTER, {
         mode: "exec",
         command: ["true"],
@@ -2037,6 +2206,553 @@ describe("client dock succession", () => {
       connector.close();
       await vi.advanceTimersByTimeAsync(0);
       expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+});
+
+/**
+ * What a customer's work meets when the client certificate, the dock, the
+ * issuer and the machine are each in one state:
+ *
+ * - certificate: none yet, held, in its last 30 seconds, ended
+ * - dock: live, lost
+ * - issuer: answers, fails once, down for ten minutes
+ * - machine: awake, or slept past the certificate's end
+ *
+ * These rows cannot occur. None yet with a live dock: a dock is made with a
+ * certificate. None yet on a machine that slept past the end: there is no
+ * end. Held, or in its last 30 seconds, on a machine that slept past the
+ * end: that certificate has ended, and its rows are the ended ones.
+ *
+ * In every other row a wake, a terminal, a command and a reattachment
+ * succeed at once, or are refused at once with the issuer's own failure and
+ * succeed within half a minute of its next answer. A wake that starts in the
+ * last seconds is still waiting for its Computer when the certificate ends,
+ * so it needs the issuer. One row loses an open terminal: no certificate, no
+ * dock and no issuer for longer than a reattachment lasts.
+ */
+describe("client dock states", () => {
+  const HOUR = 3_600_000;
+  const TEN_MINUTES = 600_000;
+  /** The longest an open is still refused after the issuer's return. */
+  const RECOVERS_MS = 32_000;
+  const SESSION = "01954e20-7540-7ec4-93ec-14f783e6ab20";
+  const UNAVAILABLE = new TransportError(
+    "network_error",
+    "the issuer cannot be reached",
+  );
+
+  interface Row {
+    readonly cert: "none" | "held" | "last" | "ended";
+    readonly dock: "live" | "lost";
+    readonly issuer: "answers" | "once" | "down";
+    readonly machine: "awake" | "slept";
+  }
+  const rows: Row[] = [];
+  for (const issuer of ["answers", "once", "down"] as const) {
+    rows.push({ cert: "none", dock: "lost", issuer, machine: "awake" });
+    for (const dock of ["live", "lost"] as const) {
+      rows.push(
+        { cert: "held", dock, issuer, machine: "awake" },
+        { cert: "last", dock, issuer, machine: "awake" },
+        { cert: "ended", dock, issuer, machine: "awake" },
+        { cert: "ended", dock, issuer, machine: "slept" },
+      );
+    }
+  }
+  /** Whether new work needs an answer the issuer does not give. */
+  const refuses = ({ cert, issuer }: Row): boolean =>
+    issuer !== "answers" && (cert === "none" || cert === "ended");
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  interface Scene {
+    readonly h: Harness;
+    readonly issuer: { down: boolean; asked: number };
+    readonly terminal: ComputerSessionStream | undefined;
+  }
+
+  /** Brings a new connector into `row`'s state, with a terminal open. */
+  async function enter(row: Row): Promise<Scene> {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
+    });
+    const issuer = { down: false, asked: 0 };
+    const h = await harness({
+      certifying: () => {
+        issuer.asked++;
+        if (issuer.down) throw UNAVAILABLE;
+      },
+    });
+    const { worker } = h;
+    worker.answerOpen = { type: "opened", session: SESSION };
+    let terminal: ComputerSessionStream | undefined;
+    if (row.cert !== "none") {
+      terminal = await h.connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+      });
+      await first(terminal.output, 1);
+      issuer.down = true;
+      const sleep = (ms: number): void => {
+        // The time of day moves on. No timer of the page runs.
+        vi.setSystemTime(Date.now() + ms);
+        worker.expire();
+      };
+      if (row.cert === "held") {
+        await vi.advanceTimersByTimeAsync(HOUR - 1_200_000);
+      } else if (row.cert === "last") {
+        await vi.advanceTimersByTimeAsync(HOUR - 20_000);
+      } else if (row.machine === "awake") {
+        await vi.advanceTimersByTimeAsync(HOUR + TEN_MINUTES);
+      } else if (row.dock === "live") {
+        // Only a short sleep leaves a dock live at the edge.
+        await vi.advanceTimersByTimeAsync(HOUR - 20_000);
+        sleep(40_000);
+      } else {
+        await vi.advanceTimersByTimeAsync(TEN_MINUTES);
+        sleep(4 * HOUR);
+      }
+    }
+    issuer.down = row.issuer !== "answers";
+    if (row.dock === "lost" && row.cert !== "none") worker.loseDock(1);
+    return { h, issuer, terminal };
+  }
+
+  /** The outcome of `work`, and how long it took on the page's clock. */
+  async function outcome<T>(
+    work: Promise<T>,
+    stepMs?: number,
+  ): Promise<{ value?: T; error?: unknown; ms: number }> {
+    const began = Date.now();
+    let result: { value?: T; error?: unknown } | undefined;
+    work.then(
+      (value) => (result = { value }),
+      (error: unknown) => (result = { error }),
+    );
+    await settle(() => result !== undefined, 15_000, stepMs);
+    return { ...result, ms: Date.now() - began };
+  }
+
+  /** The issuer comes back as `row` says. */
+  async function restore(row: Row, issuer: Scene["issuer"]): Promise<void> {
+    if (row.issuer === "down") await vi.advanceTimersByTimeAsync(TEN_MINUTES);
+    issuer.down = false;
+  }
+
+  async function echoes(
+    session: ComputerSessionStream,
+    stepMs?: number,
+  ): Promise<void> {
+    session.write(enc.encode("echo"));
+    const { value } = await outcome(first(session.output, 1), stepMs);
+    expect(value).toEqual([{ type: "stdout", data: enc.encode("echo") }]);
+  }
+
+  const operations: { name: string; bootMs: number; open: SessionOpen }[] = [
+    // A sleeping Computer's endpoint answers once it has started.
+    { name: "wake", bootMs: 3_000, open: { mode: "shell", ...TERMINAL } },
+    { name: "terminal", bootMs: 0, open: { mode: "shell", ...TERMINAL } },
+    { name: "command", bootMs: 0, open: { mode: "exec", command: ["cat"] } },
+  ];
+
+  for (const row of rows) {
+    const name = `certificate ${row.cert}, dock ${row.dock}, issuer ${row.issuer}, machine ${row.machine}`;
+    it.each(operations)(`${name}: $name`, async ({ bootMs, open }) => {
+      const { h, issuer, terminal } = await enter(row);
+      try {
+        h.worker.bootMs = bootMs;
+        const crosses = row.cert === "last" && bootMs > 0;
+        if (crosses) await vi.advanceTimersByTimeAsync(18_000);
+        const before = h.creates.filter(isNew).length;
+        let opened = await outcome(h.connector.open(OTHER, open));
+        let creates = before;
+        if (refuses(row) || (crosses && row.issuer !== "answers")) {
+          expect(opened.error).toBe(UNAVAILABLE);
+          expect(opened.ms).toBeLessThan((crosses ? bootMs : 0) + 1_000);
+          // Refused before its create, an open never wakes the Computer.
+          if (crosses) creates++;
+          expect(h.creates.filter(isNew)).toHaveLength(creates);
+          await restore(row, issuer);
+          const returned = Date.now();
+          for (;;) {
+            opened = await outcome(h.connector.open(OTHER, open));
+            if (opened.value) break;
+            expect(opened.error).toBe(UNAVAILABLE);
+            expect(Date.now() - returned).toBeLessThan(RECOVERS_MS);
+            await vi.advanceTimersByTimeAsync(1_000);
+          }
+        }
+        const session = opened.value;
+        if (session === undefined) throw opened.error;
+        // One that moves waits for the Computer on each dock.
+        expect(opened.ms).toBeLessThan((crosses ? 2 : 1) * bootMs + 1_000);
+        expect(h.creates.filter(isNew)).toHaveLength(creates + 1);
+        expect((await outcome(first(session.output, 1))).value).toMatchObject([
+          { type: "opened" },
+        ]);
+        await echoes(session);
+        if (row.cert === "last") {
+          // What opened in the last seconds outlives them.
+          await vi.advanceTimersByTimeAsync(40_000);
+          await echoes(session);
+        }
+        session.close();
+        if (terminal && row.dock === "live") await echoes(terminal);
+        terminal?.close();
+      } finally {
+        h.connector.close();
+        await vi.advanceTimersByTimeAsync(bootMs);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    });
+
+    if (row.cert === "none") continue; // No terminal can have been open.
+    it(`${name}: reattachment`, async () => {
+      const { h, issuer, terminal } = await enter(row);
+      try {
+        if (terminal === undefined) throw new Error("no terminal is open");
+        if (row.dock === "live") {
+          // The dock keeps its streams, sealed or not.
+          await echoes(terminal);
+          if (row.cert === "ended" && row.issuer === "down") return;
+          h.worker.endStream(true);
+        }
+        const lost =
+          row.cert === "ended" && row.dock === "lost" && row.issuer === "down";
+        if (lost) {
+          const began = Date.now();
+          const ended = first(terminal.output, 1).then((output) => ({
+            output,
+            ms: Date.now() - began,
+          }));
+          await vi.advanceTimersByTimeAsync(TEN_MINUTES);
+          const { output, ms } = await ended;
+          expect(output).toEqual([{ type: "broken" }]);
+          expect(ms).toBeLessThanOrEqual(180_000);
+          issuer.down = false;
+          await vi.advanceTimersByTimeAsync(RECOVERS_MS);
+          const next = await outcome(
+            h.connector.open(COMPUTER, { mode: "shell", ...TERMINAL }),
+          );
+          expect(next.error).toBeUndefined();
+          return;
+        }
+        if (row.issuer === "once") {
+          await vi.advanceTimersByTimeAsync(0);
+          issuer.down = false;
+        }
+        const began = Date.now();
+        await echoes(terminal, 200);
+        // A reattachment adds its own pause, of at most two seconds.
+        expect(Date.now() - began).toBeLessThan(RECOVERS_MS + 3_000);
+      } finally {
+        terminal?.close();
+        h.connector.close();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+    });
+  }
+
+  /** Whether a create starts a session, and not a reattachment of one. */
+  function isNew(create: CreateComputerSessionRequest): boolean {
+    return create.endpoint?.mode !== "reattach";
+  }
+
+  // Contract: a laptop wakes before its network does. The dock is gone, the
+  // first dock and the first certificate request fail, and the terminal is
+  // back within seconds of the network.
+  it.each([0, 1, 2])(
+    "reattaches within seconds when the network returns after %i failed docks",
+    async (docks) => {
+      const row: Row = {
+        cert: "held",
+        dock: "live",
+        issuer: "down",
+        machine: "awake",
+      };
+      const { h, issuer, terminal } = await enter(row);
+      try {
+        if (terminal === undefined) throw new Error("no terminal is open");
+        h.worker.unreachable = docks;
+        h.worker.loseDock(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        issuer.down = false;
+        const began = Date.now();
+        await echoes(terminal);
+        expect(Date.now() - began).toBeLessThan(5_000);
+      } finally {
+        terminal?.close();
+        h.connector.close();
+      }
+    },
+  );
+
+  // Contract: an open whose dock the edge closes moves to a new one, when the
+  // page hears of the dock, its connections and its lanes one at a time.
+  it.each(["open-lane", "open-computer"] as const)(
+    "moves an open waiting on %s when its dock closes",
+    async (stage) => {
+      const h = await harness();
+      await h.connector.ready();
+      h.worker.pause = stage;
+      const opening = h.connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      await vi.waitFor(() => {
+        expect(h.worker.resume).toBeDefined();
+      });
+      delete h.worker.pause;
+      await h.worker.endDockByTasks();
+      h.worker.resume?.();
+      const session = await opening;
+      expect(await first(session.output, 1)).toMatchObject([
+        { type: "opened" },
+      ]);
+      expect(h.creates).toHaveLength(1);
+      expect(h.worker.openedStreams.map((s) => s.dock)).toEqual([2]);
+      session.close();
+      h.connector.close();
+    },
+  );
+
+  // Contract: an open that waits for its create on a dock made in the
+  // certificate's last seconds is not closed with the idle connector.
+  it("keeps an open through an end that comes before its create", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
+    });
+    const h = await harness({ holdCreate: true });
+    try {
+      await h.connector.ready();
+      await vi.advanceTimersByTimeAsync(HOUR - 10_000);
+      h.worker.loseDock(1);
+      // The create is sent while the next dock is still being made.
+      h.worker.pause = "dock";
+      const opening = h.connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+      });
+      await settle(() => h.release !== undefined, 1_000);
+      delete h.worker.pause;
+      h.worker.resume?.();
+      await vi.advanceTimersByTimeAsync(12_000);
+      h.release?.();
+      const opened = await outcome(opening);
+      if (opened.value === undefined) throw opened.error;
+      expect(h.creates).toHaveLength(1);
+      opened.value.close();
+    } finally {
+      h.connector.close();
+    }
+  });
+
+  // Contract: when the dock that keeps a dying one's streams cannot be made,
+  // it is asked for again before the end.
+  it("protects a dock again after its successor fails", async () => {
+    const { h, terminal } = await enter({
+      cert: "held",
+      dock: "live",
+      issuer: "down",
+      machine: "awake",
+    });
+    try {
+      if (terminal === undefined) throw new Error("no terminal is open");
+      h.worker.unreachable = 2;
+      await vi.advanceTimersByTimeAsync(1_200_000 + 60_000);
+      await echoes(terminal);
+      expect(h.worker.requests.filter((r) => r.type === "dock")).toHaveLength(
+        4,
+      );
+    } finally {
+      terminal?.close();
+      h.connector.close();
+    }
+  });
+
+  // Contract: an open that wakes an idle dock in its last seconds starts one
+  // handshake beside it, whatever comes of that one.
+  it("asks for one successor alone beside an open on an idle dock", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
+    });
+    const h = await harness({ known: { epoch: 12, sequence: 3 } });
+    h.worker.answerOpen = undefined;
+    try {
+      await h.connector.ready();
+      await vi.advanceTimersByTimeAsync(HOUR - 28_000);
+      h.worker.unreachable = 1;
+      const opening = h.connector.open(COMPUTER, {
+        mode: "shell",
+        ...TERMINAL,
+        waitUntilReady: true,
+      });
+      opening.catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(27_000);
+      expect(h.worker.requests.filter((r) => r.type === "dock")).toHaveLength(
+        2,
+      );
+    } finally {
+      h.connector.close();
+    }
+  });
+
+  // Contract: an edge that takes no dock is not a reason to ask the issuer
+  // for one certificate after another.
+  it("asks for at most one certificate a minute while the edge is down", async () => {
+    const { h, issuer, terminal } = await enter({
+      cert: "held",
+      dock: "live",
+      issuer: "answers",
+      machine: "awake",
+    });
+    try {
+      if (terminal === undefined) throw new Error("no terminal is open");
+      const before = issuer.asked;
+      h.worker.unreachable = Infinity;
+      h.worker.loseDock(1);
+      // Each second leaves real time for a new trust to be verified.
+      for (let second = 0; second < 120; second++)
+        await vi.advanceTimersByTimeAsync(1_000);
+      expect(issuer.asked - before).toBeLessThanOrEqual(3);
+      h.worker.unreachable = 0;
+      const began = Date.now();
+      await echoes(terminal);
+      expect(Date.now() - began).toBeLessThan(5_000);
+    } finally {
+      terminal?.close();
+      h.connector.close();
+    }
+  });
+
+  // Contract: the edge can reach the certificate's end before the page's
+  // clock does. An open the sealed dock refuses then moves to a current one.
+  it("moves an open the edge refuses by its own clock", async () => {
+    const { h, issuer, terminal } = await enter({
+      cert: "last",
+      dock: "live",
+      issuer: "down",
+      machine: "awake",
+    });
+    try {
+      if (terminal === undefined) throw new Error("no terminal is open");
+      await vi.advanceTimersByTimeAsync(17_000);
+      h.worker.aheadMs = 5_000;
+      h.worker.expire();
+      issuer.down = false;
+      const opened = await outcome(
+        h.connector.open(OTHER, { mode: "exec", command: ["cat"] }),
+      );
+      if (opened.value === undefined) throw opened.error;
+      expect(
+        (await outcome(first(opened.value.output, 1))).value,
+      ).toMatchObject([{ type: "opened" }]);
+      expect(h.creates.filter(isNew)).toHaveLength(2);
+      await echoes(terminal);
+      opened.value.close();
+    } finally {
+      terminal?.close();
+      h.connector.close();
+    }
+  });
+
+  // Contract: with a session open and no certificate, the background asks
+  // six times over about two minutes, and then leaves it to work that needs
+  // one.
+  it.each([
+    [0.5, [0, 3, 9, 21, 45, 93]],
+    [0.123456789, [0, 2, 6, 15, 33, 69]],
+  ])("bounds the background's requests, drawing %d", async (draw, seconds) => {
+    const { h, issuer, terminal } = await enter({
+      cert: "last",
+      dock: "live",
+      issuer: "down",
+      machine: "awake",
+    });
+    vi.spyOn(Math, "random").mockReturnValue(draw);
+    try {
+      await vi.advanceTimersByTimeAsync(19_999);
+      const before = issuer.asked;
+      const times: number[] = [];
+      const end = Date.now() + 1;
+      let seen = before;
+      for (let s = 0; s < 1_800; s++) {
+        await vi.advanceTimersByTimeAsync(1_000);
+        if (issuer.asked > seen)
+          times.push(Math.floor((Date.now() - end) / 1_000));
+        seen = issuer.asked;
+      }
+      expect(times).toEqual(seconds);
+      if (terminal) await echoes(terminal);
+    } finally {
+      terminal?.close();
+      h.connector.close();
+    }
+  });
+
+  // Contract: opening a dock on the certificate in use, to keep its streams,
+  // is not a failure. The next cold open sends its create while its dock is
+  // being made, as after any idle hour.
+  it("overlaps the create with the dock after a protected idle hour", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
+    });
+    const h = await harness({ events: true });
+    const stop = h.connector.listen({ onChange: () => undefined });
+    try {
+      await h.connector.ready();
+      await settle(() => h.connector.listening === "listening", 500);
+      await vi.advanceTimersByTimeAsync(HOUR - 10_000);
+      const open = { mode: "exec", command: ["true"] } as const;
+      const early = await outcome(h.connector.open(COMPUTER, open));
+      early.value?.close();
+      h.worker.endStream();
+      const docks = (): number =>
+        h.worker.requests.filter((r) => r.type === "dock").length;
+      expect(docks()).toBe(2);
+      h.worker.pause = "dock";
+      await vi.advanceTimersByTimeAsync(10_001);
+      const made = docks();
+      const next = h.connector.open(OTHER, open);
+      await settle(() => docks() > made && h.creates.length === 2, 1_000);
+      expect(h.creates).toHaveLength(2);
+      delete h.worker.pause;
+      h.worker.resume?.();
+      const opened = await outcome(next);
+      expect(opened.error).toBeUndefined();
+      opened.value?.close();
+    } finally {
+      stop();
+      h.connector.close();
     }
   });
 });
@@ -2413,18 +3129,22 @@ describe("computer connector", () => {
     const options = { failTrustOnce: false };
     const { connector, worker, creates } = await harness(options);
     await connector.ready();
+    vi.useFakeTimers({ toFake: ["Date"] });
     try {
       const opening = connector.open(COMPUTER, {
         mode: "exec",
         command: ["true"],
       });
+      // The dock ends too late for its certificate to admit another.
       options.failTrustOnce = true;
+      vi.setSystemTime(Date.now() + 3_596_000);
       worker.endDock();
       await expect(opening).rejects.toThrow("unavailable");
       expect(creates).toHaveLength(0);
       expect(worker.requests.filter((r) => r.type === "dock")).toHaveLength(1);
     } finally {
       connector.close();
+      vi.useRealTimers();
     }
   });
 
@@ -3157,33 +3877,63 @@ describe("a lane being replaced", () => {
     }
   });
 
-  // Contract: a reset and a close delivered together leave no live dock
-  // on which to replace the lane.
-  it.each(["dock", "connector"])(
-    "does not redial after the %s closes",
-    async (owner) => {
+  // Contract: a reset and the connector's close delivered together leave no
+  // live dock on which to replace the lane.
+  it("does not redial after the connector closes", async () => {
+    const h = await harness();
+    const held = new Promise<() => void>((resolve) => {
+      h.worker.next.push({ holdReset: resolve });
+    });
+    const opening = h.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["true"],
+    });
+    try {
+      const reset = await held;
+      reset();
+      h.connector.close();
+      expect(await refusal(opening)).toBeInstanceOf(Error);
+      expect(requests(h, "open-lane")).toHaveLength(1);
+      expect(requests(h, "open-computer")).toHaveLength(1);
+      expect(requests(h, "open-stream")).toHaveLength(0);
+    } finally {
+      h.connector.close();
+    }
+  });
+
+  // Contract: an open whose dock ends before its Computer connection is made
+  // has carried nothing, so it connects once more on a new dock, with the
+  // same create and request ID. A second loss ends it.
+  it("connects once more after its dock closes, with one create", async () => {
+    for (const losses of [1, 2]) {
       const h = await harness();
-      const held = new Promise<() => void>((resolve) => {
-        h.worker.next.push({ holdReset: resolve });
-      });
-      const opening = h.connector.open(COMPUTER, {
-        mode: "exec",
-        command: ["true"],
-      });
+      const opening = refusal(
+        h.connector
+          .open(COMPUTER, { mode: "exec", command: ["true"] })
+          .then((session) => {
+            session.close();
+          }),
+      );
       try {
-        const reset = await held;
-        reset();
-        if (owner === "dock") h.worker.endDock();
-        else h.connector.close();
-        expect(await refusal(opening)).toBeInstanceOf(Error);
-        expect(requests(h, "open-lane")).toHaveLength(1);
-        expect(requests(h, "open-computer")).toHaveLength(1);
-        expect(requests(h, "open-stream")).toHaveLength(0);
+        for (let n = 1; n <= losses; n++) {
+          const held = new Promise<() => void>((resolve) => {
+            h.worker.next.push({ holdReset: resolve });
+          });
+          (await held)();
+          h.worker.endDock();
+        }
+        const error = await opening;
+        if (losses === 1) expect(error).toBeUndefined();
+        else expect(error).toBeInstanceOf(Error);
+        expect(requests(h, "dock").length).toBe(2);
+        expect(requests(h, "open-computer")).toHaveLength(2);
+        expect(requests(h, "open-stream")).toHaveLength(2 - losses);
+        expect(h.creates).toHaveLength(1);
       } finally {
         h.connector.close();
       }
-    },
-  );
+    }
+  });
 
   // A second refusal ends the attempt. The next command gets its own lane.
   it("reports a second refusal without a third try", async () => {

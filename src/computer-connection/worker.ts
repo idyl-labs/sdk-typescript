@@ -69,12 +69,19 @@ export function serveComputerConnections(scope: WorkerScope): void {
     if (out.length > 0 && dock.socket.readyState === WebSocket.OPEN) {
       dock.socket.send(out);
     }
+    const events: Record<string, unknown>[] = [];
     for (;;) {
       const event = dock.client.nextEvent() as
         Record<string, unknown> | undefined;
       if (event === undefined) break;
-      forward(id, dock, event);
+      events.push(event);
     }
+    // The client ends a dock's connections and lanes before the dock. The
+    // page handles one message at a time, and must know that the dock ended
+    // to make what it was opening there on another.
+    const ended = events.find((event) => event["type"] === "edge-ended");
+    if (ended !== undefined) forward(id, dock, ended);
+    for (const event of events) if (event !== ended) forward(id, dock, event);
     for (const [computer, streams] of dock.streams) {
       for (const stream of streams) {
         for (;;) {

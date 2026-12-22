@@ -122,7 +122,7 @@ function abortError(message = "this operation was aborted"): DOMException {
   return new DOMException(message, "AbortError");
 }
 
-function asError(reason: unknown): Error {
+export function asError(reason: unknown): Error {
   if (reason instanceof Error) return reason;
   return new Error("operation failed with a non-Error rejection", {
     cause: reason,
