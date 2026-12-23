@@ -79,6 +79,7 @@ import {
   type SecretAttachmentStatus,
 } from "./secrets.js";
 import {
+  refuseWorkspaceOnly,
   secretAttachments,
   settingsRequest,
   updateRequest,
@@ -264,12 +265,6 @@ export interface CreateComputerOptions
    * settings in its history. `sdk` when absent.
    */
   readonly client?: "sdk" | "console" | "cli";
-  /**
-   * Makes a Computer that saves only `/workspace`: its system files outside
-   * `/workspace`, such as installed packages, users and `/etc`, start from
-   * its image at each wake. Absent or `false`, it saves its whole system.
-   */
-  readonly workspaceOnly?: boolean;
   /** Skip this Namespace's default Secrets. Explicit `secrets` still apply. */
   readonly noDefaultSecrets?: boolean;
 }
@@ -308,12 +303,6 @@ export interface ForkOptions extends CallOptions {
   readonly from?: string | number;
   /** Makes the fork safe to repeat, as a create's key does. */
   readonly idempotencyKey?: string;
-  /**
-   * Makes a fork that saves only `/workspace` and carries none of this
-   * Computer's system files. Absent or `false`, the fork saves its whole
-   * system, whatever this Computer saves.
-   */
-  readonly workspaceOnly?: boolean;
   /**
    * How long to wait for the copy, in milliseconds; ten minutes when
    * absent. A wait that runs out rejects with a `TimeoutError`
@@ -1258,7 +1247,8 @@ export class Computer {
    * within `timeoutMs`; the fork goes on
    */
   async fork(options: ForkOptions): Promise<Computer> {
-    const { name, idempotencyKey, workspaceOnly } = options;
+    refuseWorkspaceOnly(options);
+    const { name, idempotencyKey } = options;
     const stated = (options as { readonly from?: unknown }).from;
     if ("from" in options && (stated === undefined || stated === "")) {
       throw new TypeError(
@@ -1274,7 +1264,6 @@ export class Computer {
       {
         name: forkName,
         forkOf: { source: { computer: record.id }, entry },
-        ...present("workspaceOnly", workspaceOnly),
         ...present("idempotencyKey", idempotencyKey),
       },
       signalOf(options),
@@ -1800,14 +1789,14 @@ export function computers(
       const name = requireName(options.name);
       const spec = settingsRequest(options);
       const client = clientOf(options.client);
-      const { idempotencyKey, workspaceOnly, noDefaultSecrets } = options;
+      refuseWorkspaceOnly(options);
+      const { idempotencyKey, noDefaultSecrets } = options;
       const { computer } = await (
         await serviceOf(state, options)
       ).create(
         {
           name,
           ...(Object.keys(spec).length === 0 ? {} : { spec }),
-          ...present("workspaceOnly", workspaceOnly),
           ...present("noDefaultSecrets", noDefaultSecrets),
           ...present("idempotencyKey", idempotencyKey),
           client,

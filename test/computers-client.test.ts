@@ -86,10 +86,10 @@ describe("idyl.computers.create", () => {
     });
   });
 
-  // Contract: `workspaceOnly: true` asks for a Computer that saves only
-  // /workspace; `false` and absence write nothing, so the Computer saves its
-  // whole system. A value that is not a boolean is refused before a request.
-  it("asks for a Computer that saves only /workspace", async () => {
+  // Contract: a Computer saves its whole system. A caller without types that
+  // asks for anything else is refused before a request, and one that states
+  // `false` gets what it asked for, with nothing sent.
+  it("refuses to save only /workspace", async () => {
     const bodies: unknown[] = [];
     const network = new FakeNetwork((request, body) => {
       if (request.method === "POST" && request.url.pathname === computersPath) {
@@ -99,24 +99,17 @@ describe("idyl.computers.create", () => {
       return undefined;
     });
     const { computers } = network.client();
-    await computers.create({ name: "api-dev", workspaceOnly: true });
+    // @ts-expect-error a create takes no workspaceOnly
+    const refused = computers.create({ name: "api-dev", workspaceOnly: true });
+    await expect(refused).rejects.toThrow(
+      new TypeError("workspaceOnly: a Computer saves its whole system"),
+    );
+    expect(network.plane.requests).toEqual([]);
+    // @ts-expect-error a create takes no workspaceOnly
     await computers.create({ name: "api-dev", workspaceOnly: false });
     expect(bodies).toEqual([
-      {
-        name: "api-dev",
-        subnet: "550000000002",
-        workspaceOnly: true,
-        client: "sdk",
-      },
       { name: "api-dev", subnet: "550000000002", client: "sdk" },
     ]);
-    await expect(
-      computers.create({
-        name: "api-dev",
-        workspaceOnly: "yes" as unknown as boolean,
-      }),
-    ).rejects.toThrow("workspaceOnly must be a boolean");
-    expect(bodies).toHaveLength(2);
   });
 
   // Contract: a size is sent by the name stated, with no CPU or memory beside
@@ -328,10 +321,10 @@ describe("the client a change records", () => {
   });
 });
 
-describe("own images and allowed destinations", () => {
-  // Contract: an image with `/`, `:` or `@` is the caller's own image
-  // reference; any other image is a catalogue name.
-  it("states an own image as a reference", async () => {
+describe("images and allowed destinations", () => {
+  // Contract: an image is a catalogue name, on a create and on an update.
+  // An image reference is refused before a request, never sent as a name.
+  it("takes an image by its catalogue name alone", async () => {
     const sent: unknown[] = [];
     const network = new FakeNetwork((request, body) => {
       if (request.method === "POST" && request.url.pathname === computersPath) {
@@ -341,34 +334,26 @@ describe("own images and allowed destinations", () => {
       return undefined;
     });
     const { computers } = network.client();
+    const computer = await computers.create({
+      name: "api-dev",
+      image: "debian-13-machine",
+    });
+    expect(sent).toMatchObject([
+      { spec: { execution: { image: { idyl: "debian-13-machine" } } } },
+    ]);
+    const refused = /^image: must be 1 to 63 lowercase letters/u;
+    const before = network.plane.requests.length;
     for (const image of [
       "ghcr.io/example/toolbox:1.4",
       "python:3.12",
       "registry.example.com/team/image@sha256:" + "a".repeat(64),
     ]) {
-      await computers.create({ name: "api-dev", image });
+      await expect(
+        computers.create({ name: "api-dev", image }),
+      ).rejects.toThrow(refused);
+      await expect(computer.update({ image })).rejects.toThrow(refused);
     }
-    await computers.create({ name: "api-dev", image: "debian-12" });
-    expect(
-      sent.map(
-        (body) => (body as { spec: { execution: unknown } }).spec.execution,
-      ),
-    ).toEqual([
-      { image: { ref: "ghcr.io/example/toolbox:1.4" } },
-      { image: { ref: "python:3.12" } },
-      {
-        image: {
-          ref: "registry.example.com/team/image@sha256:" + "a".repeat(64),
-        },
-      },
-      { image: { idyl: "debian-12" } },
-    ]);
-    await expect(
-      computers.create({
-        name: "api-dev",
-        image: "ghcr.io/example/tool box:1",
-      }),
-    ).rejects.toThrow(TypeError);
+    expect(network.plane.requests).toHaveLength(before);
   });
 
   // Contract: a restricted-egress network states what it allows; local
@@ -1516,16 +1501,18 @@ describe("Computer.fork", () => {
     logicalBytes: 1,
   });
 
-  // Contract: a fork with `workspaceOnly: true` asks for a fork that saves
-  // only /workspace; without it the request names nothing, so the fork saves
-  // its whole system whatever its source saves.
-  it("forks a Computer that saves only /workspace when asked", async () => {
-    const { network, sent } = forking(() => version(3));
+  // Contract: a fork saves its whole system. A caller without types that asks
+  // for anything else is refused before a request.
+  it("refuses a fork that saves only /workspace", async () => {
+    const { network } = forking(() => version(3));
     const computer = await network.client().computers.get("api-dev");
-    await computer.fork({ name: "api-dev-2", from: 3, workspaceOnly: true });
-    expect(sent()).toMatchObject({ workspaceOnly: true });
-    await computer.fork({ name: "api-dev-3", from: 3 });
-    expect(sent()).not.toHaveProperty("workspaceOnly");
+    const before = network.plane.requests.length;
+    // @ts-expect-error a fork takes no workspaceOnly
+    const refused = computer.fork({ name: "api-dev-2", workspaceOnly: true });
+    await expect(refused).rejects.toThrow(
+      new TypeError("workspaceOnly: a Computer saves its whole system"),
+    );
+    expect(network.plane.requests).toHaveLength(before);
   });
 
   // Contract: a fork with no `from` starts at the newest saved version, by the
@@ -1591,40 +1578,37 @@ describe("Computer.refresh", () => {
 });
 
 describe("Computer isolation", () => {
-  // Contract: no option of a create or an update names an isolation class,
-  // and a class a caller without types gives is not sent.
-  it("sends no isolation class", async () => {
+  // Contract: no option names an isolation class. A caller without types that
+  // asks a create for a Full VM gets one, with nothing sent; any other class,
+  // and any change of class, is refused before a request.
+  it("takes no isolation class", async () => {
     const sent: unknown[] = [];
     const network = new FakeNetwork((request, body) => {
-      const { pathname } = request.url;
-      const method = request.init.method;
-      if (method === "POST" && pathname === computersPath) {
+      if (request.method === "POST" && request.url.pathname === computersPath) {
         sent.push(body);
         return json({ computer: computerRecord() }, 201);
       }
-      if (method === "PATCH" && pathname === byId) {
-        sent.push(body);
-        return json({ computer: computerRecord() });
-      }
       return undefined;
     });
-    const computer = await network.client().computers.create({
+    const { computers } = network.client();
+    const computer = await computers.create({
       name: "api-dev",
-      size: "small",
       // @ts-expect-error a create takes no isolation class
       isolation: "vm",
     });
-    // @ts-expect-error an update takes no isolation class
-    await computer.update({ size: "medium", isolation: "vm" });
     expect(sent).toEqual([
-      {
-        name: "api-dev",
-        subnet: "550000000002",
-        spec: { execution: { size: "small" } },
-        client: "sdk",
-      },
-      { size: "medium", client: "sdk" },
+      { name: "api-dev", subnet: "550000000002", client: "sdk" },
     ]);
+    const before = network.plane.requests.length;
+    await expect(
+      // @ts-expect-error a create takes no isolation class
+      computers.create({ name: "api-dev", isolation: "later-class" }),
+    ).rejects.toThrow(new TypeError("isolation: a Computer is a Full VM"));
+    await expect(
+      // @ts-expect-error an update takes no isolation class
+      computer.update({ size: "medium", isolation: "vm" }),
+    ).rejects.toThrow(new TypeError("isolation: it cannot be changed"));
+    expect(network.plane.requests).toHaveLength(before);
   });
 
   // Contract: a Computer's settings carry the isolation class its record

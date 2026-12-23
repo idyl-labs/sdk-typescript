@@ -14,9 +14,10 @@ import {
   validateComputerSpec,
   type ComputerSpec,
 } from "../resource/computer.js";
-import type {
-  ComputerEnvironmentVariable,
-  ComputerSecretAttachment,
+import {
+  validateComputerImageName,
+  type ComputerEnvironmentVariable,
+  type ComputerSecretAttachment,
 } from "../resource/computer-execution-settings.js";
 import { isResourceId } from "../resource/uuid-id.js";
 import type { WorkloadNetwork } from "../resource/workload-network.js";
@@ -43,10 +44,8 @@ export interface SecretAttachment {
 /** The settings a create may state; each one left out takes IDYL's default. */
 export interface ComputerSettingsOptions {
   /**
-   * The image: a catalogue name such as `ubuntu-26.04-machine` (see
-   * `idyl.computers.images()`), or the reference of your own public image
-   * such as `ghcr.io/example/toolbox:1.4`. A value with `/`, `:` or `@` is
-   * a reference; a catalogue name never has one.
+   * The image: a catalogue name such as `ubuntu-26.04-machine`, as
+   * `idyl.computers.images()` lists them.
    */
   readonly image?: string;
   /**
@@ -220,6 +219,7 @@ export interface UpdateComputerOptions extends CallOptions {
 export function settingsRequest(
   options: ComputerSettingsOptions,
 ): ComputerSpec {
+  refuseOption(options, "isolation", "vm", "a Computer is a Full VM");
   const execution = {
     ...field("image", options.image, image),
     ...field("size", options.size, text),
@@ -250,6 +250,7 @@ export function settingsRequest(
 export function updateRequest(
   options: UpdateComputerOptions,
 ): UpdateComputerRequest {
+  refuseOption(options, "isolation", undefined, "it cannot be changed");
   const set: Record<string, string> = {};
   const remove: string[] = [];
   for (const [name, value] of Object.entries(options.env ?? {})) {
@@ -353,13 +354,39 @@ function nullable<K extends string, T>(
   return field(key, value, parse);
 }
 
+/** The image by its catalogue name; an image reference is refused. */
+function image(value: unknown): { idyl: string } {
+  const idyl = text(value);
+  validateComputerImageName(idyl);
+  return { idyl };
+}
+
 /**
- * An image as stated: a reference when it has `/`, `:` or `@`, which a
- * catalogue name never has, and a catalogue name otherwise.
+ * Refuses the option `name`, which this package does not take, when a caller
+ * without types states it. Leaving it out would silently give that caller
+ * something else than it asked for, unless it states `same`, which is what
+ * leaving it out gives.
  */
-function image(value: unknown): { idyl: string } | { ref: string } {
-  const stated = text(value);
-  return /[/:@]/u.test(stated) ? { ref: stated } : { idyl: stated };
+export function refuseOption(
+  options: object,
+  name: string,
+  same: unknown,
+  why: string,
+): void {
+  const stated = (options as Readonly<Record<string, unknown>>)[name];
+  if (stated !== undefined && stated !== same) {
+    throw new TypeError(`${name}: ${why}`);
+  }
+}
+
+/** Refuses `workspaceOnly`, for a caller without types, on a create or fork. */
+export function refuseWorkspaceOnly(options: object): void {
+  refuseOption(
+    options,
+    "workspaceOnly",
+    false,
+    "a Computer saves its whole system",
+  );
 }
 
 /**
