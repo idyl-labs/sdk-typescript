@@ -4,6 +4,7 @@
  * What every product on the client shares: the per-call options, the page a
  * listing returns, and the walk that turns pages into an async iterator.
  */
+import { present } from "../resource/validation.js";
 import { TransportError } from "../errors.js";
 import type { Integer } from "../resource/json.js";
 
@@ -133,9 +134,9 @@ export async function* walk<T>(
   let next: string | undefined;
   for (;;) {
     const current = await page({
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-      ...(options.limit === undefined ? {} : { limit: options.limit }),
-      ...(next === undefined ? {} : { continue: next }),
+      ...present("signal", options.signal),
+      ...present("limit", options.limit),
+      ...present("continue", next),
     });
     yield* current.items;
     if (current.continue === undefined) return;
@@ -207,7 +208,7 @@ export async function offsetPage<S, T>(
   const offset = offsetOf(options.continue) ?? 0;
   const page = await read(
     {
-      ...(limit === undefined ? {} : { limit }),
+      ...present("limit", limit),
       ...(offset === 0 ? {} : { offset }),
     },
     signalOf(options),
@@ -239,13 +240,7 @@ export function signalOf(options: CallOptions | undefined): {
   return options?.signal === undefined ? {} : { signal: options.signal };
 }
 
-/** Judges a required, non-blank string argument. */
-export function requireText(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.trim() === "") {
-    throw new TypeError(`${label} is required`);
-  }
-  return value;
-}
+export { requireNonBlank as requireText } from "../internal/options.js";
 
 /** A page of public items. */
 export function pageOf<T>(
@@ -259,7 +254,7 @@ export function pageOf<T>(
   const total = count?.totalCount;
   return Object.freeze({
     items: Object.freeze([...items]),
-    ...(next === undefined ? {} : { continue: next }),
+    ...present("continue", next),
     ...(total === undefined ? {} : { totalCount: Number(total) }),
     ...(total !== undefined && count?.totalCountIsLowerBound === true
       ? { totalCountIsLowerBound: true as const }
@@ -274,7 +269,7 @@ export function pageRequest(options: PageOptions): {
 } {
   const limit = requireLimit(options.limit);
   return {
-    ...(limit === undefined ? {} : { limit }),
-    ...(options.continue === undefined ? {} : { continue: options.continue }),
+    ...present("limit", limit),
+    ...present("continue", options.continue),
   };
 }

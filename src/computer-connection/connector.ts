@@ -30,11 +30,18 @@ import {
 } from "../api/computer-session.js";
 import { validateWorkloadSessionTerminalProfile } from "../api/workload-session.js";
 import { ApiError, TransportError } from "../errors.js";
-import { abortReason, abortable, delay } from "../internal/abort.js";
+import {
+  abortReason,
+  abortable,
+  asError,
+  delay,
+  managedSignal,
+} from "../internal/abort.js";
 import {
   isComputerSessionId,
   type ComputerSessionId,
 } from "../resource/uuid-id.js";
+import { present } from "../resource/validation.js";
 import { pollUntil, sessionPlacementPauses, type WaitEvents } from "../wait.js";
 import type { ComputerWatch } from "../api/computer-watch.js";
 import {
@@ -117,12 +124,15 @@ export interface PlacedSessionTrust {
 /** The platform requests the connector makes, with the page's credential. */
 export interface ConnectorApi {
   /** Issues a client certificate for a DER certificate request. */
-  certify(request: Uint8Array): Promise<IssuedCertificate>;
+  certify(
+    request: Uint8Array,
+    signal?: AbortSignal,
+  ): Promise<IssuedCertificate>;
   /**
    * The session trust of the Zone that serves the Account, with that Zone
    * as the client's placement names it.
    */
-  sessionTrust(): Promise<PlacedSessionTrust>;
+  sessionTrust(signal?: AbortSignal): Promise<PlacedSessionTrust>;
   /** Creates a session of a Computer. */
   createSession(
     computer: string,
@@ -139,14 +149,15 @@ export interface ConnectorApi {
   ): Promise<ServedSession>;
   /**
    * Renews the named sessions of a Computer, each on its own renew route.
-   * Resolves to those that renewing again cannot keep: the platform does
-   * not know them or holds them as final. A session left out failed only
-   * for now, such as on a network failure or a server error.
+   * Calls `over` with each that renewing again cannot keep: the platform
+   * does not know it or holds it as final. Rejects when one failed only for
+   * now, such as on a network failure or a server error.
    */
   renewSessions(
     computer: string,
     sessions: readonly string[],
-  ): Promise<readonly string[]>;
+    over: (session: string) => void,
+  ): Promise<void>;
   /** Cancels one session of a Computer; cancelling an ended one is a no-op. */
   cancelSession(computer: string, session: string): Promise<void>;
   /** Creates the Computer watch of the connector's Namespace. */
@@ -192,8 +203,6 @@ export interface ComputerConnectorOptions {
   readonly client?: ComputerSessionClient;
   /** The edge's browser listener; derived from the Zone when absent. */
   readonly edgeUrl?: (zone: string) => string;
-  /** The renewal interval of open sessions, in milliseconds. */
-  readonly renewEveryMs?: number;
   /**
    * Where the highest accepted session trust version is kept per Network
    * and Zone; when absent, the page's IndexedDB floor, or its memory where
@@ -511,11 +520,11 @@ function openFrame(requestID: string, open: StreamOpen): OpenFrame {
     mode: open.mode,
     tty: open.tty ?? false,
     features: openFeatures(open),
-    ...(open.shell === undefined ? {} : { shell: open.shell }),
-    ...(open.command === undefined ? {} : { command: open.command }),
-    ...(open.size === undefined ? {} : { size: open.size }),
-    ...(open.term === undefined ? {} : { term: open.term }),
-    ...(open.locale === undefined ? {} : { locale: open.locale }),
+    ...present("shell", open.shell),
+    ...present("command", open.command),
+    ...present("size", open.size),
+    ...present("term", open.term),
+    ...present("locale", open.locale),
   };
 }
 const RENEW_EVERY_MS = 60_000;
@@ -528,6 +537,25 @@ const RENEW_EVERY_MS = 60_000;
 const REATTACH_PAUSE_MS = 100;
 const REATTACH_PAUSE_MAX_MS = 2_000;
 const REATTACH_ASKED_MAX_MS = 30_000;
+/**
+ * The bounds of the pause after a certificate request fails, in
+ * milliseconds. The renewal of a certificate still in use starts from the
+ * slow one. With none in use the first pause is seconds. Each doubles up to
+ * the longest, but work that needs a certificate now never waits for more
+ * than {@link NEEDED_PAUSE_MAX_MS} unless the platform asks for it.
+ */
+const FIRST_PAUSE_MS = 4_000;
+const NEEDED_PAUSE_MAX_MS = 32_000;
+const RENEW_PAUSE_MS = 2 * RENEW_EVERY_MS;
+const RENEW_PAUSE_MAX_MS = 300_000;
+/**
+ * How long before its certificate ends an active dock is protected, and the
+ * longest one request for a certificate and trust takes, so that a renewal
+ * has answered by the end, in milliseconds.
+ */
+const LAST_MS = 30_000;
+/** How often in a row the background asks for a certificate with none in use. */
+const BACKGROUND_TRIES = 6;
 /**
  * How long one reattach's grant is tried before another is created, in
  * milliseconds, so a Computer placed anew is found while an endpoint that
@@ -561,10 +589,18 @@ interface Pending {
   readonly reject: (error: Error) => void;
 }
 
-interface Docked {
-  readonly dock: number;
+/** What admits a dock. It outlives the dock until the certificate ends. */
+interface Credentials {
+  readonly certificate: IssuedCertificate;
   readonly trust: SessionTrust;
-  readonly chain: readonly Uint8Array[];
+}
+
+interface Docked extends Credentials {
+  readonly dock: number;
+  streams: number;
+  /** Whether a successor was asked for, to keep its streams past the end. */
+  protected?: boolean;
+  idle?: boolean;
   /** The client service lane profile the dock's edge serves; empty for none. */
   readonly serviceLaneProfile: string;
 }
@@ -620,9 +656,9 @@ const MAX_RESEND_BYTES = 1 << 20;
 export interface ComputerConnector {
   /**
    * Starts the Worker, obtains the page's client certificate and the
-   * Network's signed trust, and connects. Call it when the page loads: a
-   * session waits for it, and none of it happens when a session opens. A
-   * call after a failure starts again.
+   * Network's signed trust, and connects. Call it when the page loads
+   * to prepare the connection ahead of a session. A session after an
+   * idle period can reconnect. A call after a failure starts again.
    *
    * @throws {@link SessionTrustError} the Network's session trust fails
    *   verification or is older than the trust floor, or the floor cannot
@@ -885,7 +921,8 @@ class Connector implements ComputerConnector {
   // is told when a renewal answers that the platform no longer holds it.
   readonly #reattaching = new Map<string, () => void>();
   // Recent events, so a wait that starts after its request was sent still
-  // sees an event the Worker sent with the reply.
+  // sees an event the Worker sent with the reply. The count so far is where
+  // such a wait starts from.
   readonly #log: { readonly seq: number; readonly message: WorkerToPage }[] =
     [];
   #seq = 0;
@@ -894,17 +931,33 @@ class Connector implements ComputerConnector {
   // The Worker's certificate request, once the Worker has started. The
   // Worker's key outlives every dock.
   #started: Promise<Uint8Array> | undefined;
-  // The dock in use. It is dropped when the dock ends or fails to dock, so
-  // the next session docks again.
+  // The dock in use, or the one being made. It is dropped when the dock or
+  // its certificate ends, so the next session docks again.
   #ready:
     | {
-        readonly canCreate: Promise<void>;
+        readonly canCreate: Promise<unknown>;
         readonly docked: Promise<Docked>;
       }
     | undefined;
   // The edge's earliest time to dock again, from the last dock's end.
   #notBeforeMs = 0;
-  #renewer: ReturnType<typeof setInterval> | undefined;
+  #renewer: ReturnType<typeof setTimeout> | undefined;
+  #upkeep: ReturnType<typeof setTimeout> | undefined;
+  // Where new work goes. Its certificate is always current.
+  #current: Docked | undefined;
+  readonly #docks = new Map<number, Docked>();
+  // Opens past admission whose stream is not open yet.
+  #opening = 0;
+  // The last credentials issued, and whether the last dock tried on them
+  // failed.
+  #held: Credentials | undefined;
+  #refused = false;
+  // Why the issuer's last answer brought no certificate, how many in a row,
+  // when work that needs one may ask again, and when the background does.
+  #failure: Error | undefined;
+  #failures = 0;
+  #needed = 0;
+  #again = 0;
   // Aborted by close, which ends every read of an unbound session.
   #closing = new AbortController();
   readonly #changes: Listening;
@@ -913,7 +966,12 @@ class Connector implements ComputerConnector {
     this.#o = options;
     this.#changes = new Listening({
       docked: async () => {
-        const { dock, trust, chain, serviceLaneProfile } = await this.#state();
+        const {
+          dock,
+          trust,
+          certificate: { chain },
+          serviceLaneProfile,
+        } = await this.#state(this.#again);
         return {
           dock,
           chain,
@@ -925,6 +983,10 @@ class Connector implements ComputerConnector {
       listen: (listener) => {
         this.#listeners.add(listener);
         return () => this.#listeners.delete(listener);
+      },
+      releaseDock: (dock) => {
+        const state = this.#docks.get(dock);
+        if (state !== undefined) this.#released(state, 0);
       },
       createWatch: () => this.#o.api.createWatch(),
     });
@@ -953,8 +1015,12 @@ class Connector implements ComputerConnector {
    * dock is being made.
    */
   ready(): Promise<void> {
+    return this.#listen(this.#state());
+  }
+
+  #listen(docked: Promise<Docked>): Promise<void> {
     const closing = this.#closing.signal;
-    const ready = this.#state().then(() => undefined);
+    const ready = docked.then(() => undefined);
     // Listening follows the dock and never holds it up.
     void ready.then(
       () => {
@@ -984,31 +1050,55 @@ class Connector implements ComputerConnector {
     return this.#changes.waitEvents(matches, namespace);
   }
 
-  #startup() {
+  #startup(due = this.#needed) {
+    const now = Date.now();
+    const current = this.#current;
+    if (current && current.certificate.notAfterMs <= now) this.#retire(current);
     if (this.#ready === undefined) {
-      const closing = this.#closing.signal;
-      const wait = this.#notBeforeMs - Date.now();
-      const backoff = wait > 0 ? delay(wait, closing) : undefined;
-      const trust = this.#verifiedTrust();
-      const docked = this.#dock(trust, closing, backoff);
+      // The credentials of a lost dock admit the next one. Ask for others
+      // when less than the first pause is left of them, or once a dock on
+      // them failed, unless the issuer cannot be asked yet.
+      const failure = this.#failure;
+      const paused = failure !== undefined && now < due;
+      const spare = paused ? 0 : this.#refused ? Infinity : FIRST_PAUSE_MS;
+      const last = this.#held;
+      const held =
+        last && last.certificate.notAfterMs - now > spare ? last : undefined;
+      if (paused && !held) throw failure;
+      const wait = this.#notBeforeMs - now;
+      const backoff = wait > 0 ? delay(wait, this.#closing.signal) : undefined;
+      const trust = held ? Promise.resolve(held.trust) : this.#verifiedTrust();
+      const docked = this.#dock(held, undefined, undefined, trust, backoff);
       // The edge's backoff also gates placement so a grant never spends
       // its lifetime waiting for a connection attempt to be allowed.
-      const canCreate = Promise.race([
-        Promise.all([trust, backoff]),
-        docked,
-      ]).then(() => undefined);
+      // Once a request has failed, an open needs proof of admission
+      // before it spends a session grant.
+      const canCreate = failure
+        ? docked
+        : Promise.race([Promise.all([trust, backoff]), docked]);
       void canCreate.catch(() => undefined);
       const ready = { canCreate, docked };
       this.#ready = ready;
-      ready.docked.catch(() => {
-        if (this.#ready === ready) this.#ready = undefined;
+      docked.catch((error: unknown) => {
+        if (this.#ready !== ready) return;
+        this.#ready = undefined;
+        // One issued in the last minute is not what the edge refused.
+        this.#refused = !!held && Date.now() > this.#needed;
+        // A transient refusal also paces a connector without a first dock.
+        if (
+          !held &&
+          (this.#failure || passing(error) || retryAfter(error) > 0)
+        ) {
+          this.#failed(error);
+          this.#redock();
+        }
       });
     }
     return this.#ready;
   }
 
-  #state(): Promise<Docked> {
-    return this.#startup().docked;
+  async #state(due?: number): Promise<Docked> {
+    return await this.#startup(due).docked;
   }
 
   /**
@@ -1098,7 +1188,7 @@ class Connector implements ComputerConnector {
     const closing = this.#closing.signal;
     let started: number | undefined;
     for (;;) {
-      const begun = performance.now();
+      const begun = Date.now();
       started ??= begun;
       const session = await this.#open(computer, open);
       let answer: SessionOutput | undefined;
@@ -1117,7 +1207,7 @@ class Connector implements ComputerConnector {
         throw new ComputerWaitUntilReadyUnsupportedError();
       }
       if (answer.code !== "machine_not_ready") return session;
-      const ended = performance.now();
+      const ended = Date.now();
       if (
         signal?.aborted === true ||
         closing.aborted ||
@@ -1177,225 +1267,220 @@ class Connector implements ComputerConnector {
     const target: ConnectionTarget =
       open.mode === "system-console" ? "console" : "endpoint";
     const requestID = crypto.randomUUID();
+    const request = this.#createFor(requestID, {
+      mode: open.mode,
+      ...(open.quietBoot === true ? { quietBoot: true } : {}),
+    });
+    const closing = this.#closing.signal;
+    const { ready } = await this.#admission();
+    // Count this open before its create, even when its placement is unknown
+    // or its dock is still being made.
+    this.#opening++;
+    let held = this.#reserve();
+    try {
+      // A desktop's stream opens only once its session is created, so a
+      // desktop that IDYL refuses never reaches the endpoint. It waits for the
+      // create as an open with no remembered placement does.
+      const remembered =
+        open.mode === "desktop"
+          ? undefined
+          : (this.#known.get(computer) ?? this.#recall(computer));
+      const created = this.#o.api.createSession(computer, request);
+      try {
+        // Every stream waits for admission. A remembered placement lets the
+        // stream open while the create is pending, but a refused create
+        // still ends the wait immediately.
+        const admitted: Promise<unknown> =
+          remembered === undefined
+            ? Promise.all([ready, created])
+            : new Promise<void>((resolve, reject) => {
+                void ready.then(resolve, reject);
+                void created.catch(reject);
+              });
+        await abortable(admitted, closing);
+        closing.throwIfAborted();
+      } catch (error) {
+        // No stream has opened. A grant that arrives after the failure is
+        // still ours to release.
+        void created
+          .then((s) => this.#o.api.cancelSession(computer, s.id))
+          .catch(() => undefined);
+        throw error;
+      }
+      // A pending answer bound to its Activation carries its endpoint as a
+      // ready one does; the endpoint holds the stream until the grant is
+      // installed, so either is connected to at once. Only a pending answer
+      // without its endpoint is read again, until the session is bound.
+      const placed = (session: ServedSession): ComputerSessionEndpoint => {
+        const endpoint = sessionEndpoint(session);
+        this.#remember(computer, endpoint);
+        this.#track(computer, session.id);
+        return endpoint;
+      };
+      let pending: PendingOpen | undefined;
+      const answered = created.then((initial) => {
+        if (!unbound(initial)) return placed(initial);
+        const stop = new AbortController();
+        const signal = AbortSignal.any([closing, stop.signal]);
+        const read = this.#bound(computer, initial, signal);
+        if (
+          remembered !== undefined &&
+          (open.mode === "shell" || open.mode === "exec") &&
+          initial.computer === computer &&
+          initial.spec.idempotencyKey === requestID &&
+          initial.spec.endpoint?.mode === open.mode
+        ) {
+          pending = {
+            stop,
+            closing,
+            reopen: async () => {
+              // Keep this connection's dock through the detached interval.
+              const state = this.#docks.get(connection.dock);
+              if (state) state.streams++;
+              try {
+                const bound = await read;
+                const endpoint = bound.status.endpoint;
+                if (
+                  bound.status.phase !== "ready" ||
+                  bound.spec.endpoint?.mode !== open.mode ||
+                  endpoint?.requestId !== requestID ||
+                  endpoint.mode !== open.mode ||
+                  endpoint.epoch !== connection.epoch ||
+                  endpoint.placement.node !== connection.node
+                ) {
+                  // The original refusal remains the answer while the
+                  // connector is open; a closed connector reads this error.
+                  throw new Error(
+                    "the pending session is not ready on this connection",
+                  );
+                }
+                await this.#replacePath(
+                  connection,
+                  requestID,
+                  open,
+                  session,
+                  signal,
+                );
+              } finally {
+                this.#released(state);
+              }
+            },
+          };
+        }
+        return read.then(placed);
+      });
+      answered.catch(() => undefined);
+      // A session event for this session makes the read that tells whether it
+      // failed at once, while its connection is made and its stream answered.
+      const failure = this.#endedOnEvent(computer, created);
+      const watched = Promise.race([answered, failure.ended]);
+      watched.catch(() => undefined);
+      // The client connects where it last saw the Computer; with no place
+      // known it waits for the create. The endpoint's certificate must name
+      // an Activation epoch at least the one known, so a command never
+      // reaches an earlier Activation.
+      const known = this.#known.get(computer) ?? remembered ?? (await answered);
+      const limit = { at: 0 };
+      const connect = (
+        at: ComputerSessionEndpoint,
+        fresh = false,
+      ): Promise<Connection> => {
+        if (held !== this.#current) {
+          this.#released(held);
+          held = this.#reserve();
+        }
+        return this.#establish(computer, target, at, watched, limit, fresh);
+      };
+      const stream = (): Promise<SessionStream> =>
+        this.#stream(computer, target, connection, requestID, open, created);
+      let connection: Connection;
+      let session: SessionStream;
+      try {
+        try {
+          // A create that answers another place ends the attempt on the
+          // remembered one at once.
+          connection = await connect(known);
+        } catch (first) {
+          // Without a certificate no other place can be reached either.
+          if (first instanceof CreateFailure || first === this.#failure)
+            throw first;
+          // The place the client knew is stale: the create says where it is.
+          const endpoint = await watched;
+          if (sameEndpoint(endpoint, known)) throw first;
+          connection = await connect(endpoint, true);
+        }
+        try {
+          session = await stream();
+        } catch (error) {
+          // A connection that closed before the stream could be opened on it
+          // carried nothing of the session: the open connects once more.
+          if (!connection.closed) throw error;
+          connection = await connect(this.#known.get(computer) ?? known, true);
+          session = await stream();
+        }
+      } catch (error) {
+        failure.stop();
+        throw await this.#unopened(computer, created, error);
+      }
+      // An open that waits until the machine is ready sets no limit of its
+      // own on the endpoint's answer, which comes only once the machine is
+      // ready or the endpoint's own hold has passed.
+      if (open.waitUntilReady !== true) {
+        session.answerBy(limit.at, () => this.#late(computer, created));
+      }
+      // Resume idle upkeep only once the endpoint has answered the open.
+      session.onSettled((opened) => {
+        failure.stop();
+        const state = this.#current;
+        if (opened && state?.idle) {
+          state.idle = false;
+          this.#schedule(state, 0);
+        } else if (opened && !state) this.#redock();
+      });
+      failure.ended.catch((error: unknown) => {
+        session.fail(error);
+      });
+      created.then(
+        (served) => {
+          session.served(served.id, pending);
+        },
+        (error: unknown) => {
+          session.fail(error);
+        },
+      );
+      // The answer names where the session's grant is installed, which
+      // decides whether a stream not yet answered is sent again there. A
+      // stream sent before the answer is ended at once by a session that
+      // ended before it opened, as a refused create ends it.
+      answered.then(
+        (endpoint) => {
+          session.answered(endpoint);
+        },
+        (error: unknown) => {
+          session.unanswered(error);
+        },
+      );
+      return session;
+    } finally {
+      this.#opening--;
+      this.#released(held);
+    }
+  }
+
+  /** The valid create of the session `requestID` names, at `endpoint`. */
+  #createFor(
+    requestID: string,
+    endpoint: NonNullable<CreateComputerSessionRequest["endpoint"]>,
+  ): CreateComputerSessionRequest {
     const request: CreateComputerSessionRequest = {
       operation: "shell",
       attachment: "endpoint",
-      endpoint: {
-        mode: open.mode,
-        ...(open.quietBoot === true ? { quietBoot: true } : {}),
-      },
+      endpoint,
       idempotencyKey: requestID,
       client: this.#o.client ?? "sdk",
     };
     validateCreateComputerSessionRequest(request);
-    const closing = this.#closing.signal;
-    const { ready } = await this.#admission();
-    // A desktop's stream opens only once its session is created, so a
-    // desktop that IDYL refuses never reaches the endpoint. It waits for the
-    // create as an open with no remembered placement does.
-    const remembered =
-      open.mode === "desktop"
-        ? undefined
-        : (this.#known.get(computer) ?? this.#recall(computer));
-    const created = this.#o.api.createSession(computer, request);
-    try {
-      // Every stream waits for admission. A remembered placement lets the
-      // stream open while the create is pending, but a refused create
-      // still ends the wait immediately.
-      const admitted: Promise<unknown> =
-        remembered === undefined
-          ? Promise.all([ready, created])
-          : new Promise<void>((resolve, reject) => {
-              void ready.then(resolve, reject);
-              void created.catch(reject);
-            });
-      await abortable(admitted, closing);
-      closing.throwIfAborted();
-    } catch (error) {
-      // No stream has opened. A grant that arrives after the failure is
-      // still ours to release.
-      void created
-        .then((s) => this.#o.api.cancelSession(computer, s.id))
-        .catch(() => undefined);
-      throw error;
-    }
-    // A pending answer bound to its Activation carries its endpoint as a
-    // ready one does; the endpoint holds the stream until the grant is
-    // installed, so either is connected to at once. Only a pending answer
-    // without its endpoint is read again, until the session is bound.
-    const placed = (session: ServedSession): ComputerSessionEndpoint => {
-      const endpoint = session.status.endpoint;
-      if (endpoint === undefined) {
-        const phase = session.status.phase;
-        if (isEndedPhase(phase)) {
-          throw new ComputerSessionEndedError({
-            session: session.id,
-            phase,
-            ...(session.status.reason === undefined
-              ? {}
-              : { reason: session.status.reason }),
-          });
-        }
-        throw new Error("the session was created without its endpoint");
-      }
-      this.#remember(computer, endpoint);
-      this.#track(computer, session.id);
-      return endpoint;
-    };
-    let pending: PendingOpen | undefined;
-    const answered = created.then((initial) => {
-      if (!unbound(initial)) return placed(initial);
-      const stop = new AbortController();
-      const signal = AbortSignal.any([closing, stop.signal]);
-      const read = this.#bound(computer, initial, signal);
-      if (
-        remembered !== undefined &&
-        (open.mode === "shell" || open.mode === "exec") &&
-        initial.computer === computer &&
-        initial.spec.idempotencyKey === requestID &&
-        initial.spec.endpoint?.mode === open.mode
-      ) {
-        pending = {
-          stop,
-          closing,
-          reopen: async () => {
-            const bound = await read;
-            const endpoint = bound.status.endpoint;
-            if (
-              bound.status.phase !== "ready" ||
-              bound.spec.endpoint?.mode !== open.mode ||
-              endpoint?.requestId !== requestID ||
-              endpoint.mode !== open.mode ||
-              endpoint.epoch !== connection.epoch ||
-              endpoint.placement.node !== connection.node
-            ) {
-              // The original refusal remains the answer.
-              throw new Error();
-            }
-            await this.#replacePath(
-              connection,
-              requestID,
-              open,
-              session,
-              signal,
-            );
-          },
-        };
-      }
-      return read.then(placed);
-    });
-    answered.catch(() => undefined);
-    // A session event for this session makes the read that tells whether it
-    // failed at once, while its connection is made and its stream answered.
-    const failure = this.#endedOnEvent(computer, created);
-    const watched = Promise.race([answered, failure.ended]);
-    watched.catch(() => undefined);
-    // The client connects where it last saw the Computer; with no place
-    // known it waits for the create. The endpoint's certificate must name
-    // an Activation epoch at least the one known, so a command never
-    // reaches an earlier Activation.
-    const known = this.#known.get(computer) ?? remembered ?? (await answered);
-    let connection: Connection;
-    let deadline = Date.now() + OPEN_WAIT_MS;
-    try {
-      try {
-        // A create that answers another place ends the attempt on the
-        // remembered one at once.
-        connection = await this.#establish(
-          computer,
-          target,
-          known,
-          watched,
-          deadline,
-          false,
-          (endpoint) => !sameEndpoint(endpoint, known),
-        );
-      } catch (first) {
-        if (first instanceof CreateFailure) throw first;
-        // The place the client knew is stale: the create says where it is.
-        const endpoint = await watched;
-        if (sameEndpoint(endpoint, known)) throw first;
-        deadline = Date.now() + OPEN_WAIT_MS;
-        connection = await this.#establish(
-          computer,
-          target,
-          endpoint,
-          watched,
-          deadline,
-          true,
-        );
-      }
-    } catch (error) {
-      failure.stop();
-      throw await this.#unopened(computer, created, error);
-    }
-    let session: SessionStream;
-    try {
-      session = await this.#stream(
-        computer,
-        target,
-        connection,
-        requestID,
-        open,
-        created,
-      );
-    } catch (error) {
-      try {
-        // A connection that closed before the stream could be opened on it
-        // carried nothing of the session: the open connects once more.
-        if (!connection.closed) throw error;
-        connection = await this.#establish(
-          computer,
-          target,
-          this.#known.get(computer) ?? known,
-          watched,
-          deadline,
-          true,
-        );
-        session = await this.#stream(
-          computer,
-          target,
-          connection,
-          requestID,
-          open,
-          created,
-        );
-      } catch (again) {
-        failure.stop();
-        throw await this.#unopened(computer, created, again);
-      }
-    }
-    // An open that waits until the machine is ready sets no limit of its
-    // own on the endpoint's answer, which comes only once the machine is
-    // ready or the endpoint's own hold has passed.
-    if (open.waitUntilReady !== true) {
-      session.answerBy(deadline, () => this.#late(computer, created));
-    }
-    session.onSettled(failure.stop);
-    failure.ended.catch((error: unknown) => {
-      session.fail(error);
-    });
-    created.then(
-      (served) => {
-        session.served(served.id, pending);
-      },
-      (error: unknown) => {
-        session.fail(error);
-      },
-    );
-    // The answer names where the session's grant is installed, which
-    // decides whether a stream not yet answered is sent again there. A
-    // stream sent before the answer is ended at once by a session that
-    // ended before it opened, as a refused create ends it.
-    answered.then(
-      (endpoint) => {
-        session.answered(endpoint);
-      },
-      (error: unknown) => {
-        session.unanswered(error);
-      },
-    );
-    return session;
+    return request;
   }
 
   /**
@@ -1408,7 +1493,7 @@ class Connector implements ComputerConnector {
     const closing = this.#closing.signal;
     for (let attempt = 0; ; attempt++) {
       const startup = this.#startup();
-      const ready = this.ready();
+      const ready = this.#listen(startup.docked);
       await abortable(startup.canCreate, closing);
       closing.throwIfAborted();
       if (this.#ready === startup) return { ready };
@@ -1454,8 +1539,9 @@ class Connector implements ComputerConnector {
     created: Promise<ServedSession>,
     signal: AbortSignal,
   ): Promise<void> {
-    let dialed: Promise<Connection> | undefined;
-    let established = false;
+    // The connection made here, until it is established.
+    let dialed = undefined as Promise<Connection> | undefined;
+    let held = this.#reserve();
     try {
       let connection = await this.#serving(
         computer,
@@ -1465,22 +1551,21 @@ class Connector implements ComputerConnector {
         signal,
       );
       if (connection === undefined) {
-        const opened = this.#connection(computer, target, endpoint, true);
-        dialed = opened;
-        connection = await abortable<Connection>(
-          opened.then(async (c) => {
-            await c.established;
-            return c;
+        this.#released(held);
+        held = this.#reserve();
+        connection = await abortable(
+          this.#reach(computer, target, endpoint, true, (opened) => {
+            dialed = opened;
+            signal.throwIfAborted();
           }),
           signal,
         );
-        established = true;
+        dialed = undefined;
         if (!from.closed) this.#drop(computer, target, Promise.resolve(from));
       }
       await this.#replacePath(connection, requestID, open, session, signal);
     } catch (error) {
-      if (dialed !== undefined && !established)
-        this.#drop(computer, target, dialed);
+      if (dialed) this.#drop(computer, target, dialed);
       if (!signal.aborted) throw await this.#unopened(computer, created, error);
       void created
         .then((served) => {
@@ -1489,6 +1574,8 @@ class Connector implements ComputerConnector {
         })
         .catch(() => undefined);
       throw error;
+    } finally {
+      this.#released(held);
     }
   }
 
@@ -1524,62 +1611,89 @@ class Connector implements ComputerConnector {
   }
 
   /**
+   * Connects to the Computer at `at`, telling `began` of each connection it
+   * starts, and resolves once one is established. When the dock ends first,
+   * or its certificate does, the connection has carried nothing of a
+   * session, so it is made once more on a current dock.
+   */
+  async #reach(
+    computer: string,
+    target: ConnectionTarget,
+    at: ComputerSessionEndpoint,
+    fresh: boolean,
+    began: (opened: Promise<Connection>) => void,
+  ): Promise<Connection> {
+    for (let again = false; ; again = true) {
+      try {
+        const opened = this.#connection(computer, target, at, fresh);
+        began(opened);
+        const connection = await opened;
+        await connection.established;
+        return connection;
+      } catch (error) {
+        if (again || !(error instanceof DockEnded)) throw error;
+      }
+    }
+  }
+
+  /**
    * Connects to the Computer at `at` and waits until the connection is
-   * established, or until `deadline`, in milliseconds since the epoch, when
-   * it rejects with a `TimeoutError` `DOMException` and the connection is
-   * closed, so the next open connects afresh. The session's create is
-   * watched beside it: a create that fails, or answers the session ended,
-   * ends the attempt at once with a {@link CreateFailure} carrying why.
+   * established. `limit.at`, in milliseconds since the epoch, is when the
+   * attempt runs out: it then rejects with a `TimeoutError` `DOMException`
+   * and the connection is closed, so the next open connects afresh. A
+   * connection made once more on another dock is an attempt of its own. The
+   * session's create is watched beside it: a create that fails, or answers
+   * the session ended, ends the attempt at once with a
+   * {@link CreateFailure} carrying why, and one that answers another place
+   * than `at` ends an attempt that is not `fresh`.
    */
   async #establish(
     computer: string,
     target: ConnectionTarget,
     at: ComputerSessionEndpoint,
     answered: Promise<ComputerSessionEndpoint>,
-    deadline: number,
+    limit: { at: number },
     fresh = false,
-    moved?: (endpoint: ComputerSessionEndpoint) => boolean,
   ): Promise<Connection> {
-    const opened = this.#connection(computer, target, at, fresh);
+    let latest: Promise<Connection> | undefined;
+    let over = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => {
-          reject(
-            new DOMException(
-              `the Computer connection was not established within ${String(OPEN_WAIT_MS)} ms`,
-              "TimeoutError",
-            ),
-          );
-        },
-        Math.max(0, deadline - Date.now()),
-      );
-    });
-    const refused = answered.then(
-      (endpoint) => {
-        if (moved?.(endpoint) === true) {
-          throw new Error("the create answered another place");
-        }
-        return new Promise<never>(() => undefined);
-      },
-      (cause: unknown) => {
-        throw new CreateFailure(cause);
-      },
-    );
     try {
-      return await Promise.race([
-        opened.then(async (connection) => {
-          await connection.established;
-          return connection;
-        }),
-        late,
-        refused,
-      ]);
+      return await new Promise<Connection>((resolve, reject) => {
+        answered.then(
+          (endpoint) => {
+            if (!fresh && !sameEndpoint(endpoint, at))
+              reject(new Error("the create answered another place"));
+          },
+          (cause: unknown) => {
+            reject(new CreateFailure(cause));
+          },
+        );
+        this.#reach(computer, target, at, fresh, (opened) => {
+          latest = opened;
+          // The attempt was given up while its dock was ending.
+          if (over) {
+            this.#drop(computer, target, opened);
+            throw new DockEnded();
+          }
+          clearTimeout(timer);
+          limit.at = Date.now() + OPEN_WAIT_MS;
+          timer = setTimeout(() => {
+            reject(
+              new DOMException(
+                `the Computer connection was not established within ${String(OPEN_WAIT_MS)} ms`,
+                "TimeoutError",
+              ),
+            );
+          }, OPEN_WAIT_MS);
+        }).then(resolve, reject);
+      });
     } catch (error) {
-      if (!(error instanceof CreateFailure))
-        this.#drop(computer, target, opened);
+      if (latest && !(error instanceof CreateFailure))
+        this.#drop(computer, target, latest);
       throw error;
     } finally {
+      over = true;
       clearTimeout(timer);
     }
   }
@@ -1663,12 +1777,8 @@ class Connector implements ComputerConnector {
     created: Promise<ServedSession>,
   ): Promise<unknown> {
     const served = await created.catch(() => undefined);
-    const ended =
-      served === undefined
-        ? undefined
-        : await this.#endedNow(computer, served.id);
     return (
-      ended ??
+      (served && (await this.#endedNow(computer, served.id))) ??
       new DOMException(
         `the endpoint did not answer the session's open within ${String(OPEN_WAIT_MS)} ms`,
         "TimeoutError",
@@ -1726,12 +1836,12 @@ class Connector implements ComputerConnector {
         connection.closed = true;
         this.#listeners.delete(connection.listener);
         for (const s of connection.streams.values()) s.ended(true);
+        this.#released(
+          this.#docks.get(connection.dock),
+          connection.streams.size,
+        );
         connection.streams.clear();
-        void this.#request({
-          type: "close-computer",
-          dock: connection.dock,
-          computer: connection.handle,
-        }).catch(() => undefined);
+        this.#closeComputer(connection.dock, connection.handle);
       },
       () => undefined,
     );
@@ -1827,13 +1937,18 @@ class Connector implements ComputerConnector {
   /** Ends every connection, the event stream and the dock. */
   close(): void {
     this.#changes.stop();
-    if (this.#renewer !== undefined) clearInterval(this.#renewer);
-    this.#renewer = undefined;
+    clearTimeout(this.#renewer);
     this.#closing.abort();
+    for (const stop of this.#reattaching.values()) stop();
     this.#closing = new AbortController();
-    void this.#ready?.docked
-      .then(({ dock }) => this.#request({ type: "close-dock", dock }))
-      .catch(() => undefined);
+    clearTimeout(this.#upkeep);
+    this.#ready = undefined;
+    this.#current = undefined;
+    this.#held = undefined;
+    this.#issued();
+    this.#connections.clear();
+    for (const dock of this.#docks.keys()) this.#closeDock(dock);
+    this.#docks.clear();
   }
 
   /** Starts the Worker once; resolves to its certificate request. */
@@ -1884,8 +1999,8 @@ class Connector implements ComputerConnector {
   }
 
   /** Verifies the signed trust for the client’s Zone and enforces its floor. */
-  async #verifiedTrust(): Promise<SessionTrust> {
-    const placed = await this.#o.api.sessionTrust();
+  async #verifiedTrust(signal?: AbortSignal): Promise<SessionTrust> {
+    const placed = await this.#o.api.sessionTrust(signal);
     if (placed.scope === "") {
       throw new SessionTrustError(
         "the client's placement names no session trust scope",
@@ -1902,22 +2017,221 @@ class Connector implements ComputerConnector {
     return verified;
   }
 
-  /** Each dock is admitted with a certificate issued for it. */
-  async #dock(
-    trust: Promise<SessionTrust>,
-    closing: AbortSignal,
-    backoff: Promise<void> | undefined,
-  ): Promise<Docked> {
-    if (backoff !== undefined) await backoff;
-    const certificate = await this.#o.api.certify(await this.#start());
-    const verified = await trust;
-    closing.throwIfAborted();
-    const owner = this.#ready;
-    const docked = this.#event(
-      (m) => m.type === "docked" || m.type === "dock-ended",
+  // Tends the current dock at `at`. One callback is armed at a time.
+  #schedule(state: Docked, at: number): void {
+    this.#later(at, () => {
+      if (this.#current === state) this.#tend(state);
+    });
+  }
+
+  #later(at: number, run: () => void): void {
+    clearTimeout(this.#upkeep);
+    this.#upkeep = setTimeout(run, Math.max(0, at - Date.now()));
+  }
+
+  #active(): boolean {
+    for (const dock of this.#docks.values()) if (dock.streams > 0) return true;
+    return this.#reattaching.size + this.#opening > 0;
+  }
+
+  // Reserve synchronously with connection selection. A successor may
+  // arrive before the lane, handshake or stream request answers.
+  #reserve(): Docked | undefined {
+    const state = this.#current;
+    if (state && state.streams++ === 0 && state.idle)
+      this.#schedule(state, state.certificate.notAfterMs - LAST_MS);
+    return state;
+  }
+
+  // Whether a lane or a Computer connection can be opened on the dock. The
+  // edge refuses both once the dock's certificate has ended. A stream inside
+  // a connection already made needs only the dock.
+  #admits(state: Docked): boolean {
+    return (
+      this.#docks.has(state.dock) && Date.now() < state.certificate.notAfterMs
     );
+  }
+
+  /** Renews, protects or retires the current dock, as its age asks. */
+  #tend(state: Docked): void {
+    const now = Date.now();
+    const end = state.certificate.notAfterMs;
+    // An open can hold a reservation on a dock that has just ended.
+    const active = state.streams > 0 || this.#active();
+    if (now >= end) {
+      this.#retire(state);
+      if (active) {
+        // An open still on its way docks for itself, and the background
+        // follows once its stream is answered.
+        if (!state.idle) this.#redock();
+      } else if (!this.#changes.observed) this.close();
+      return;
+    }
+    if (!active) {
+      // Keep the idle dock available. A session resumes upkeep without
+      // waiting for another certificate or handshake.
+      state.idle = true;
+      this.#schedule(state, end);
+      return;
+    }
+    const last = end - LAST_MS;
+    if (now >= last) {
+      this.#schedule(state, end);
+      if (state.protected) return;
+      // The edge keeps a dock's streams past the end once a successor was
+      // welcomed. The certificate in use admits one. This is no failure.
+      state.protected = true;
+      void this.#dock(state, state).catch(() => {
+        // A dock with sessions gets another try. An idle one that an open
+        // just woke gets this one alone.
+        if (this.#current !== state || state.idle) return;
+        state.protected = false;
+        const again = Math.max(this.#notBeforeMs, Date.now() + 9_000);
+        this.#schedule(state, Math.min(end, again));
+      });
+      return;
+    }
+    const due = Math.max(this.#again, this.#notBeforeMs);
+    const waits = due > now;
+    this.#schedule(state, waits ? Math.min(last, due) : last);
+    if (waits) return;
+    // End the request before the last opening is due.
+    void this.#dock(undefined, state, Math.min(LAST_MS, last - now)).catch(
+      (error: unknown) => {
+        if (this.#current !== state) return;
+        this.#failed(error);
+        this.#schedule(state, Math.min(last, this.#again));
+      },
+    );
+  }
+
+  /**
+   * Docks again in the background while a session is open without a current
+   * dock. After {@link BACKGROUND_TRIES} failures only work that needs the
+   * dock asks again.
+   */
+  #redock(): void {
+    clearTimeout(this.#upkeep);
+    if (this.#active() && this.#failures < BACKGROUND_TRIES)
+      this.#later(this.#again, () => {
+        if (this.#active()) void this.#state(0).catch(() => undefined);
+      });
+  }
+
+  /** A certificate request succeeded, or nothing is left to renew. */
+  #issued(): void {
+    this.#failure = undefined;
+    this.#failures = this.#again = 0;
+    this.#needed = Date.now() + RENEW_EVERY_MS;
+  }
+
+  /** A certificate request failed. One request serves whoever waits. */
+  #failed(error: unknown): void {
+    this.#failure = asError(error);
+    const drawn = 0.5 + Math.random() / 2;
+    const pause =
+      Math.min(
+        (this.#current ? RENEW_PAUSE_MS : FIRST_PAUSE_MS) *
+          2 ** this.#failures++,
+        RENEW_PAUSE_MAX_MS,
+      ) * drawn;
+    const asked = retryAfter(error);
+    let wait = Math.min(pause, NEEDED_PAUSE_MAX_MS * drawn);
+    // Spread a shared deadline in proportion to it.
+    if (asked > wait)
+      wait = asked + (Math.random() * Math.min(asked, RENEW_PAUSE_MAX_MS)) / 2;
+    const now = Date.now();
+    this.#needed = now + wait;
+    this.#again = now + Math.max(wait, pause);
+  }
+
+  // Takes no more work on the dock, and closes it with its last stream. The
+  // pace of a renewal ends with the dock it was for. What the issuer asked
+  // for still holds.
+  #retire(state: Docked): void {
+    if (this.#current === state) {
+      this.#ready = undefined;
+      this.#current = undefined;
+      this.#connections.clear();
+      this.#failures = 0;
+      this.#again = this.#needed;
+      clearTimeout(this.#upkeep);
+    }
+    if (
+      state.streams === 0 &&
+      (!this.#changes.observed || this.#changes.dock !== state.dock) &&
+      this.#docks.delete(state.dock)
+    )
+      this.#closeDock(state.dock);
+  }
+
+  #closeDock(dock: number): void {
+    this.#tell({ type: "close-dock", dock });
+  }
+
+  #closeComputer(dock: number, computer: number): void {
+    this.#tell({ type: "close-computer", dock, computer });
+  }
+
+  #released(state: Docked | undefined, count = 1): void {
+    if (!state) return;
+    state.streams -= count;
+    if (this.#current !== state && state.streams === 0) this.#retire(state);
+  }
+
+  /**
+   * Opens a dock on `held`, or on credentials asked for within `limitMs`,
+   * as the successor of `previous` when there is one.
+   */
+  async #dock(
+    held: Credentials | undefined,
+    previous?: Docked,
+    limitMs = LAST_MS,
+    trust?: Promise<SessionTrust>,
+    backoff?: Promise<void>,
+  ): Promise<Docked> {
+    const closing = this.#closing.signal;
+    // Trust can fail while the edge is still deferring admission, or the
+    // Worker still starting.
+    void trust?.catch(() => undefined);
+    await backoff;
+    let credentials = held;
+    if (credentials === undefined) {
+      const request = await this.#start();
+      const attempt = managedSignal(
+        closing,
+        limitMs,
+        "client certificate renewal timed out",
+      );
+      try {
+        const [certificate, verified] = await abortable(
+          Promise.all([
+            this.#o.api.certify(request, attempt.signal),
+            trust ?? this.#verifiedTrust(attempt.signal),
+          ]),
+          attempt.signal,
+        );
+        credentials = { certificate, trust: verified };
+      } finally {
+        attempt.cleanup();
+      }
+      // Keep them even if the dock they were for has ended meanwhile.
+      this.#held = credentials;
+      this.#issued();
+    }
+    closing.throwIfAborted();
+    const { certificate, trust: verified } = credentials;
+    const received = Date.now();
+    if (
+      this.#current !== previous ||
+      certificate.notAfterMs <= received ||
+      verified.expiresAtMs <= received
+    )
+      throw new Error("the credentials for the dock expired or changed");
+    const since = this.#seq;
     const dock = (await this.#request({
       type: "dock",
+      ...present("predecessor", previous?.dock),
       url:
         this.#o.edgeUrl?.(verified.zone) ??
         verified.dataFabric.browserEndpoint ??
@@ -1929,32 +2243,63 @@ class Connector implements ComputerConnector {
       lease: certificate.admissionLease,
       keepaliveMs: KEEPALIVE_MS,
     })) as number;
-    const outcome = await docked;
+    const outcome = await this.#event<
+      Extract<WorkerToPage, { type: "docked" | "dock-ended" }>
+    >(
+      (m) =>
+        onDock(m, dock) && (m.type === "docked" || m.type === "dock-ended"),
+      since,
+    );
     if (outcome.type === "dock-ended") {
-      if (owner === this.#ready) this.#ready = undefined;
       this.#ended(outcome);
       throw new Error(`the dock ended: ${outcome.reason}`);
     }
-    const serviceLaneProfile =
-      outcome.type === "docked" ? outcome.serviceLaneProfile : "";
+    if (closing.aborted || previous !== this.#current) {
+      this.#closeDock(dock);
+      throw new Error("the credentials for the dock expired or changed");
+    }
+    if (held !== undefined && previous !== undefined) {
+      // Only the predecessor is protected at their common deadline.
+      // It stays open for new streams until then. The empty successor
+      // has served its purpose as soon as its welcome arrives.
+      this.#closeDock(dock);
+      return previous;
+    }
+    const state: Docked = {
+      dock,
+      trust: verified,
+      certificate,
+      streams: 0,
+      serviceLaneProfile: outcome.serviceLaneProfile,
+    };
+    this.#docks.set(dock, state);
+    this.#current = state;
+    this.#refused = false;
+    if (previous !== undefined) {
+      this.#connections.clear();
+      this.#ready = {
+        canCreate: Promise.resolve(),
+        docked: Promise.resolve(state),
+      };
+      this.#retire(previous);
+    }
     const ending = (m: WorkerToPage): void => {
       if (m.type !== "dock-ended" || m.dock !== dock) return;
       this.#listeners.delete(ending);
-      if (owner === this.#ready) this.#ready = undefined;
+      this.#docks.delete(dock);
+      if (this.#current === state) {
+        // The edge can end a dock with its certificate before the timer runs.
+        if (Date.now() < certificate.notAfterMs) this.#retire(state);
+        else this.#tend(state);
+      }
       this.#ended(m);
     };
     this.#listeners.add(ending);
-    if (!closing.aborted) {
-      this.#renewer ??= setInterval(() => {
-        this.#renew();
-      }, this.#o.renewEveryMs ?? RENEW_EVERY_MS);
-    }
-    return {
-      dock,
-      trust: verified,
-      chain: certificate.chain,
-      serviceLaneProfile,
-    };
+    // Sessions may have gone unrenewed while no dock could be reached.
+    if (previous === undefined) void this.#renew();
+    const life = certificate.notAfterMs - received;
+    this.#schedule(state, received + life * (0.45 + Math.random() / 10));
+    return state;
   }
 
   /**
@@ -1967,23 +2312,8 @@ class Connector implements ComputerConnector {
     if (m.retryAfterMs !== undefined) {
       this.#notBeforeMs = Date.now() + m.retryAfterMs;
     }
-    for (const key of [...this.#lanes.keys()]) {
+    for (const key of this.#lanes.keys()) {
       if (key.startsWith(`${String(m.dock)} `)) this.#lanes.delete(key);
-    }
-    for (const [key, opened] of [...this.#connections]) {
-      void opened.then(
-        (connection) => {
-          if (connection.dock !== m.dock) return;
-          connection.closed = true;
-          this.#listeners.delete(connection.listener);
-          for (const s of connection.streams.values()) s.ended(true);
-          connection.streams.clear();
-          if (this.#connections.get(key) === opened) {
-            this.#connections.delete(key);
-          }
-        },
-        () => undefined,
-      );
     }
   }
 
@@ -2013,48 +2343,73 @@ class Connector implements ComputerConnector {
   }
 
   /**
-   * Renews every session the page holds. A session the platform does not
-   * know or holds as final is never renewed again; its stream is left to
-   * the endpoint, which ends it when its permit runs out, so output still
-   * on the way, such as a command's exit and save result, is not cut off. A
-   * session whose renewal failed for any other reason is renewed at the
-   * next interval. A session being reattached is renewed as any other, and
-   * its reattach is given up once the platform no longer holds it.
+   * Renews every session the page holds, and again each minute. A session
+   * the platform does not know or holds as final is never renewed again; its
+   * stream is left to the endpoint, which ends it when its permit runs out,
+   * so output still on the way, such as a command's exit and save result, is
+   * not cut off. After a renewal that failed for any other reason the next
+   * follows within seconds, after a pause whose bound starts at `pause` and
+   * doubles up to {@link NEEDED_PAUSE_MAX_MS}, so a permit outlasts a
+   * network that was away. A session being reattached is renewed as any
+   * other, and its reattach is given up once the platform no longer holds it.
    */
-  #renew(): void {
-    for (const [computer, sessions] of this.#sessions) {
-      if (sessions.size === 0) continue;
-      void this.#o.api.renewSessions(computer, [...sessions]).then(
-        (over) => {
-          for (const session of over) {
-            sessions.delete(session);
-            this.#reattaching.get(`${computer} ${session}`)?.();
-          }
-        },
-        () => undefined,
-      );
-    }
+  async #renew(pause = FIRST_PAUSE_MS): Promise<void> {
+    const closing = this.#closing.signal;
+    const again = (wait: number, next?: number): void => {
+      if (closing.aborted) return;
+      clearTimeout(this.#renewer);
+      this.#renewer = setTimeout(() => {
+        void this.#renew(next);
+      }, wait);
+    };
+    // A renewal that is never answered holds up no later one.
+    again(RENEW_EVERY_MS);
+    let wait = RENEW_EVERY_MS;
+    let next: number | undefined;
+    await Promise.all(
+      Array.from(this.#sessions, async ([computer, sessions]) => {
+        if (sessions.size === 0) return;
+        await this.#o.api.renewSessions(computer, [...sessions], (id) => {
+          sessions.delete(id);
+          this.#reattaching.get(`${computer} ${id}`)?.();
+        });
+      }),
+    ).catch((error: unknown) => {
+      wait = reattachPause(pause, error);
+      next = Math.min(2 * pause, NEEDED_PAUSE_MAX_MS);
+    });
+    // Set from an answer, not from the timer before it: a browser holds a
+    // hidden page's chain of timers back to one a minute.
+    again(wait, next);
   }
 
   /**
    * Connections to the same machine share a lane until it drains or ends.
    * Each lane belongs to the dock that opened it.
    */
-  #lane({ dock, trust }: Docked, node: string): Promise<Lane> {
+  #lane(state: Docked, node: string): Promise<Lane> {
+    const { dock, trust } = state;
+    if (!this.#admits(state))
+      return Promise.reject(new Error("the dock ended"));
     const principal = `spiffe://${trust.zone}.zone.${this.#o.network}/node/${node}/data-dock`;
     // Lanes are the dock's: keyed by it, so a later dock opens its own.
     const key = `${String(dock)} ${principal}`;
     let lane = this.#lanes.get(key);
     if (lane === undefined) {
       lane = (async () => {
-        const since = this.#mark();
+        const since = this.#seq;
         const handle = (await this.#request({
           type: "open-lane",
           dock,
           principal,
         })) as number;
         // The lane ends with its dock, which the Worker reports only once.
-        const outcome = await this.#event(
+        const outcome = await this.#event<
+          Extract<
+            WorkerToPage,
+            { type: "lane-ready" | "lane-ended" | "dock-ended" }
+          >
+        >(
           (m) =>
             onDock(m, dock) &&
             (((m.type === "lane-ready" || m.type === "lane-ended") &&
@@ -2062,7 +2417,7 @@ class Connector implements ComputerConnector {
               m.type === "dock-ended"),
           since,
         );
-        if (outcome.type === "lane-ended" || outcome.type === "dock-ended") {
+        if (outcome.type !== "lane-ready") {
           throw new Error(
             `the lane to the Computer's machine ended: ${outcome.reason}`,
           );
@@ -2102,12 +2457,25 @@ class Connector implements ComputerConnector {
     if (current !== undefined && !fresh) return current;
     const opened = (async () => {
       const closing = this.#closing.signal;
-      const owner = this.#startup();
-      const state = await owner.docked;
-      const { dock, trust, chain } = state;
+      const state = await this.#startup().docked;
+      // What fails once the dock admits no more work was never carried.
+      // The edge refuses work on a protected dock from its own clock's end
+      // of the certificate, which can come before this one's.
+      const failed = (error: unknown): never => {
+        if (closing.aborted || (this.#admits(state) && !state.protected))
+          throw error;
+        this.#retire(state);
+        throw new DockEnded("the dock ended", { cause: error });
+      };
+      const {
+        dock,
+        trust,
+        certificate: { chain },
+      } = state;
       const node = at.placement.node;
-      const openOn = (lane: number): Promise<number> =>
-        this.#request({
+      const openOn = async (lane: number): Promise<number> => {
+        if (!this.#admits(state)) throw new Error("the dock ended");
+        return (await this.#request({
           type: "open-computer",
           dock,
           lane,
@@ -2121,8 +2489,13 @@ class Connector implements ComputerConnector {
           computer,
           minEpoch: String(at.epoch),
           target,
-        }) as Promise<number>;
-      const outcome = (handle: number, since: number): Promise<WorkerToPage> =>
+        })) as number;
+      };
+      type Outcome = Extract<
+        WorkerToPage,
+        { type: "computer-established" | "computer-ended" | "dock-ended" }
+      >;
+      const outcome = (handle: number, since: number): Promise<Outcome> =>
         this.#event(
           (m) =>
             onDock(m, dock) &&
@@ -2132,43 +2505,33 @@ class Connector implements ComputerConnector {
               m.type === "dock-ended"),
           since,
         );
-      const lane = await this.#lane(state, node);
-      const since = this.#mark();
-      const handle = await openOn(lane.handle);
+      const lane = await this.#lane(state, node).catch(failed);
+      const since = this.#seq;
+      const handle = await openOn(lane.handle).catch(failed);
       const streams = new Map<number, SessionStream>();
-      const result = (m: WorkerToPage): number => {
+      const result = (m: Outcome): number => {
         if (
           m.type === "computer-ended" &&
           m.refusal === DATA_DOCK_ENDPOINT_UNAVAILABLE
         ) {
           throw new ComputerEndpointUnavailableError();
         }
-        if (m.type === "computer-ended" || m.type === "dock-ended") {
+        if (m.type !== "computer-established") {
           throw new Error(`the Computer connection ended: ${m.reason}`);
         }
-        const epoch = Number(m.type === "computer-established" ? m.epoch : 0);
-        connection.epoch = epoch;
-        return epoch;
+        return (connection.epoch = Number(m.epoch));
       };
       // A draining lane still serves its open connections. Only the
       // refused connection moves, before it carries any command.
       const redial = async (): Promise<number> => {
         lane.forget();
-        // The dock or connector can end in the same turn as the reset,
-        // before the connection itself is marked closed.
-        const closed = (): boolean =>
-          connection.closed || closing.aborted || this.#ready !== owner;
-        if (closed()) throw new Error("the Computer connection was closed");
+        // A dock or connector that ended in the same turn as the reset opens
+        // no lane. An attempt given up meanwhile closes what it opened.
         const next = await this.#lane(state, node);
-        if (closed()) throw new Error("the Computer connection was closed");
-        const from = this.#mark();
+        const from = this.#seq;
         const again = await openOn(next.handle);
-        if (closed()) {
-          void this.#request({
-            type: "close-computer",
-            dock,
-            computer: again,
-          }).catch(() => undefined);
+        if (connection.closed) {
+          this.#closeComputer(dock, again);
           throw new Error("the Computer connection was closed");
         }
         connection.handle = again;
@@ -2176,9 +2539,9 @@ class Connector implements ComputerConnector {
         if (drained(second)) next.forget();
         return result(second);
       };
-      const established = outcome(handle, since).then((m) =>
-        drained(m) ? redial() : result(m),
-      );
+      const established = outcome(handle, since)
+        .then((m) => (drained(m) ? redial() : result(m)))
+        .catch(failed);
       const forget = (): void => {
         connection.closed = true;
         this.#listeners.delete(listener);
@@ -2195,15 +2558,17 @@ class Connector implements ComputerConnector {
         if (m.type === "data" && m.computer === current) {
           streams.get(m.stream)?.receive(m.bytes);
         } else if (m.type === "stream-ended" && m.computer === current) {
-          streams.get(m.stream)?.ended(m.broken);
-          streams.delete(m.stream);
+          streams.get(m.stream)?.ended(m.broken, closing.aborted);
+          if (streams.delete(m.stream)) this.#released(state);
         } else if (
-          m.type === "computer-ended" &&
-          m.computer === current &&
-          !(current === handle && drained(m))
+          m.type === "dock-ended" ||
+          (m.type === "computer-ended" &&
+            m.computer === current &&
+            !(current === handle && drained(m)))
         ) {
           forget();
-          for (const s of streams.values()) s.ended(true);
+          for (const s of streams.values()) s.ended(true, closing.aborted);
+          this.#released(state, streams.size);
           streams.clear();
         }
       };
@@ -2334,14 +2699,10 @@ class Connector implements ComputerConnector {
       Date.now() - grant.at > REATTACH_CREATE_EVERY_MS
     ) {
       const requestID = crypto.randomUUID();
-      const request: CreateComputerSessionRequest = {
-        operation: "shell",
-        attachment: "endpoint",
-        endpoint: { mode: "reattach", session: id },
-        idempotencyKey: requestID,
-        client: this.#o.client ?? "sdk",
-      };
-      validateCreateComputerSessionRequest(request);
+      const request = this.#createFor(requestID, {
+        mode: "reattach",
+        session: id,
+      });
       const { ready } = await abortable(this.#admission(), halt);
       const created = this.#o.api.createSession(computer, request);
       const answered = (async (): Promise<GrantAnswer> => {
@@ -2350,20 +2711,7 @@ class Connector implements ComputerConnector {
           const bound = unbound(first)
             ? await this.#bound(computer, first)
             : first;
-          const endpoint = bound.status.endpoint;
-          if (endpoint === undefined) {
-            const phase = bound.status.phase;
-            if (isEndedPhase(phase)) {
-              throw new ComputerSessionEndedError({
-                session: bound.id,
-                phase,
-                ...(bound.status.reason === undefined
-                  ? {}
-                  : { reason: bound.status.reason }),
-              });
-            }
-            throw new Error("the session was created without its endpoint");
-          }
+          const endpoint = sessionEndpoint(bound);
           this.#remember(computer, endpoint);
           return { requestID, endpoint };
         } catch (cause) {
@@ -2377,28 +2725,33 @@ class Connector implements ComputerConnector {
     const answered = grant.answered;
     try {
       const { requestID, endpoint } = await abortable(answered, halt);
-      const deadline = Date.now() + OPEN_WAIT_MS;
-      const connection = await abortable(
-        this.#establish(
-          computer,
-          target,
-          endpoint,
-          answered.then((a) => a.endpoint),
-          deadline,
-        ),
-        halt,
-      );
-      const path = await abortable(this.#openPath(connection), halt);
-      connection.streams.set(path.stream, session);
-      await session.resumeOn(
-        path,
-        encodeFrame({
-          type: "open",
-          ...reattachFrame(requestID, open.mode, id, cursor),
-        }),
-        deadline,
-        halt,
-      );
+      const limit = { at: 0 };
+      const held = this.#reserve();
+      try {
+        const connection = await abortable(
+          this.#establish(
+            computer,
+            target,
+            endpoint,
+            answered.then((a) => a.endpoint),
+            limit,
+          ),
+          halt,
+        );
+        const path = await abortable(this.#openPath(connection, halt), halt);
+        connection.streams.set(path.stream, session);
+        await session.resumeOn(
+          path,
+          encodeFrame({
+            type: "open",
+            ...reattachFrame(requestID, open.mode, id, cursor),
+          }),
+          limit.at,
+          halt,
+        );
+      } finally {
+        this.#released(held);
+      }
       // A grant serves one reattach: the next loss creates another, so no
       // request ID is sent twice.
       if (grant.answered === answered) grant.answered = undefined;
@@ -2411,7 +2764,7 @@ class Connector implements ComputerConnector {
       }
       // The connector was closed: nothing is reattached after that.
       if (halt.aborted && !signal.aborted) throw new ConnectorClosed();
-      throw error instanceof CreateFailure ? asCause(error) : error;
+      throw asCause(error);
     }
   }
 
@@ -2432,70 +2785,70 @@ class Connector implements ComputerConnector {
     if (!isComputerSessionId(id)) return;
     const closing = this.#closing.signal;
     const requestID = crypto.randomUUID();
-    const request: CreateComputerSessionRequest = {
-      operation: "shell",
-      attachment: "endpoint",
-      endpoint: { mode: "reattach", session: id },
-      idempotencyKey: requestID,
-      client: this.#o.client ?? "sdk",
-    };
-    validateCreateComputerSessionRequest(request);
+    const request = this.#createFor(requestID, {
+      mode: "reattach",
+      session: id,
+    });
     const { ready } = await this.#admission();
     const created = this.#o.api.createSession(computer, request);
-    await abortable(Promise.all([ready, created]), closing);
-    const first = await created;
-    const bound = unbound(first) ? await this.#bound(computer, first) : first;
-    const endpoint = bound.status.endpoint;
-    if (endpoint === undefined) return;
-    const deadline = Date.now() + OPEN_WAIT_MS;
-    const connection = await this.#establish(
-      computer,
-      target,
-      endpoint,
-      Promise.resolve(endpoint),
-      deadline,
+    const [, first] = await abortable(Promise.all([ready, created]), closing);
+    const endpoint = sessionEndpoint(
+      unbound(first) ? await this.#bound(computer, first) : first,
     );
-    const path = await this.#openPath(connection);
-    const ender = new SessionStream(
-      requestID,
-      "reattach",
-      path,
-      () => undefined,
-      () => undefined,
-    );
-    connection.streams.set(path.stream, ender);
-    path.send(
-      encodeFrame({
-        type: "open",
-        requestID,
-        mode: "reattach",
-        tty: false,
-        session: id,
-        cursor: 0,
-        features: [],
-      }),
-    );
-    const waited = new AbortController();
+    const limit = { at: 0 };
+    const held = this.#reserve();
     try {
-      const answer = await abortable(
-        Promise.race([
-          ender.answer(),
-          delay(
-            Math.max(0, deadline - Date.now()),
-            AbortSignal.any([closing, waited.signal]),
-          ).then(
-            () => undefined,
-            () => undefined,
-          ),
-        ]),
-        closing,
+      const connection = await this.#establish(
+        computer,
+        target,
+        endpoint,
+        Promise.resolve(endpoint),
+        limit,
       );
-      if (answer?.type === "opened" && answer.session === id) {
-        path.send(encodeFrame({ type: "end" }));
+      const path = await this.#openPath(connection);
+      const ender = new SessionStream(
+        requestID,
+        "reattach",
+        path,
+        () => undefined,
+        () => undefined,
+      );
+      connection.streams.set(path.stream, ender);
+      path.send(
+        encodeFrame({
+          type: "open",
+          requestID,
+          mode: "reattach",
+          tty: false,
+          session: id,
+          cursor: 0,
+          features: [],
+        }),
+      );
+      const waited = new AbortController();
+      try {
+        const answer = await abortable(
+          Promise.race([
+            ender.answer(),
+            delay(
+              Math.max(0, limit.at - Date.now()),
+              AbortSignal.any([closing, waited.signal]),
+            ).then(
+              () => undefined,
+              () => undefined,
+            ),
+          ]),
+          closing,
+        );
+        if (answer?.type === "opened" && answer.session === id) {
+          path.send(encodeFrame({ type: "end" }));
+        }
+      } finally {
+        waited.abort();
+        ender.close();
       }
     } finally {
-      waited.abort();
-      ender.close();
+      this.#released(held);
     }
   }
 
@@ -2508,12 +2861,7 @@ class Connector implements ComputerConnector {
     signal: AbortSignal,
   ): Promise<void> {
     signal.throwIfAborted();
-    const path = await this.#openPath(connection);
-    if (signal.aborted || connection.closed) {
-      path.finish();
-      signal.throwIfAborted();
-      throw new Error("the connection closed");
-    }
+    const path = await this.#openPath(connection, signal);
     connection.streams.set(path.stream, session);
     path.send(encodeFrame({ type: "open", ...openFrame(requestID, open) }));
     session.adopt(path);
@@ -2521,31 +2869,55 @@ class Connector implements ComputerConnector {
 
   async #openPath(
     connection: Connection,
+    signal?: AbortSignal,
   ): Promise<StreamPath & { readonly stream: number }> {
-    const { dock } = await this.#state();
-    const stream = (await this.#request({
-      type: "open-stream",
-      dock,
-      computer: connection.handle,
-    })) as number;
+    const { dock } = connection;
+    const state = this.#docks.get(dock);
+    if (state === undefined) {
+      connection.closed = true;
+      throw new Error("the dock ended");
+    }
+    signal?.throwIfAborted();
+    state.streams++;
+    let stream: number;
+    try {
+      stream = (await this.#request({
+        type: "open-stream",
+        dock,
+        computer: connection.handle,
+      })) as number;
+      if (signal?.aborted === true || connection.closed) {
+        this.#tell({
+          type: "abort",
+          dock,
+          computer: connection.handle,
+          stream,
+        });
+        signal?.throwIfAborted();
+        throw new Error("the Computer connection was closed");
+      }
+    } catch (error) {
+      this.#released(state);
+      throw error;
+    }
     return {
       stream,
       send: (bytes) => {
-        void this.#request(
+        this.#tell(
           { type: "write", dock, computer: connection.handle, stream, bytes },
           [bytes.buffer],
-        ).catch(() => undefined);
+        );
       },
       finish: () => {
-        void this.#request({
+        this.#tell({
           type: "finish",
           dock,
           computer: connection.handle,
           stream,
-        }).catch(() => undefined);
+        });
       },
       detach: () => {
-        connection.streams.delete(stream);
+        if (connection.streams.delete(stream)) this.#released(state);
       },
     };
   }
@@ -2558,9 +2930,9 @@ class Connector implements ComputerConnector {
     });
   }
 
-  /** The event count so far, to wait from with {@link #event}. */
-  #mark(): number {
-    return this.#seq;
+  /** Sends `request` with no interest in its answer. */
+  #tell(request: Request, transfer?: Transferable[]): void {
+    void this.#request(request, transfer).catch(() => undefined);
   }
 
   /** The first event after `since` that `match` accepts. */
@@ -2696,11 +3068,10 @@ class ConnectorClosed extends Error {
   }
 }
 
-/** The failure a {@link CreateFailure} carries. */
-function asCause(error: CreateFailure): unknown {
-  let cause: unknown = error;
-  while (cause instanceof CreateFailure) cause = cause.cause;
-  return cause;
+/** `error`, or the failure it carries as a {@link CreateFailure}. */
+function asCause(error: unknown): unknown {
+  while (error instanceof CreateFailure) error = error.cause;
+  return error;
 }
 
 /**
@@ -2723,16 +3094,26 @@ function reattachFinal(error: unknown): boolean {
   );
 }
 
+function retryAfter(error: unknown): number {
+  return error instanceof ApiError ? (error.retryAfterMs ?? 0) : 0;
+}
+
 /**
- * The pause before the next attempt to reattach, in milliseconds: drawn
- * from the upper half of `bound`, and raised to the pause the platform
- * asked for with `error`, at most {@link REATTACH_ASKED_MAX_MS}.
+ * The pause before the next attempt, in milliseconds: drawn from the upper
+ * half of `bound`, and raised to the pause the platform asked for with
+ * `error`, at most {@link REATTACH_ASKED_MAX_MS}.
  */
 function reattachPause(bound: number, error: unknown): number {
   const drawn = bound / 2 + Math.random() * (bound / 2);
-  const asked = error instanceof ApiError ? (error.retryAfterMs ?? 0) : 0;
+  const asked = retryAfter(error);
   return asked > drawn ? Math.min(asked, REATTACH_ASKED_MAX_MS) : drawn;
 }
+
+/**
+ * A dock, or its certificate, ended before a Computer connection was made on
+ * it.
+ */
+class DockEnded extends Error {}
 
 class CreateFailure extends Error {
   constructor(cause: unknown) {
@@ -2758,6 +3139,24 @@ function passing(error: unknown): boolean {
 /** Whether the Worker's event `m` is about the dock `dock`. */
 function onDock(m: WorkerToPage, dock: number): boolean {
   return "dock" in m && m.dock === dock;
+}
+
+function sessionEndpoint(session: ServedSession): ComputerSessionEndpoint {
+  const endpoint = session.status.endpoint;
+  if (endpoint === undefined) {
+    const phase = session.status.phase;
+    if (isEndedPhase(phase)) {
+      throw new ComputerSessionEndedError({
+        session: session.id,
+        phase,
+        ...(session.status.reason === undefined
+          ? {}
+          : { reason: session.status.reason }),
+      });
+    }
+    throw new Error("the session was created without its endpoint");
+  }
+  return endpoint;
 }
 
 function sameEndpoint(
@@ -3035,7 +3434,7 @@ class SessionStream implements ComputerSessionStream {
   // The open was given up on: nothing the endpoint sends reaches the output.
   #gaveUp = false;
   // Called once the open is answered, given up on, or the stream ends.
-  #settled: (() => void)[] = [];
+  #settled: ((opened: boolean) => void) | undefined;
   // The Activation epoch of the endpoint the stream was sent to.
   #served = 0;
   // Sends the stream again where the create's answer places the session's
@@ -3413,16 +3812,15 @@ class SessionStream implements ComputerSessionStream {
   }
 
   /** @internal Calls `settled` once the open is answered or ends. */
-  onSettled(settled: () => void): void {
-    if (this.#answered || this.#done || this.#gaveUp) settled();
-    else this.#settled.push(settled);
+  onSettled(settled: (opened: boolean) => void): void {
+    this.#settled = settled;
+    if (this.#answered || this.#done || this.#gaveUp) this.#settle();
   }
 
-  /** Calls each settled callback once. */
   #settle(): void {
     const settled = this.#settled;
-    this.#settled = [];
-    for (const call of settled) call();
+    this.#settled = undefined;
+    settled?.(this.#firstFrame?.type === "opened");
   }
 
   /** Stops the wait for the endpoint's first frame. */
@@ -3765,7 +4163,6 @@ class SessionStream implements ComputerSessionStream {
     this.#pending = undefined;
     this.#resend = undefined;
     this.#kept = undefined;
-    this.#stopAnswerTimer();
     if (frame.type === "opened") {
       try {
         validateOpenedFor(frame, this.#mode);
@@ -3785,6 +4182,7 @@ class SessionStream implements ComputerSessionStream {
       this.#abandonUnstarted();
     }
     this.#firstFrame = frame;
+    this.#stopAnswerTimer();
     this.#answerWith(frame);
   }
 
@@ -3825,6 +4223,8 @@ class SessionStream implements ComputerSessionStream {
     this.#pending = undefined;
     this.#resend = undefined;
     this.#moving = pending.stop;
+    // Acquire the reservation before detaching the last stream.
+    const opening = pending.reopen();
     this.#path.detach();
     this.#release();
     this.#reader = new FrameReader(false);
@@ -3844,7 +4244,7 @@ class SessionStream implements ComputerSessionStream {
     this.#answerTimer = setTimeout(() => {
       this.fail(refusal);
     }, 20_000);
-    pending.reopen().catch((error: unknown) => {
+    opening.catch((error: unknown) => {
       if (!pending.stop.signal.aborted) this.fail(error);
     });
     return true;
@@ -3899,8 +4299,14 @@ class SessionStream implements ComputerSessionStream {
    * while the stream may still be sent again, waits for the create's
    * answer, within the open's deadline.
    */
-  ended(broken: boolean): void {
+  ended(broken: boolean, shutdown = false): void {
     this.#released = true;
+    if (shutdown) {
+      this.#stopMove();
+      this.#stopResume();
+      this.#end(true);
+      return;
+    }
     const answer = this.#resumeAnswer;
     if (answer !== undefined) {
       answer.reject(

@@ -204,46 +204,49 @@ export async function renewSession(
  * each session is renewed by its own POST to its renew route, all at once,
  * and no session's failure keeps the others from being sent.
  *
- * Resolves to the sessions that renewing again cannot keep, so the caller
- * stops renewing them: an ID that is not a canonical UUID, which is never
- * sent; a renewal answered with HTTP 404, the session or its Computer not
- * found; a renewal refused with HTTP 409 and `SESSION_FINAL`; and a renewal
- * that answers the session in a final phase. Every other failure, such as a
- * network failure, HTTP 429 or a server error, leaves its session out of
- * the result, to be renewed again. Placement is resolved only when an ID
- * is valid, and the call rejects only when that resolution fails.
+ * Calls `over` with each session that renewing again cannot keep, so the
+ * caller stops renewing it: an ID that is not a canonical UUID, which is
+ * never sent; a renewal answered with HTTP 404, the session or its Computer
+ * not found; a renewal refused with HTTP 409 and `SESSION_FINAL`; and a
+ * renewal that answers the session in a final phase. Every other failure,
+ * such as a network failure, HTTP 429 or a server error, leaves its session
+ * to be renewed again, and the call rejects with the first of them. The
+ * other renewals go on, and are still reported. Placement is resolved only
+ * when an ID is valid.
  */
 export async function renewSessions(
   context: PlacementContext,
   collection: SessionCollection,
   sessionIds: readonly string[],
-): Promise<string[]> {
-  const over: string[] = [];
+  over: (sessionId: string) => void,
+): Promise<void> {
   const ids: ComputerSessionId[] = [];
   for (const sessionId of sessionIds) {
     try {
       ids.push(parseComputerSessionId(sessionId));
     } catch {
-      over.push(sessionId);
+      over(sessionId);
     }
   }
-  if (ids.length === 0) return over;
+  if (ids.length === 0) return;
   const resolved = await resolvePlacement(context);
-  const outcomes = await Promise.allSettled(
-    ids.map((id) => renewAt(context, resolved, collection, id, undefined)),
+  await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const { status } = await renewAt(
+          context,
+          resolved,
+          collection,
+          id,
+          undefined,
+        );
+        if (isComputerSessionPhaseTerminal(status.phase)) over(id);
+      } catch (error) {
+        if (!sessionOver(error)) throw error;
+        over(id);
+      }
+    }),
   );
-  outcomes.forEach((outcome, index) => {
-    const id = ids[index];
-    if (id === undefined) return;
-    if (
-      outcome.status === "fulfilled"
-        ? isComputerSessionPhaseTerminal(outcome.value.status.phase)
-        : sessionOver(outcome.reason)
-    ) {
-      over.push(id);
-    }
-  });
-  return over;
 }
 
 /**

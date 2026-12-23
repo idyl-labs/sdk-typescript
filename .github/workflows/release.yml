@@ -13,7 +13,7 @@
 # package's trusted publisher, so no npm token is stored anywhere.
 #
 # Run by hand, the workflow is a rehearsal: it builds, checks and packs a
-# commit of main, and uploads nothing.
+# commit of main, and saves the package and its file hashes as an artifact.
 name: Release
 
 on:
@@ -72,10 +72,22 @@ jobs:
         run: scripts/ci/wasm-cc.sh >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
-      - name: Stage the release with provenance, or rehearse it
+      - name: Record the files in the release
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            npm stage publish --provenance --access public
-          else
-            npm stage publish --provenance --access public --dry-run
-          fi
+          mkdir release
+          pnpm pack --pack-destination release
+          scripts/ci/package-files.sh release/*.tgz > release/SHA256SUMS
+          sha256sum release/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-${{ github.sha }}
+          path: release/
+          if-no-files-found: error
+      - name: Verify the release before staging it with provenance
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          scripts/ci/check-release.sh "$GITHUB_REF_NAME" release/SHA256SUMS
+          npm stage publish release/*.tgz --provenance --access public
+      - name: Rehearse staging
+        if: github.event_name == 'workflow_dispatch'
+        run: npm stage publish release/*.tgz --provenance --access public --dry-run

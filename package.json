@@ -1,6 +1,6 @@
 {
   "name": "@idyl-sh/sdk",
-  "version": "0.1.19",
+  "version": "0.1.20",
   "description": "The official TypeScript SDK for IDYL",
   "keywords": [
     "idyl",
@@ -102,6 +102,6 @@
     }
   },
   "idyl": {
-    "contract": "ec871f9acabdc3492d6c32cca6eeee1c2a4fd8aa"
+    "contract": "ff8fd59e3c6538af171c15ca6d2f26dde24a99f3"
   }
 }

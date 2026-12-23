@@ -25,7 +25,7 @@ The package keeps these properties:
 - **No runtime dependencies.** Every capability is either a web standard or
   code in this repository, so installing the package installs nothing else.
 - **Small.** The whole package, every product on the client included, fits
-  in 80 kB minified and compressed. The budget is checked on every change.
+  in 82 kB minified and compressed. The budget is checked on every change.
 - **Explicit configuration.** The package reads no file and no
   environment variable of its own, holds no default credential and
   discovers no private endpoint. What a client does follows from the
@@ -293,10 +293,10 @@ rollback is never accepted because the floor was out of reach. The floor is chec
 the client certificate is still being requested, and before the dock.
 
 The Worker, `src/computer-connection/worker.ts`, generates the client
-certificate's key and never exports it, docks at the edge over one
-WebSocket, and runs the compiled connection, `wasm/`: one TLS 1.3
-connection per Computer, verified against the trust's endpoint roots, each
-session a yamux stream of its own. A Computer endpoint's certificate must
+certificate's key and never exports it. Each dock uses one WebSocket.
+The compiled connection in `wasm/` verifies each Computer's TLS 1.3
+connection against the trust's endpoint roots. Each session has its own
+yamux stream. A Computer endpoint's certificate must
 name an Activation epoch at least the one the client knows, so a session
 never reaches an earlier Activation. A System Console rides a connection
 of its own, to the Activation's System Console endpoint, on the host that
@@ -308,9 +308,33 @@ more path segment, `console`. Each connection accepts only its own
 endpoint's form, so neither endpoint stands in for the other. The Worker
 knows nothing of sessions: a stream is a byte pipe the page frames.
 
-`ready` does everything a session needs before it: it starts the Worker,
-obtains the certificate and the trust, and docks, so opening a session
-does only that session's work. `open` sends the session's create and its
+`ready` starts the Worker and connects to the edge. While sessions are
+active, the connector renews its certificate around halfway to expiry.
+An idle connector keeps its connection until expiry. Renewal resumes
+after the next session opens.
+
+Open sessions stay on their original connection. A new session uses the
+replacement. If the certificate expires while a session is still
+connecting to its Computer, the session connects again on a current
+connection with the same request. Nothing had been sent on it, so nothing
+is sent twice.
+
+If renewal fails, the connector retries in the background. Retries are
+spaced out with random jitter and limited in number. While the certificate
+is valid they are slow, and a lost connection is replaced with the same
+certificate. Once no certificate is valid they start within seconds. The
+connector honours a longer pause requested by the platform. A session can
+keep running past certificate expiry while its connection and session
+lease remain live.
+
+After expiry a new session needs a fresh certificate. Callers share one
+attempt to connect. The first session request may overlap admission,
+but after a recorded failure the connector waits for admission to
+succeed before requesting another session. Expiry is judged by the time of
+day, so a machine that slept past it asks for a new certificate as soon as
+a session needs one.
+
+`open` sends the session's create and its
 stream at the same time, named by one request ID that is also the
 create's idempotency key, so nothing waits for the create unless the
 Computer's place is not yet known. The client connects where it last saw
@@ -419,8 +443,10 @@ and `SESSION_FINAL`, or in a final phase is never renewed again; its
 stream is left to the endpoint, which ends it when its permit runs out, so
 output still on the way, such as a command's exit and save result, is not cut
 off. Any other failed renewal, such as a network failure, HTTP 429 or a
-server error, is sent again at the next minute. A session left unrenewed
-ends about three minutes after its last renewal. A `files` session lists folders from a Computer that is awake and
+server error, is sent again within seconds, at pauses that double up to 32
+seconds or are as long as the platform asks, up to 30 seconds. The first
+dock after a lost one renews every session at once. A session left
+unrenewed ends about three minutes after its last renewal. A `files` session lists folders from a Computer that is awake and
 neither wakes it nor keeps it awake; a Computer that is not awake refuses
 it with a `ComputerNotAwakeError`.
 

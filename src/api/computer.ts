@@ -73,6 +73,7 @@ import {
 } from "../resource/uuid-id.js";
 import {
   errorMessage,
+  present,
   pathPrefixed,
   prefixed,
 } from "../resource/validation.js";
@@ -154,6 +155,7 @@ export function validateComputerPhase(phase: ComputerPhase): void {
  * - `running`: execution is in progress.
  * - `waiting`: execution is suspended until something it waits on happens.
  *   No compute is held for it while it waits.
+ * - `unreachable`: the machine is not answering. Execution may continue.
  *
  * The union is open: a token the platform reports that this SDK does not
  * know is carried as a string; {@link validateComputerExecution} judges
@@ -161,7 +163,11 @@ export function validateComputerPhase(phase: ComputerPhase): void {
  * running.
  */
 export type ComputerExecution =
-  "dormant" | "running" | "waiting" | (string & Record<never, never>);
+  | "dormant"
+  | "running"
+  | "waiting"
+  | "unreachable"
+  | (string & Record<never, never>);
 
 /**
  * Judges that the execution state is one this SDK names. The empty string
@@ -173,6 +179,7 @@ export function validateComputerExecution(execution: ComputerExecution): void {
     case "dormant":
     case "running":
     case "waiting":
+    case "unreachable":
       return;
     case "":
       throw new TypeError("computer execution is required");
@@ -1067,37 +1074,18 @@ function validateUpdateComputer(request: UpdateComputerRequest): void {
   // force, so the rules and the size bound that hold for the whole hold for
   // the part.
   const stated: ComputerExecutionSettings = {
-    ...(request.image === undefined ? {} : { image: request.image }),
-    ...(request.isolation === undefined
-      ? {}
-      : { isolation: request.isolation }),
-    ...(request.tier === undefined ? {} : { tier: request.tier }),
-    ...(request.cpuAllocationPolicy === undefined ||
-    request.cpuAllocationPolicy === null
-      ? {}
-      : { cpuAllocationPolicy: request.cpuAllocationPolicy }),
-    ...(request.size === undefined ? {} : { size: request.size }),
-    ...(request.cpu === undefined || request.cpu === null
-      ? {}
-      : { cpu: request.cpu }),
-    ...(request.memory === undefined || request.memory === null
-      ? {}
-      : { memory: request.memory }),
-    ...(request.network === undefined || request.network === null
-      ? {}
-      : { network: request.network }),
-    ...(request.shell === undefined || request.shell === null
-      ? {}
-      : { shell: request.shell }),
-    ...(request.setVariables === undefined
-      ? {}
-      : { variables: request.setVariables }),
-    ...(request.setSecrets === undefined
-      ? {}
-      : { secrets: request.setSecrets }),
-    ...(request.identity === undefined || request.identity === null
-      ? {}
-      : { identity: request.identity }),
+    ...present("image", request.image),
+    ...present("isolation", request.isolation),
+    ...present("tier", request.tier),
+    ...present("cpuAllocationPolicy", request.cpuAllocationPolicy ?? undefined),
+    ...present("size", request.size),
+    ...present("cpu", request.cpu ?? undefined),
+    ...present("memory", request.memory ?? undefined),
+    ...present("network", request.network ?? undefined),
+    ...present("shell", request.shell ?? undefined),
+    ...present("variables", request.setVariables),
+    ...present("secrets", request.setSecrets),
+    ...present("identity", request.identity ?? undefined),
   };
   try {
     validateComputerExecutionSettings(stated);
@@ -1203,8 +1191,8 @@ export interface UpdateComputerResponse {
 
 /** The wire shape of an update response: the Computer under `computer`. */
 export const updateComputerResponseShape: Shape<UpdateComputerResponse> =
-  object<UpdateComputerResponse>({
-    computer: always(computerShape),
+  /* @__PURE__ */ object<UpdateComputerResponse>({
+    computer: /* @__PURE__ */ always(computerShape),
   });
 
 /** The newly recorded Computer, including its server-assigned ID. */

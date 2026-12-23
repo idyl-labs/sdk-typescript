@@ -185,8 +185,8 @@ describe("saved-state native routes", () => {
   // Contract: each resource family is addressed by name and by stable identity, with its canonical bodies and queries sent unchanged.
   for (const family of ["computers"] as const)
     for (const byId of [false, true]) {
-      it(`uses canonical ${family} ${byId ? "identity" : "name"} routes`, async () => {
-        for (const test of cases) {
+      for (const [index, test] of cases.entries()) {
+        it(`${test.method} case ${String(index)} uses the ${byId ? "identity" : "name"} route`, async () => {
           const plane = new FakeControlPlane({
             routes: (request) =>
               request.url.host === subnetHost ? json(test.response) : undefined,
@@ -224,8 +224,8 @@ describe("saved-state native routes", () => {
             method,
           ).toEqual(test.body);
           expect(request?.init.redirect).toBe("manual");
-        }
-      });
+        });
+      }
     }
   // Contract: an observed operation must match the requested identity; a receipt must match the submitted sequence.
   it("refuses mismatched operations and receipts", async () => {

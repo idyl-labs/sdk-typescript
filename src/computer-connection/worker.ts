@@ -1,10 +1,9 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
 // The Computer connection Worker. It runs the WebAssembly connection: the
-// client certificate's key (generated here, never exported), one dock per
-// certificate over a WebSocket to the edge's browser listener, the lanes on
-// it and the TLS connections to Computers' endpoints. It knows nothing of
-// sessions: each session stream is a byte pipe the page frames.
+// client certificate's key (generated here, never exported), one WebSocket
+// per dock, its lanes and the TLS connections to Computers' endpoints.
+// Each session stream is a byte pipe the page frames.
 
 import init, {
   WorkerClient,
@@ -70,12 +69,19 @@ export function serveComputerConnections(scope: WorkerScope): void {
     if (out.length > 0 && dock.socket.readyState === WebSocket.OPEN) {
       dock.socket.send(out);
     }
+    const events: Record<string, unknown>[] = [];
     for (;;) {
       const event = dock.client.nextEvent() as
         Record<string, unknown> | undefined;
       if (event === undefined) break;
-      forward(id, dock, event);
+      events.push(event);
     }
+    // The client ends a dock's connections and lanes before the dock. The
+    // page handles one message at a time, and must know that the dock ended
+    // to make what it was opening there on another.
+    const ended = events.find((event) => event["type"] === "edge-ended");
+    if (ended !== undefined) forward(id, dock, ended);
+    for (const event of events) if (event !== ended) forward(id, dock, event);
     for (const [computer, streams] of dock.streams) {
       for (const stream of streams) {
         for (;;) {
@@ -234,6 +240,10 @@ export function serveComputerConnections(scope: WorkerScope): void {
     request: Extract<PageToWorker, { type: "dock" }>,
   ): number => {
     if (key === undefined) throw new Error("the worker has not started");
+    // A concurrent opening can finish and close while the page still
+    // uses its predecessor. Only the page knows which dock it replaces.
+    const previous = docks.get(request.predecessor ?? 0);
+    if (previous !== undefined) key.replaceDock(previous.client);
     const client = new WorkerClient(
       key,
       request.serverName,
@@ -255,6 +265,8 @@ export function serveComputerConnections(scope: WorkerScope): void {
       timer: undefined,
     };
     docks.set(id, dock);
+    // The handshake deadline also bounds a socket still connecting.
+    schedule(id, dock);
     socket.addEventListener("open", () => {
       turn(id, dock);
     });
@@ -266,12 +278,18 @@ export function serveComputerConnections(scope: WorkerScope): void {
       client.receive(new Uint8Array(event.data), Date.now());
       turn(id, dock);
     });
-    socket.addEventListener("close", () => {
-      if (dock.timer !== undefined) clearTimeout(dock.timer);
-      if (docks.delete(id)) {
-        post({ type: "dock-ended", dock: id, reason: "connection closed" });
-      }
-    });
+    socket.addEventListener(
+      "close",
+      () => {
+        if (dock.timer !== undefined) clearTimeout(dock.timer);
+        if (docks.delete(id)) {
+          post({ type: "dock-ended", dock: id, reason: "connection closed" });
+        }
+        // No more socket events or ticks can reach the WebAssembly client.
+        client.free();
+      },
+      { once: true },
+    );
     return id;
   };
 

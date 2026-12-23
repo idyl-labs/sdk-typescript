@@ -162,6 +162,8 @@ export interface ListeningPort {
   request(request: ListeningRequest): Promise<unknown>;
   /** Calls `listener` with every Worker event; returns its removal. */
   listen(listener: (m: WorkerToPage) => void): () => void;
+  /** Releases the dock when the event stream ends. */
+  releaseDock?(dock: number): void;
   /** Creates the Namespace's Computer watch. */
   createWatch(): Promise<ComputerWatch>;
 }
@@ -239,6 +241,16 @@ export class Listening {
       });
     }
     this.#kick();
+  }
+
+  /** The dock carrying the watch, including the opening handshake. */
+  get dock(): number | undefined {
+    return this.#stream?.dock;
+  }
+
+  /** An explicit subscription or an outstanding wait needs events. */
+  get observed(): boolean {
+    return this.#listeners.size + this.#wakes.size > 0;
   }
 
   /** Adds a listener; returns its removal. */
@@ -659,6 +671,7 @@ export class Listening {
         })
         .catch(() => undefined);
     }
+    this.#port.releaseDock?.(stream.dock);
   }
 
   /** Tells the listeners the connector's state, when it changed. */

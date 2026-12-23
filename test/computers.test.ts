@@ -144,7 +144,7 @@ describe("served Computers", () => {
         validateComputerPhase(read.phase);
       }),
     ).toBe('unknown computer phase "archived"');
-    for (const execution of ["dormant", "running", "waiting"]) {
+    for (const execution of ["dormant", "running", "waiting", "unreachable"]) {
       expect(() => {
         validateComputerExecution(execution);
       }).not.toThrow();

@@ -169,7 +169,8 @@ export interface SharedConnectionOptions {
   readonly tls?: Readonly<Record<string, unknown>>;
   /**
    * The clock idle time is measured by, in milliseconds. `undefined` reads
-   * `performance.now()`; tests set the time here.
+   * `Date.now()`, which counts the time the host slept; tests set the time
+   * here.
    */
   readonly now?: () => number;
 }
@@ -190,7 +191,7 @@ export function sharedConnectionFetch(
   const connector: Connector = {
     runtimeFetch,
     tls: options.tls ?? {},
-    now: options.now ?? (() => performance.now()),
+    now: options.now ?? Date.now,
     modules: () =>
       (modules ??= {
         tls: host.getBuiltinModule("node:tls") as TlsModule,

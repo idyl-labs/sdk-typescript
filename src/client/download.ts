@@ -24,7 +24,7 @@ import { ERROR_CODE_VERSION_NOT_FOUND } from "../api/storage-errors.js";
 import { ApiError, TransportError } from "../errors.js";
 import { abortable, delay } from "../internal/abort.js";
 import { bodyFailure } from "../internal/transport.js";
-import type { ComputersService } from "../services/computers.js";
+import type { ComputerHandleService } from "../services/computers.js";
 import type { CallOptions } from "./common.js";
 import { numberOf } from "./records.js";
 
@@ -197,7 +197,7 @@ interface OpenRead {
  * body. No content is requested until the body is first read.
  */
 export async function openDownload(
-  service: ComputersService,
+  service: ComputerHandleService,
   computerId: string,
   request: DownloadRequest,
   pacing: DownloadPacing = systemPacing,

@@ -14,6 +14,7 @@ import {
   validateComputerWatch,
   type ComputerWatch,
 } from "../api/computer-watch.js";
+import { signalOption } from "../internal/options.js";
 import { resolvePlacement } from "../internal/routing.js";
 import { TransportError } from "../errors.js";
 import { decodeBase64, encodeBase64 } from "../resource/base64.js";
@@ -36,9 +37,12 @@ export function computerEndpointApi(
   context: () => Promise<PlacementContext>,
 ): ConnectorApi {
   return {
-    async certify(request: Uint8Array): Promise<IssuedCertificate> {
+    async certify(
+      request: Uint8Array,
+      signal?: AbortSignal,
+    ): Promise<IssuedCertificate> {
       const c = await context();
-      const resolved = await resolvePlacement(c);
+      const resolved = await resolvePlacement(c, signalOption(signal));
       const answer = await c.state.transport.json<unknown>(
         "POST",
         resolved.endpoint,
@@ -47,17 +51,18 @@ export function computerEndpointApi(
           resolved.subnet,
           "client-certificates",
         ),
-        { body: { csr: encodeBase64(request) } },
+        { body: { csr: encodeBase64(request) }, ...signalOption(signal) },
       );
       return issued(answer);
     },
-    async sessionTrust(): Promise<PlacedSessionTrust> {
+    async sessionTrust(signal?: AbortSignal): Promise<PlacedSessionTrust> {
       const c = await context();
-      const resolved = await resolvePlacement(c);
+      const resolved = await resolvePlacement(c, signalOption(signal));
       const response = await c.state.transport.json<SessionTrustResponse>(
         "GET",
         resolved.endpoint,
         "/v1/session-trust",
+        signalOption(signal),
       );
       return { scope: resolved.zone, response };
     },
@@ -77,11 +82,12 @@ export function computerEndpointApi(
         signal,
       );
     },
-    async renewSessions(computer, sessions) {
-      return await renewSessions(
+    async renewSessions(computer, sessions, over) {
+      await renewSessions(
         await context(),
         sessionsById(computer),
         sessions,
+        over,
       );
     },
     async createWatch() {

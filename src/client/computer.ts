@@ -1,5 +1,6 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
+import { present } from "../resource/validation.js";
 import type {
   ComputerSleep,
   ComputerWake,
@@ -26,9 +27,9 @@ import {
   type JournalEntryId,
 } from "../resource/uuid-id.js";
 import { imageCatalogQuery } from "../internal/listquery.js";
-import { computersService } from "../services/computers.js";
+import { computerHandleService } from "../services/computers.js";
 import { vaultSecretsService } from "../services/vault-secrets.js";
-import type { ComputersService } from "../services/computers.js";
+import type { ComputerHandleService } from "../services/computers.js";
 import {
   normalizeWaitOptions,
   operationPauses,
@@ -129,11 +130,16 @@ export interface ComputerInfo {
    */
   readonly phase: "active" | "terminating" | (string & Record<never, never>);
   /**
-   * Whether anything executes for it: `dormant` (nothing runs and no
-   * compute is held), `running`, or `waiting`.
+   * Execution is `dormant` when no compute is held, `running`, `waiting`,
+   * or `unreachable` when the machine is not answering. An unreachable
+   * Computer may still be running.
    */
   readonly execution:
-    "dormant" | "running" | "waiting" | (string & Record<never, never>);
+    | "dormant"
+    | "running"
+    | "waiting"
+    | "unreachable"
+    | (string & Record<never, never>);
   /** The newest saved version of its files; zero is the empty first version. */
   readonly version: number;
   /** The execution settings as stated. */
@@ -388,7 +394,10 @@ export interface WakeOptions extends CallOptions {
    * `DOMException`; the wake goes on.
    */
   readonly timeoutMs?: number;
-  /** Makes the wake safe to repeat: a repeat with the same key returns its outcome. */
+  /**
+   * Repeating a wake with the same key returns its outcome. A wake refused
+   * or failed with `COMPUTER_UNREACHABLE` leaves the key free to try again.
+   */
   readonly idempotencyKey?: string;
   /**
    * The kind of client making the wake, recorded with its entry in the
@@ -528,9 +537,7 @@ function settleOptions(
 ): WaitOptions {
   const wait: WaitOptions = {
     ...signalOf(options),
-    ...(options.timeoutMs === undefined
-      ? {}
-      : { timeoutMs: options.timeoutMs }),
+    ...present("timeoutMs", options.timeoutMs),
   };
   try {
     normalizeWaitOptions(wait);
@@ -661,7 +668,9 @@ export class Computer {
    * @throws {@link ApiError} IDYL refuses the save, or the save fails: status
    * 409 with the reason as `detail`, and for a save refused for size the
    * reason as `code` too, `SAVE_REASON_ACCOUNT_STORAGE_LIMIT`,
-   * `SAVE_REASON_COMPUTER_SIZE` or `SAVE_REASON_NAME_LIMIT`
+   * `SAVE_REASON_COMPUTER_SIZE` or `SAVE_REASON_NAME_LIMIT`. With
+   * `ERROR_CODE_COMPUTER_UNREACHABLE`, a save identified by
+   * `details.operationId` may still finish
    * @throws {@link TransportError} a request does not complete
    * @throws DOMException a `TimeoutError`: the save does not finish
    * within `timeoutMs`; the save goes on
@@ -673,9 +682,7 @@ export class Computer {
     const created = await service.createCommitById(
       record.id,
       {
-        ...(options.idempotencyKey === undefined
-          ? {}
-          : { idempotencyKey: options.idempotencyKey }),
+        ...present("idempotencyKey", options.idempotencyKey),
         client: clientOf(options.client),
       },
       signalOf(options),
@@ -734,7 +741,8 @@ export class Computer {
    * @throws {@link ApiError} IDYL refuses the wake, or the wake fails:
    * status 409 whose `code` and `detail` are the reason, the code that would
    * fail a command for the same cause, such as
-   * `ERROR_CODE_INSUFFICIENT_CAPACITY` or `ERROR_CODE_WAKE_TIMEOUT`; a
+   * `ERROR_CODE_COMPUTER_UNREACHABLE`, `ERROR_CODE_INSUFFICIENT_CAPACITY`
+   * or `ERROR_CODE_WAKE_TIMEOUT`. A
    * rescue wake is refused with `ERROR_CODE_FULL_VM_REQUIRED` for a Computer
    * that is not a Full VM, and with `ERROR_CODE_COMPUTER_AWAKE` for one that
    * is awake
@@ -749,9 +757,7 @@ export class Computer {
     const created = await service.createWakeById(
       record.id,
       {
-        ...(options.idempotencyKey === undefined
-          ? {}
-          : { idempotencyKey: options.idempotencyKey }),
+        ...present("idempotencyKey", options.idempotencyKey),
         client: clientOf(options.client),
         ...(options.rescue === true ? { rescue: true } : {}),
       },
@@ -798,7 +804,9 @@ export class Computer {
    * status 409 whose `code` and `detail` are the reason,
    * `ERROR_CODE_SAVE_FAILED` when the save failed and nothing was ended, or
    * `ERROR_CODE_SLEEP_TIMEOUT` when the Computer could not be released in
-   * time and goes to sleep after its idle timeout instead
+   * time and goes to sleep after its idle timeout instead. With
+   * `ERROR_CODE_COMPUTER_UNREACHABLE`, a sleep identified by
+   * `details.operationId` may still finish
    * @throws {@link TransportError} a request does not complete
    * @throws DOMException a `TimeoutError`: the Computer is not asleep
    * within `timeoutMs`; the sleep goes on
@@ -810,9 +818,7 @@ export class Computer {
     const created = await service.createSleepById(
       record.id,
       {
-        ...(options.idempotencyKey === undefined
-          ? {}
-          : { idempotencyKey: options.idempotencyKey }),
+        ...present("idempotencyKey", options.idempotencyKey),
         client: clientOf(options.client),
         ...(options.discardUnsavedChanges === true
           ? { discardUnsavedChanges: true }
@@ -846,7 +852,7 @@ export class Computer {
     const version = optionalNumber(settled.version);
     return Object.freeze({
       state: settled.state,
-      ...(version === undefined ? {} : { version }),
+      ...present("version", version),
     });
   }
 
@@ -1208,9 +1214,7 @@ export class Computer {
       record.id,
       {
         from,
-        ...(options.idempotencyKey === undefined
-          ? {}
-          : { idempotencyKey: options.idempotencyKey }),
+        ...present("idempotencyKey", options.idempotencyKey),
         client: clientOf(options.client),
       },
       signalOf(options),
@@ -1233,7 +1237,7 @@ export class Computer {
     return Object.freeze({
       state: settled.state,
       version: published,
-      ...(settled.restart === undefined ? {} : { restart: settled.restart }),
+      ...present("restart", settled.restart),
     });
   }
 
@@ -1271,8 +1275,8 @@ export class Computer {
       {
         name: forkName,
         forkOf: { source: { computer: record.id }, entry },
-        ...(workspaceOnly === undefined ? {} : { workspaceOnly }),
-        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        ...present("workspaceOnly", workspaceOnly),
+        ...present("idempotencyKey", idempotencyKey),
       },
       signalOf(options),
     );
@@ -1301,7 +1305,7 @@ export class Computer {
 
 /** The history entry a fork of the Computer `id` starts from. */
 async function forkPoint(
-  service: ComputersService,
+  service: ComputerHandleService,
   id: string,
   options: ForkOptions,
 ): Promise<JournalEntryId> {
@@ -1337,9 +1341,13 @@ export function handleStateOf(computer: Computer): {
 export async function serviceOf(
   state: HandleState,
   options: CallOptions | undefined,
-): Promise<ComputersService> {
+): Promise<ComputerHandleService> {
   const context = await state.context(signalOf(options));
-  return computersService(context, context.scope.accountId, state.namespace);
+  return computerHandleService(
+    context,
+    context.scope.accountId,
+    state.namespace,
+  );
 }
 
 /**
@@ -1415,8 +1423,8 @@ export function computerInfoOf(record: ComputerRecord): ComputerInfo {
       : { largestSize: executionSettings.largestSize }),
     idleTimeout: spec.idleTimeout ?? DEFAULT_IDLE_TIMEOUT,
     autoSave: spec.autoSave !== false,
-    ...optional("saveQuiet", spelled(spec.saveQuiet, formatDuration)),
-    ...optional(
+    ...present("saveQuiet", spelled(spec.saveQuiet, formatDuration)),
+    ...present(
       "saveMaxInterval",
       spelled(spec.saveMaxInterval, formatDuration),
     ),
@@ -1435,9 +1443,7 @@ export function computerInfoOf(record: ComputerRecord): ComputerInfo {
       ? {}
       : {
           forkOf: Object.freeze({
-            ...(forkOf.computer === undefined
-              ? {}
-              : { computerId: forkOf.computer }),
+            ...present("computerId", forkOf.computer),
             version: numberOf(forkOf.version),
           }),
         }),
@@ -1452,12 +1458,8 @@ export function computerInfoOf(record: ComputerRecord): ComputerInfo {
         }),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
-    ...(record.terminatingAt === undefined
-      ? {}
-      : { terminatingAt: record.terminatingAt }),
-    ...(record.lastUsedAt === undefined
-      ? {}
-      : { lastUsedAt: record.lastUsedAt }),
+    ...present("terminatingAt", record.terminatingAt),
+    ...present("lastUsedAt", record.lastUsedAt),
     ...(record.goingToSleep === true ? { goingToSleep: true } : {}),
     ...(record.awake === undefined ? {} : { awake: awakeOf(record.awake) }),
   });
@@ -1764,13 +1766,9 @@ export function computers(
       module: options.module,
       network: options.network,
       trustKeys: options.trustKeys,
-      ...(options.placements === undefined
-        ? {}
-        : { placements: options.placements }),
+      ...present("placements", options.placements),
       client: clientOf(options.client),
-      ...(options.trustFloor === undefined
-        ? {}
-        : { trustFloor: options.trustFloor }),
+      ...present("trustFloor", options.trustFloor),
       account: async () => (await context()).scope.accountId,
       api: computerEndpointApi(() => context()),
     });
@@ -1807,10 +1805,8 @@ export function computers(
       await serviceOf(state, options)
     ).list(
       {
-        ...(limit === undefined ? {} : { limit }),
-        ...(options.continue === undefined
-          ? {}
-          : { continue: options.continue }),
+        ...present("limit", limit),
+        ...present("continue", options.continue),
       },
       signalOf(options),
     );
@@ -1832,9 +1828,9 @@ export function computers(
         {
           name,
           ...(Object.keys(spec).length === 0 ? {} : { spec }),
-          ...(workspaceOnly === undefined ? {} : { workspaceOnly }),
-          ...(noDefaultSecrets === undefined ? {} : { noDefaultSecrets }),
-          ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+          ...present("workspaceOnly", workspaceOnly),
+          ...present("noDefaultSecrets", noDefaultSecrets),
+          ...present("idempotencyKey", idempotencyKey),
           client,
         },
         signalOf(options),
@@ -1865,7 +1861,7 @@ export function computers(
       return await defaults(options, {
         revision,
         secrets: secretAttachments(secrets),
-        ...(allowIdylApiKey === undefined ? {} : { allowIdylApiKey }),
+        ...present("allowIdylApiKey", allowIdylApiKey),
       });
     },
     async secretUsage(secretId: string, options: UsageOptions = {}) {
@@ -1928,9 +1924,7 @@ export function computers(
           Object.freeze({
             name: image.name,
             displayName: image.displayName,
-            ...(image.description === undefined
-              ? {}
-              : { description: image.description }),
+            ...present("description", image.description),
             os: Object.freeze({
               name: image.os.name,
               version: image.os.version,
@@ -2003,13 +1997,4 @@ function outcomeRefused(
     message: reason ?? `${operation} ended ${state}`,
     ...(coded && reason !== undefined ? { code: reason } : {}),
   });
-}
-
-function optional<K extends string>(
-  key: K,
-  value: string | undefined,
-): Readonly<Partial<Record<K, string>>> {
-  return (value === undefined ? {} : { [key]: value }) as Readonly<
-    Partial<Record<K, string>>
-  >;
 }

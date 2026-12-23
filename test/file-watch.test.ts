@@ -117,6 +117,11 @@ describe("file watch route", () => {
       await service.watchFilesById(RESOURCE, {}),
       await service.watchFilesById(RESOURCE, { pathBase64: "/w==" }),
     ];
+    expect(
+      plane.requests
+        .filter((r) => r.url.host === subnetHost)
+        .every((r) => r.init.body === undefined),
+    ).toBe(true);
     for (const got of answers) {
       expect(got.cursor).toBe("c-2");
       expect(got.syncing).toBe(true);

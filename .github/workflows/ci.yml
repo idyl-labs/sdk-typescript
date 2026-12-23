@@ -89,8 +89,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             wasm/target
-          key: rust-wasm-${{ hashFiles('wasm/Cargo.lock', 'wasm/rust-toolchain.toml', 'wasm/**/Cargo.toml') }}
+          key: rust-wasm-${{ hashFiles('scripts/ci/wasm-cc.sh', 'wasm/scripts/build.sh', 'wasm/Cargo.lock', 'wasm/rust-toolchain.toml', 'wasm/**/Cargo.toml') }}
       - run: pnpm install --frozen-lockfile
+      - name: Check release tag annotations
+        run: scripts/ci/test-release-tag.sh
       - run: pnpm check
       - name: Scan the pull request's title and body
         if: github.event_name == 'pull_request' && matrix.node == 22

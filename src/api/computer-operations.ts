@@ -33,7 +33,8 @@ import type { ComputerOperationId } from "../resource/uuid-id.js";
 
 /**
  * Asks for a Computer to be woken. `idempotencyKey` makes an equal retry
- * return the same wake.
+ * return the same wake. A wake refused or failed with
+ * `COMPUTER_UNREACHABLE` releases its key for another attempt.
  */
 export interface CreateComputerWakeRequest {
   readonly idempotencyKey?: string;
@@ -71,7 +72,8 @@ export interface CreateComputerWakeRequest {
  * (`CreateComputerWakeRequest.rescue`).
  *
  * A `failed` wake carries `reason`, spelled as the error code that fails a
- * session for the same cause: `WAKE_TIMEOUT`, `PROFILE_FITS_NO_HOST`,
+ * session for the same cause: `COMPUTER_UNREACHABLE`, `WAKE_TIMEOUT`,
+ * `PROFILE_FITS_NO_HOST`,
  * `INSUFFICIENT_CAPACITY`, `INSUFFICIENT_DISK`, `EXECUTION_NOT_ENABLED`,
  * `IMAGE_NOT_IN_CATALOG`, `NETWORK_CLASS_NOT_ADMITTED`,
  * `ISOLATION_CLASS_NOT_ADMITTED`, `VERSION_DAMAGED`, `OUT_OF_USAGE`,

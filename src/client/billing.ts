@@ -6,6 +6,7 @@
  * view is built field by field from the served record, so a field the
  * product does not offer never reaches a caller.
  */
+import { present } from "../resource/validation.js";
 import type {
   AccountBilling as AccountBillingRecord,
   BillingAction as BillingActionRecord,
@@ -1348,10 +1349,7 @@ function quantityText<K extends string, T>(
   value: T | undefined,
   format: (value: T) => string,
 ): Readonly<Partial<Record<K, string>>> {
-  const spelling = spelled(value, format);
-  return (spelling === undefined ? {} : { [key]: spelling }) as Readonly<
-    Partial<Record<K, string>>
-  >;
+  return present(key, spelled(value, format));
 }
 
 /** A served optional count, present only when it is a positive safe integer. */

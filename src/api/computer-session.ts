@@ -144,6 +144,10 @@ export const COMPUTER_SESSION_RENEW_INTERVAL_MS = 60_000;
  * fails, or is cancelled. A retry never extends it, and neither does a
  * renewal. Once it closes, the key is free: the same request creates a new
  * session.
+ *
+ * A `COMPUTER_UNREACHABLE` refusal leaves a fresh key free. An admitted
+ * session that fails for this reason before it can start releases its key
+ * early. Any session that might have started keeps its binding.
  */
 export interface CreateComputerSessionRequest {
   /** Process-start version floor; absent is unstated and zero explicitly requires genesis. */
@@ -468,6 +472,8 @@ export function isComputerSessionPhaseTerminal(
  * - `PROFILE_FITS_NO_HOST`: a failed session whose Computer fits no host
  *   eligible to run it. The session fails as soon as that is
  *   known rather than waiting for its deadline.
+ * - `COMPUTER_UNREACHABLE`: the machine did not answer while the session
+ *   was starting. A later attempt may succeed.
  * - `WAKE_TIMEOUT`: a failed session whose Computer was not ready by
  *   {@link ComputerSessionStatus.readyBy}. A new session may succeed.
  * - `EXECUTION_NOT_ENABLED`: a failed session whose Computer's Namespace
@@ -536,6 +542,7 @@ export type ComputerSessionReason =
   | "WaitingForVersion"
   | "PROFILE_FITS_NO_HOST"
   | "WAKE_TIMEOUT"
+  | "COMPUTER_UNREACHABLE"
   | "EXECUTION_NOT_ENABLED"
   | "OUT_OF_USAGE"
   | "ACCOUNT_UNAVAILABLE"
@@ -570,6 +577,7 @@ const REASON_CLASSES: ReadonlyMap<string, ConditionReasonClass> = new Map([
   ["WaitingForVersion", "progressing"],
   ["PROFILE_FITS_NO_HOST", "blocked"],
   ["WAKE_TIMEOUT", "transient"],
+  ["COMPUTER_UNREACHABLE", "transient"],
   ["EXECUTION_NOT_ENABLED", "blocked"],
   ["OUT_OF_USAGE", "blocked"],
   ["ACCOUNT_UNAVAILABLE", "blocked"],

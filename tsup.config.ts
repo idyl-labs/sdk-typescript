@@ -24,7 +24,8 @@ export default defineConfig([
     esbuildOptions(options) {
       options.chunkNames = "shared-connection-[hash]";
     },
-    minify: false,
+    // Fold expressions before tree shaking. Keep identifiers and source maps.
+    minifySyntax: true,
   },
   // The Computer connection Worker, with its WebAssembly beside it. Built
   // from wasm/ by `pnpm build:wasm`; only pages that run a connector load

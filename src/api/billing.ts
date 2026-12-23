@@ -1509,7 +1509,9 @@ export interface GetAccountBillingResponse {
 
 /** The wire shape of the billing read's response. */
 export const getAccountBillingResponseShape: Shape<GetAccountBillingResponse> =
-  object<GetAccountBillingResponse>({ billing: always(accountBillingShape) });
+  /* @__PURE__ */ object<GetAccountBillingResponse>({
+    billing: /* @__PURE__ */ always(accountBillingShape),
+  });
 
 /**
  * Changes an Account's billing settings field by field: a field it leaves
@@ -1602,8 +1604,8 @@ export interface UpdateAccountBillingResponse {
 
 /** The wire shape of the billing update's response. */
 export const updateAccountBillingResponseShape: Shape<UpdateAccountBillingResponse> =
-  object<UpdateAccountBillingResponse>({
-    billing: always(accountBillingShape),
+  /* @__PURE__ */ object<UpdateAccountBillingResponse>({
+    billing: /* @__PURE__ */ always(accountBillingShape),
   });
 
 /** Carries the billing as a request to start the Account's trial left it. */
@@ -1613,8 +1615,8 @@ export interface StartBillingTrialResponse {
 
 /** The wire shape of the trial start's response. */
 export const startBillingTrialResponseShape: Shape<StartBillingTrialResponse> =
-  object<StartBillingTrialResponse>({
-    billing: always(accountBillingShape),
+  /* @__PURE__ */ object<StartBillingTrialResponse>({
+    billing: /* @__PURE__ */ always(accountBillingShape),
   });
 
 /**
@@ -1991,8 +1993,8 @@ export interface CreateBillingPlanChangeResponse {
 
 /** The wire shape of the plan change create's response. */
 export const createBillingPlanChangeResponseShape: Shape<CreateBillingPlanChangeResponse> =
-  object<CreateBillingPlanChangeResponse>({
-    planChange: always(billingPlanChangeShape),
+  /* @__PURE__ */ object<CreateBillingPlanChangeResponse>({
+    planChange: /* @__PURE__ */ always(billingPlanChangeShape),
   });
 
 /** Carries one plan change. */
@@ -2002,8 +2004,8 @@ export interface GetBillingPlanChangeResponse {
 
 /** The wire shape of the plan change read's response. */
 export const getBillingPlanChangeResponseShape: Shape<GetBillingPlanChangeResponse> =
-  object<GetBillingPlanChangeResponse>({
-    planChange: always(billingPlanChangeShape),
+  /* @__PURE__ */ object<GetBillingPlanChangeResponse>({
+    planChange: /* @__PURE__ */ always(billingPlanChangeShape),
   });
 
 /**
@@ -2216,8 +2218,8 @@ export interface CreateBillingPurchaseResponse {
 
 /** The wire shape of the purchase create's response. */
 export const createBillingPurchaseResponseShape: Shape<CreateBillingPurchaseResponse> =
-  object<CreateBillingPurchaseResponse>({
-    purchase: always(billingPurchaseShape),
+  /* @__PURE__ */ object<CreateBillingPurchaseResponse>({
+    purchase: /* @__PURE__ */ always(billingPurchaseShape),
   });
 
 /** Carries one purchase. */
@@ -2227,8 +2229,8 @@ export interface GetBillingPurchaseResponse {
 
 /** The wire shape of the purchase read's response. */
 export const getBillingPurchaseResponseShape: Shape<GetBillingPurchaseResponse> =
-  object<GetBillingPurchaseResponse>({
-    purchase: always(billingPurchaseShape),
+  /* @__PURE__ */ object<GetBillingPurchaseResponse>({
+    purchase: /* @__PURE__ */ always(billingPurchaseShape),
   });
 
 /** One page of an Account's purchases of extra usage, newest first. */
@@ -2236,9 +2238,11 @@ export type ListBillingPurchasesResponse = ListResponse<BillingPurchase>;
 
 /** The wire shape of a page of purchases. */
 export const listBillingPurchasesResponseShape: Shape<ListBillingPurchasesResponse> =
-  object<ListBillingPurchasesResponse>({
-    items: always(array(billingPurchaseShape)),
-    totalCount: always(integer({ unsigned: false, bits: 64 })),
+  /* @__PURE__ */ object<ListBillingPurchasesResponse>({
+    items: /* @__PURE__ */ always(/* @__PURE__ */ array(billingPurchaseShape)),
+    totalCount: /* @__PURE__ */ always(
+      /* @__PURE__ */ integer({ unsigned: false, bits: 64 }),
+    ),
     snapshotCursor: omitEmpty(string()),
     continue: omitEmpty(string()),
   });
@@ -2295,8 +2299,8 @@ export interface CreateBillingPortalSessionResponse {
 
 /** The wire shape of the portal session create's response. */
 export const createBillingPortalSessionResponseShape: Shape<CreateBillingPortalSessionResponse> =
-  object<CreateBillingPortalSessionResponse>({
-    portalSession: always(billingPortalSessionShape),
+  /* @__PURE__ */ object<CreateBillingPortalSessionResponse>({
+    portalSession: /* @__PURE__ */ always(billingPortalSessionShape),
   });
 
 /** `document` parsed once when it is JSON text, and as given otherwise. */

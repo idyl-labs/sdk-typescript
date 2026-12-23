@@ -127,8 +127,8 @@ describe("wake and sleep routes", () => {
   // sends its request document verbatim, and a pending answer (202) is a
   // result, not an error.
   for (const byIdentity of [false, true]) {
-    it(`uses the ${byIdentity ? "identity" : "name"} routes`, async () => {
-      for (const test of cases) {
+    for (const test of cases) {
+      it(`${test.method} uses the ${byIdentity ? "identity" : "name"} route for ${String(test.status)}`, async () => {
         const plane = new FakeControlPlane({
           routes: (request) =>
             request.url.host === subnetHost
@@ -162,8 +162,8 @@ describe("wake and sleep routes", () => {
           method,
         ).toEqual(test.body);
         expect(request?.init.redirect, method).toBe("manual");
-      }
-    });
+      });
+    }
   }
 
   // Contract: a read answered with another operation's identity is refused

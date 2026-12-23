@@ -158,8 +158,14 @@ this repository, the workflow and the commit. The version becomes public when
 a maintainer approves it on npm with two-factor authentication. Nothing built
 anywhere else is published.
 
-Run by hand, the same workflow rehearses a release: it builds, checks and
-packs a commit of `main`, and uploads nothing.
+Before tagging, run the workflow by hand on the chosen commit of `main`.
+It saves the archive and a `SHA256SUMS` manifest as a workflow artifact.
+Release builds use Clang and llvm-ar 18, selected by `scripts/ci/wasm-cc.sh`.
+On Linux, run `scripts/ci/package-files.sh` on the tested archive and
+compare its output with the manifest. Stop on any difference. Include
+the SHA-256 of the matching manifest on a line of its own in the annotated
+tag message, in the form `Distribution-SHA256: <digest>`. The tag build
+checks this digest before staging the archive.
 
 The release's reference pages are written into a checkout of the
 documentation site, from a checkout of the release's commit, and land there
