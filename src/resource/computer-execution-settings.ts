@@ -132,10 +132,10 @@ export function validateComputerSize(size: ComputerSize): void {
 export interface ComputerExecutionSettings {
   /**
    * The isolation class the computer runs in, chosen when it is created:
-   * `secure-container`, a container behind an application kernel, or `vm`, a
-   * whole Linux machine its user administers. A computer that states none runs
-   * in `secure-container`, whatever its subnet's default says. The class must
-   * be one the subnet's runtime policy admits.
+   * `vm`, a whole Linux machine its user administers, which a create that
+   * states none receives, or `secure-container`, a container behind an
+   * application kernel. The class must be one the subnet's runtime policy
+   * admits.
    */
   readonly isolation?: ComputerIsolationClass;
   /**

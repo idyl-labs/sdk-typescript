@@ -1188,7 +1188,6 @@ describe("idyl.computers listing and images", () => {
         desktop: false,
         patch: "2026.01.02",
         default: true,
-        isolation: "secure-container",
       },
     ]);
     expect(network.computerCalls()).toEqual([
@@ -1196,58 +1195,36 @@ describe("idyl.computers listing and images", () => {
     ]);
   });
 
-  // Contract: the images of one isolation class are read with the class as
-  // the query, and each states the class it serves; a class no Computer may
-  // select is refused before any request.
-  it("reads the images of one isolation class", async () => {
+  // Contract: an image carries the isolation class the catalogue states for
+  // it, whatever that is, and none when the catalogue states none.
+  it("reports an image's isolation class as stated", async () => {
+    const image = {
+      displayName: "Ubuntu 26.04 LTS",
+      os: { name: "ubuntu", version: "26.04" },
+      gpu: false,
+      image: "registry.example.com/ubuntu@sha256:00",
+      patch: "2026.11.01",
+      default: false,
+    };
     const network = new FakeNetwork((request) =>
       request.url.pathname.endsWith("/computer-images")
         ? json({
-            items:
-              request.url.searchParams.get("isolation") === "vm"
-                ? [
-                    {
-                      name: "ubuntu-26.04-machine",
-                      displayName: "Ubuntu 26.04 LTS machine",
-                      os: { name: "ubuntu", version: "26.04" },
-                      gpu: false,
-                      image: "registry.example.com/ubuntu-machine@sha256:00",
-                      patch: "2026.11.01",
-                      default: true,
-                      isolation: "vm",
-                      desktop: true,
-                    },
-                  ]
-                : [],
-            totalCount: 0,
+            items: [
+              { ...image, name: "ubuntu-26.04-machine", isolation: "vm" },
+              { ...image, name: "ubuntu-later", isolation: "later-class" },
+              { ...image, name: "ubuntu-unstated" },
+            ],
+            totalCount: 3,
           })
         : undefined,
     );
-    const { computers } = network.client();
-    const unknown = "microvm" as "vm";
-    await expect(computers.images({ isolation: unknown })).rejects.toThrow(
-      "list images: isolation class must be secure-container or vm",
-    );
-    expect(network.plane.requests).toHaveLength(0);
-    expect(await computers.images({ isolation: "vm" })).toEqual([
-      {
-        name: "ubuntu-26.04-machine",
-        displayName: "Ubuntu 26.04 LTS machine",
-        os: { name: "ubuntu", version: "26.04" },
-        gpu: false,
-        desktop: true,
-        patch: "2026.11.01",
-        default: true,
-        isolation: "vm",
-      },
+    const images = await network.client().computers.images();
+    expect(images.map((each) => each.isolation)).toEqual([
+      "vm",
+      "later-class",
+      undefined,
     ]);
-    expect(await computers.images({ isolation: "secure-container" })).toEqual(
-      [],
-    );
-    expect(network.computerCalls()).toEqual([
-      `GET /v1/accounts/550000000001/subnets/550000000002/computer-images?isolation=vm`,
-      `GET /v1/accounts/550000000001/subnets/550000000002/computer-images?isolation=secure-container`,
-    ]);
+    expect(images[2]).not.toHaveProperty("isolation");
   });
 });
 
@@ -1614,67 +1591,63 @@ describe("Computer.refresh", () => {
 });
 
 describe("Computer isolation", () => {
-  // Contract: a create states the isolation class in the contract's spelling,
-  // and a read reports it.
-  it("states and reports the isolation class", async () => {
-    let sent: unknown;
-    const network = new FakeNetwork((request, body) => {
-      if (request.method === "POST" && request.url.pathname === computersPath) {
-        sent = body;
-        return json(
-          {
-            computer: computerRecord({
-              spec: { execution: { isolation: "vm" } },
-            }),
-          },
-          201,
-        );
-      }
-      return undefined;
-    });
-    const computer = await network.client().computers.create({
-      name: "api-dev",
-      isolation: "vm",
-    });
-    expect(sent).toMatchObject({ spec: { execution: { isolation: "vm" } } });
-    expect(computer.snapshot.settings.isolation).toBe("vm");
-  });
-
-  // Contract: an update changes the isolation class, with an image of the
-  // new class only when one is stated, and a class no Computer may select is
-  // refused before any request.
-  it("changes the isolation class on update", async () => {
+  // Contract: no option of a create or an update names an isolation class,
+  // and a class a caller without types gives is not sent.
+  it("sends no isolation class", async () => {
     const sent: unknown[] = [];
     const network = new FakeNetwork((request, body) => {
       const { pathname } = request.url;
-      if (pathname === `${computersPath}/api-dev`) {
-        return json({ computer: computerRecord() });
+      const method = request.init.method;
+      if (method === "POST" && pathname === computersPath) {
+        sent.push(body);
+        return json({ computer: computerRecord() }, 201);
       }
-      if (request.method === "PATCH" && pathname === byId) {
+      if (method === "PATCH" && pathname === byId) {
         sent.push(body);
         return json({ computer: computerRecord() });
       }
       return undefined;
     });
-    const computer = await network.client().computers.get("api-dev");
-    await computer.update({ isolation: "vm" });
-    await computer.update({
+    const computer = await network.client().computers.create({
+      name: "api-dev",
+      size: "small",
+      // @ts-expect-error a create takes no isolation class
       isolation: "vm",
-      image: "ubuntu-26.04-machine",
-      client: "console",
     });
-    const unknown = "microvm" as "vm";
-    await expect(computer.update({ isolation: unknown })).rejects.toThrow(
-      "isolation: must be secure-container or vm",
-    );
+    // @ts-expect-error an update takes no isolation class
+    await computer.update({ size: "medium", isolation: "vm" });
     expect(sent).toEqual([
-      { isolation: "vm", client: "sdk" },
       {
-        image: { idyl: "ubuntu-26.04-machine" },
-        isolation: "vm",
-        client: "console",
+        name: "api-dev",
+        subnet: "550000000002",
+        spec: { execution: { size: "small" } },
+        client: "sdk",
       },
+      { size: "medium", client: "sdk" },
     ]);
+  });
+
+  // Contract: a Computer's settings carry the isolation class its record
+  // states, whatever that is, and none when the record states none.
+  it("reports the isolation class as stated", async () => {
+    for (const isolation of ["vm", "secure-container", "later-class"]) {
+      const network = new FakeNetwork((request) =>
+        request.url.pathname === `${computersPath}/api-dev`
+          ? json({
+              computer: computerRecord({ spec: { execution: { isolation } } }),
+            })
+          : undefined,
+      );
+      const computer = await network.client().computers.get("api-dev");
+      expect(computer.snapshot.settings.isolation).toBe(isolation);
+    }
+    const network = new FakeNetwork((request) =>
+      request.url.pathname === `${computersPath}/api-dev`
+        ? json({ computer: computerRecord() })
+        : undefined,
+    );
+    const computer = await network.client().computers.get("api-dev");
+    expect(computer.snapshot.settings).not.toHaveProperty("isolation");
   });
 });
 

@@ -26,7 +26,6 @@ import {
   parseJournalEntryId,
   type JournalEntryId,
 } from "../resource/uuid-id.js";
-import { imageCatalogQuery } from "../internal/listquery.js";
 import { computerHandleService } from "../services/computers.js";
 import { vaultSecretsService } from "../services/vault-secrets.js";
 import type { ComputerHandleService } from "../services/computers.js";
@@ -409,8 +408,8 @@ export interface WakeOptions extends CallOptions {
    * shows its whole start on the System Console and gives a root shell
    * there, whatever is broken in the Computer's normal start. The rescue run
    * ends when the Computer sleeps, and the next wake is a normal start. Only
-   * a Full VM Computer that is asleep takes the option. `false` or absent
-   * wakes the Computer for a normal start.
+   * a Computer that is asleep takes the option. `false` or absent wakes the
+   * Computer for a normal start.
    */
   readonly rescue?: boolean;
   /**
@@ -1467,7 +1466,7 @@ export function computerInfoOf(record: ComputerRecord): ComputerInfo {
 
 /** The image catalogue entry a Computer can start from. */
 export interface ComputerImage {
-  /** The name a create or update states, such as `ubuntu-26.04`. */
+  /** The name a create or update states, such as `ubuntu-26.04-machine`. */
   readonly name: string;
   /** The name to show a person, such as `Ubuntu 26.04 LTS`. */
   readonly displayName: string;
@@ -1481,28 +1480,10 @@ export interface ComputerImage {
   readonly desktop: boolean;
   /** Its current patch level. */
   readonly patch: string;
-  /**
-   * Whether a create in the image's isolation class that states no image
-   * receives this image.
-   */
+  /** Whether a create that states no image receives this image. */
   readonly default: boolean;
-  /**
-   * The isolation class the image serves, `secure-container` or `vm`: only a
-   * Computer in that class runs the image.
-   */
-  readonly isolation:
-    "secure-container" | "vm" | (string & Record<never, never>);
-}
-
-/** Which images `images` lists. */
-export interface ImagesOptions extends CallOptions {
-  /**
-   * The isolation class whose images to list, `secure-container` or `vm`.
-   * The list of a class not offered where the Account's Computers live is
-   * empty, so a class is offered exactly when its list is not. When absent, the
-   * `secure-container` images are listed.
-   */
-  readonly isolation?: "secure-container" | "vm";
+  /** The isolation class IDYL states for the image: `vm` for a Full VM. */
+  readonly isolation?: string;
 }
 
 /** One size a Computer can run at, as offered by IDYL. */
@@ -1559,7 +1540,7 @@ export interface ComputerSecretUsage {
  * ```ts
  * const computer = await idyl.computers.create({
  *   name: "research",
- *   image: "ubuntu-26.04",
+ *   image: "ubuntu-26.04-machine",
  * });
  *
  * const same = await idyl.computers.get("research");
@@ -1571,8 +1552,10 @@ export interface ComputerSecretUsage {
  */
 export interface Computers {
   /**
-   * Creates a Computer and returns its handle. Every setting is optional;
-   * one left out takes IDYL's default, the image the catalogue's default.
+   * Creates a Computer and returns its handle. A Computer is a Full VM: a
+   * whole Linux machine with its own kernel, which you administer. Every
+   * setting is optional; one left out takes IDYL's default, the image the
+   * catalogue's default.
    *
    * @throws {@link TypeError} an option is invalid, naming the field, before
    * any request is sent
@@ -1684,16 +1667,12 @@ export interface Computers {
     options?: UsageOptions,
   ): Promise<ComputerSecretUsage>;
   /**
-   * The image catalogue a Computer can start from, for one isolation class:
-   * `secure-container` unless `isolation` names another. Empty for a class
-   * that is not offered.
+   * The image catalogue a Computer can start from.
    *
-   * @throws {@link TypeError} `isolation` names no isolation class, before
-   * any request is sent
    * @throws {@link ApiError} IDYL refuses the request
    * @throws {@link TransportError} the request does not complete
    */
-  images(options?: ImagesOptions): Promise<readonly ComputerImage[]>;
+  images(options?: CallOptions): Promise<readonly ComputerImage[]>;
   /**
    * The sizes a Computer can run at, smallest first, as IDYL offers them. The
    * read needs no credential and no Account.
@@ -1910,15 +1889,9 @@ export function computers(
         buildConnector({ ...options, network: stated, trustKeys: keys }),
       );
     },
-    async images(options: ImagesOptions = {}) {
-      const { isolation } = options;
-      // A class no Computer may select is refused before the client's
-      // context, which may read the network, is resolved.
-      if (isolation !== undefined) imageCatalogQuery(isolation);
+    async images(options: CallOptions = {}) {
       const computers = await service(options);
-      const catalogue = await (isolation === undefined
-        ? computers.listImages(signalOf(options))
-        : computers.listImagesFor(isolation, signalOf(options)));
+      const catalogue = await computers.listImages(signalOf(options));
       return Object.freeze(
         catalogue.items.map((image) =>
           Object.freeze({
@@ -1933,7 +1906,7 @@ export function computers(
             desktop: image.desktop === true,
             patch: image.patch,
             default: image.default,
-            isolation: image.isolation ?? "secure-container",
+            ...present("isolation", image.isolation),
           }),
         ),
       );

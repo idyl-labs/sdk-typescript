@@ -244,12 +244,10 @@ export interface SessionOpen {
   readonly locale?: string;
   /**
    * Holds the session until the Computer's machine has finished starting
-   * its services, and starts its process only then. For a Full VM Computer
-   * that is when the services its machine starts at boot have each started
-   * or failed; a service that fails does not hold up the wait. A secure
-   * container starts no services, so it is ready at once and the option
-   * adds no wait. `false` or absent starts the session without that wait,
-   * whatever the services are doing.
+   * its services, and starts its process only then: when the services the
+   * machine starts at boot have each started or failed. A service that fails
+   * does not hold up the wait. `false` or absent starts the session without
+   * that wait, whatever the services are doing.
    *
    * The Computer's session agent, the program in the Computer that starts
    * its sessions, holds each session for at most 20 s. When the machine is

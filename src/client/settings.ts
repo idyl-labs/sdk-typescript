@@ -43,20 +43,12 @@ export interface SecretAttachment {
 /** The settings a create may state; each one left out takes IDYL's default. */
 export interface ComputerSettingsOptions {
   /**
-   * The image: a catalogue name such as `ubuntu-26.04` (see
+   * The image: a catalogue name such as `ubuntu-26.04-machine` (see
    * `idyl.computers.images()`), or the reference of your own public image
    * such as `ghcr.io/example/toolbox:1.4`. A value with `/`, `:` or `@` is
    * a reference; a catalogue name never has one.
    */
   readonly image?: string;
-  /**
-   * How the Computer is isolated: `secure-container` (the default), a
-   * container behind an application kernel, or `vm`, a whole Linux machine
-   * you administer. `idyl.computers.images({ isolation })` lists the images
-   * of a class, and is empty for a class that is not offered. An
-   * `update` can change it later.
-   */
-  readonly isolation?: "secure-container" | "vm";
   /**
    * The tier of machine it runs on: `economy`, `standard` or `performance`,
    * which it runs on alone, or `best-available` (the default), the first of
@@ -160,16 +152,6 @@ export interface UpdateComputerOptions extends CallOptions {
   /** The image, as on create. */
   readonly image?: string;
   /**
-   * Moves the Computer to another isolation class, `secure-container` or
-   * `vm`, from its next start; its files under `/workspace` carry over.
-   * Each image serves one class: without `image`, the Computer takes the
-   * default image of the class it moves to, and an `image` stated beside
-   * it must be one of that class (`idyl.computers.images({ isolation })`).
-   * A class not offered where the Computer lives is refused with
-   * `ERROR_CODE_ISOLATION_CLASS_NOT_ADMITTED`.
-   */
-  readonly isolation?: "secure-container" | "vm";
-  /**
    * The tier of machine it runs on, as on create, from its next start. A
    * `best-available` Computer may run on another tier at each start;
    * `awake.tier` names the tier it runs on.
@@ -243,7 +225,6 @@ export function settingsRequest(
     ...field("size", options.size, text),
     ...field("cpu", options.cpu, (cpu) => decodeCpu(text(cpu))),
     ...field("memory", options.memory, (memory) => decodeMemory(text(memory))),
-    ...field("isolation", options.isolation, text),
     ...field("tier", options.tier, text),
     ...field("cpuAllocationPolicy", options.cpuAllocationPolicy, text),
     ...networkField(options.network, options.allow),
@@ -286,7 +267,6 @@ export function updateRequest(
   const request: UpdateComputerRequest = {
     ...field("name", options.name, text),
     ...field("image", options.image, image),
-    ...field("isolation", options.isolation, text),
     ...field("tier", options.tier, text),
     ...nullable("cpuAllocationPolicy", options.cpuAllocationPolicy, text),
     ...field("size", options.size, text),

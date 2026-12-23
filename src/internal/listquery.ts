@@ -143,21 +143,6 @@ export function pageQuery(options: PageOptions): string {
   return query.size === 0 ? "" : `?${query.toString()}`;
 }
 
-/**
- * The query of an image catalog read for one isolation class:
- * `?isolation=<class>`. The class is `secure-container` or `vm`, the classes
- * a Computer may select; any other value throws a `TypeError` before a
- * request is made.
- */
-export function imageCatalogQuery(isolation: string): string {
-  if (isolation !== "secure-container" && isolation !== "vm") {
-    throw new TypeError(
-      "list images: isolation class must be secure-container or vm",
-    );
-  }
-  return `?${new URLSearchParams({ isolation }).toString()}`;
-}
-
 /** A saved file selector; exact byte spelling is retained in query fields. */
 export function fileQuery(options: FileReadOptions): string {
   const query = new URLSearchParams();

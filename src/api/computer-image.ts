@@ -61,8 +61,8 @@ export interface ComputerImage {
   readonly default: boolean;
   /**
    * The isolation class the entry serves: a Computer in that class, and no
-   * other, may name it. Each entry serves one class. `undefined` is
-   * `secure-container`, and none is written.
+   * other, may name it. Each entry serves one class. `undefined` states no
+   * class, and none is written.
    */
   readonly isolation?: ComputerIsolationClass;
   /**
@@ -93,7 +93,7 @@ const computerImageShape: Shape<ComputerImage> = object<ComputerImage>({
 
 /**
  * The IDYL image catalog of one Subnet, served whole on one page. Without a
- * query it lists the entries a Computer in `secure-container` may name.
+ * query it lists the entries a create that states no isolation class may name.
  * With the query `isolation`, naming an isolation class a Computer may
  * select, it lists the entries a Computer in that class may name, each
  * stating the class, and is empty when the Subnet's runtime policy does not

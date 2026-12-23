@@ -29,9 +29,9 @@ import { formatVolume } from "../resource/volume.js";
  * is not stated and takes IDYL's default.
  */
 export interface ExecutionSettings {
-  /** The image: an IDYL catalogue name such as `ubuntu-26.04`, or an image reference. */
+  /** The image: an IDYL catalogue name such as `ubuntu-26.04-machine`, or an image reference. */
   readonly image?: string;
-  /** How it is isolated: `secure-container` or `vm`. Absent is `secure-container`. */
+  /** The isolation class the settings state: `vm` for a Full VM. */
   readonly isolation?: string;
   /**
    * The tier of machine it runs on: `economy`, `standard`, `performance` or
@@ -175,7 +175,7 @@ export interface HistoryEntry {
   readonly wake?: { readonly session: string; readonly rescue?: boolean };
   /**
    * Why a `restart` entry's execution started again: `reason` is `node-lost`,
-   * `failed`, when the Computer's machine or container failed, or `replaced`.
+   * `failed`, when the Computer's machine failed, or `replaced`.
    */
   readonly restart?: { readonly reason: string };
 }
