@@ -2300,6 +2300,9 @@ describe("client dock states", () => {
 
   /** Brings a new connector into `row`'s state, with a terminal open. */
   async function enter(row: Row): Promise<Scene> {
+    // The pauses between certificate requests are drawn. With this draw the
+    // last one has passed by the time a test opens a session.
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
     vi.useFakeTimers({
       toFake: [
         "setTimeout",
