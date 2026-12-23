@@ -1172,13 +1172,9 @@ export class Computer {
    * Restores the files and execution settings of a saved version, by
    * number or by name, and waits until the restored files are published as
    * a further version. History only moves forward: the restore is an entry
-   * of its own and every earlier one is kept. The settings apply at the
-   * next start, and the next session sees the restored files. A Computer
-   * running the same system as the selected version keeps running: the
-   * restored files reach it as a published upload does, replacing unsaved
-   * changes to the same paths. A Computer running a different system is put
-   * to sleep for the restore: it is saved as it is, its sessions end with
-   * reason `PutToSleep`, and the restore is published once it is asleep.
+   * of its own and every earlier one is kept. The Computer must be asleep:
+   * put it to sleep with `sleep` first. It starts next on the restored
+   * version.
    *
    * @param version the number of the version to restore, or its name
    * @throws {@link TypeError} `version` is neither a non-negative integer

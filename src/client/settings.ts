@@ -148,7 +148,10 @@ export interface UpdateComputerOptions extends CallOptions {
    * it, while its ID, files, history and running commands stay as they are.
    */
   readonly name?: string;
-  /** The image, as on create. */
+  /**
+   * The image, as on create. A change is refused while the Computer runs and
+   * once it has been saved.
+   */
   readonly image?: string;
   /**
    * The tier of machine it runs on, as on create, from its next start. A

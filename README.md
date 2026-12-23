@@ -144,6 +144,7 @@ for (const config of ["baseline", "tuned"]) {
 ```ts
 const { version } = await computer.save();
 await computer.exec("rm -rf data");
+await computer.sleep(); // a restore needs the Computer asleep
 await computer.restore(version); // data/ is back
 ```
 
