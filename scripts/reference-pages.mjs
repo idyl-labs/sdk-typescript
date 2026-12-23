@@ -85,7 +85,6 @@ export const PAGES = [
       "CreateComputerOptions",
       "ComputerImage",
       "ImageShell",
-      "ImagesOptions",
       "ComputerSizeInfo",
     ],
   },

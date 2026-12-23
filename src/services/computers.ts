@@ -50,7 +50,7 @@ import {
   computerSecretsById,
 } from "../internal/apipath.js";
 import { listEnvelope } from "../internal/envelopes.js";
-import { computerListQuery, imageCatalogQuery } from "../internal/listquery.js";
+import { computerListQuery } from "../internal/listquery.js";
 import { resolvePlacement } from "../internal/routing.js";
 import {
   decodeListComputerImagesResponse,
@@ -62,7 +62,6 @@ import { ZoneCollection } from "../internal/zone.js";
 import type { RequestOptions } from "../request.js";
 import type { AccountId } from "../resource/id.js";
 import { parseComputerId } from "../resource/uuid-id.js";
-import type { ComputerIsolationClass } from "../resource/computer-execution-settings.js";
 import { waitForDeletion } from "../wait.js";
 import type { WaitOptions } from "../wait.js";
 import type {
@@ -240,18 +239,6 @@ export interface ComputersService
    * no Namespace serves it too.
    */
   listImages(request?: RequestOptions): Promise<ListComputerImagesResponse>;
-  /**
-   * The IDYL images of the resolved Subnet's catalog that a Computer in
-   * `isolation` may name, each stating the class. The list is empty when
-   * the Subnet does not admit the class, so a caller offers the class
-   * exactly when it is not. `isolation` is `secure-container` or `vm`; any
-   * other value throws a `TypeError` before a request is made. Read and
-   * scoped as {@link listImages} is.
-   */
-  listImagesFor(
-    isolation: ComputerIsolationClass,
-    request?: RequestOptions,
-  ): Promise<ListComputerImagesResponse>;
   /**
    * Creates a session in the Computer addressed by name and returns it as
    * the platform answered: ready, or pending while the Computer wakes,
@@ -498,7 +485,6 @@ type ComputerMethods = Pick<
   | "deleteById"
   | "list"
   | "listImages"
-  | "listImagesFor"
   | "getSessionById"
   | "listSessionsById"
   | "listSecretsById"
@@ -549,24 +535,6 @@ function computerMethods({
   collection,
 }: ReturnType<typeof computerCollection>): ComputerMethods {
   const { accountId, namespace: namespaceName } = addressed.scope;
-  /** Reads the resolved Subnet's image catalog with the query given. */
-  const listImages = async (
-    query: string,
-    request: RequestOptions,
-  ): Promise<ListComputerImagesResponse> => {
-    const resolved = await resolvePlacement(addressed, {
-      requireNamespace: false,
-      ...signalOption(request.signal),
-    });
-    const response = await addressed.state.transport.json<unknown>(
-      "GET",
-      resolved.endpoint,
-      accountSubnet(accountId, resolved.subnet, "computer-images") + query,
-      signalOption(request.signal),
-    );
-    listEnvelope(response, "computer images");
-    return decodeListComputerImagesResponse(response);
-  };
   return {
     async create(request, options = {}) {
       createComputerRequestShape.unknownFields(request, "");
@@ -635,10 +603,18 @@ function computerMethods({
       );
     },
     async listImages(request = {}) {
-      return await listImages("", request);
-    },
-    async listImagesFor(isolation, request = {}) {
-      return await listImages(imageCatalogQuery(isolation), request);
+      const resolved = await resolvePlacement(addressed, {
+        requireNamespace: false,
+        ...signalOption(request.signal),
+      });
+      const response = await addressed.state.transport.json<unknown>(
+        "GET",
+        resolved.endpoint,
+        accountSubnet(accountId, resolved.subnet, "computer-images"),
+        signalOption(request.signal),
+      );
+      listEnvelope(response, "computer images");
+      return decodeListComputerImagesResponse(response);
     },
     async getSessionById(computerId, sessionId, options = {}) {
       const sessions = sessionsById(computerId);

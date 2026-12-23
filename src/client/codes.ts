@@ -135,13 +135,9 @@ export const ERROR_CODE_NETWORK_CLASS_NOT_ADMITTED =
   "NETWORK_CLASS_NOT_ADMITTED";
 
 /**
- * An isolation class not offered where the Computer lives (HTTP 403), on a
- * create or on an update that moves the Computer to another class; a wake
- * or command of a Computer whose class is withdrawn there fails with it
- * too. The
- * details name the refused class under `isolation.class` and the offered
- * ones under `allowedIsolationClasses`. `idyl.computers.images({ isolation })`
- * is empty for a class that is not offered.
+ * Settings IDYL does not offer (HTTP 403), on a create, a fork or an update:
+ * `detail` says which. A wake or a command of a Computer whose settings IDYL
+ * no longer offers fails with it too.
  */
 export const ERROR_CODE_ISOLATION_CLASS_NOT_ADMITTED =
   "ISOLATION_CLASS_NOT_ADMITTED";

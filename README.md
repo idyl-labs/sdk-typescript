@@ -61,10 +61,7 @@ import { Idyl } from "@idyl-sh/sdk";
 
 const idyl = new Idyl({ apiKey: process.env.IDYL_API_KEY });
 
-const computer = await idyl.computers.create({
-  name: "eval",
-  image: "dev-ubuntu-26.04",
-});
+const computer = await idyl.computers.create({ name: "eval" });
 
 await computer.files.upload("eval.py", await readFile("eval.py"));
 const { stdout } = await computer.exec("python3 eval.py");
@@ -81,6 +78,9 @@ node quickstart.mjs
 
 It prints `passed 42`.
 
+A Computer is a Full VM: a whole Linux machine with its own kernel, which you
+administer.
+
 ## Usage
 
 Each example in this section and under [Errors](#errors) is an ES module,
@@ -95,7 +95,6 @@ import { ExitError } from "@idyl-sh/sdk";
 
 const runner = await idyl.computers.create({
   name: "test-runner",
-  image: "ubuntu-26.04",
   cpu: "4",
   memory: "8Gi",
 });
@@ -145,6 +144,7 @@ for (const config of ["baseline", "tuned"]) {
 ```ts
 const { version } = await computer.save();
 await computer.exec("rm -rf data");
+await computer.sleep(); // a restore needs the Computer asleep
 await computer.restore(version); // data/ is back
 ```
 

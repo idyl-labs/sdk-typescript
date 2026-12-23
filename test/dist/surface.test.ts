@@ -206,7 +206,6 @@ const PUBLIC_SURFACE = [
   "Idyl",
   "IdylOptions",
   "ImageShell",
-  "ImagesOptions",
   "ListFilesOptions",
   "ListFilesPageOptions",
   "ListOptions",

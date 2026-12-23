@@ -26,7 +26,6 @@ import {
   parseJournalEntryId,
   type JournalEntryId,
 } from "../resource/uuid-id.js";
-import { imageCatalogQuery } from "../internal/listquery.js";
 import { computerHandleService } from "../services/computers.js";
 import { vaultSecretsService } from "../services/vault-secrets.js";
 import type { ComputerHandleService } from "../services/computers.js";
@@ -80,6 +79,7 @@ import {
   type SecretAttachmentStatus,
 } from "./secrets.js";
 import {
+  refuseWorkspaceOnly,
   secretAttachments,
   settingsRequest,
   updateRequest,
@@ -265,12 +265,6 @@ export interface CreateComputerOptions
    * settings in its history. `sdk` when absent.
    */
   readonly client?: "sdk" | "console" | "cli";
-  /**
-   * Makes a Computer that saves only `/workspace`: its system files outside
-   * `/workspace`, such as installed packages, users and `/etc`, start from
-   * its image at each wake. Absent or `false`, it saves its whole system.
-   */
-  readonly workspaceOnly?: boolean;
   /** Skip this Namespace's default Secrets. Explicit `secrets` still apply. */
   readonly noDefaultSecrets?: boolean;
 }
@@ -309,12 +303,6 @@ export interface ForkOptions extends CallOptions {
   readonly from?: string | number;
   /** Makes the fork safe to repeat, as a create's key does. */
   readonly idempotencyKey?: string;
-  /**
-   * Makes a fork that saves only `/workspace` and carries none of this
-   * Computer's system files. Absent or `false`, the fork saves its whole
-   * system, whatever this Computer saves.
-   */
-  readonly workspaceOnly?: boolean;
   /**
    * How long to wait for the copy, in milliseconds; ten minutes when
    * absent. A wait that runs out rejects with a `TimeoutError`
@@ -409,8 +397,8 @@ export interface WakeOptions extends CallOptions {
    * shows its whole start on the System Console and gives a root shell
    * there, whatever is broken in the Computer's normal start. The rescue run
    * ends when the Computer sleeps, and the next wake is a normal start. Only
-   * a Full VM Computer that is asleep takes the option. `false` or absent
-   * wakes the Computer for a normal start.
+   * a Computer that is asleep takes the option. `false` or absent wakes the
+   * Computer for a normal start.
    */
   readonly rescue?: boolean;
   /**
@@ -1184,13 +1172,9 @@ export class Computer {
    * Restores the files and execution settings of a saved version, by
    * number or by name, and waits until the restored files are published as
    * a further version. History only moves forward: the restore is an entry
-   * of its own and every earlier one is kept. The settings apply at the
-   * next start, and the next session sees the restored files. A Computer
-   * running the same system as the selected version keeps running: the
-   * restored files reach it as a published upload does, replacing unsaved
-   * changes to the same paths. A Computer running a different system is put
-   * to sleep for the restore: it is saved as it is, its sessions end with
-   * reason `PutToSleep`, and the restore is published once it is asleep.
+   * of its own and every earlier one is kept. The Computer must be asleep:
+   * put it to sleep with `sleep` first. It starts next on the restored
+   * version.
    *
    * @param version the number of the version to restore, or its name
    * @throws {@link TypeError} `version` is neither a non-negative integer
@@ -1259,7 +1243,8 @@ export class Computer {
    * within `timeoutMs`; the fork goes on
    */
   async fork(options: ForkOptions): Promise<Computer> {
-    const { name, idempotencyKey, workspaceOnly } = options;
+    refuseWorkspaceOnly(options);
+    const { name, idempotencyKey } = options;
     const stated = (options as { readonly from?: unknown }).from;
     if ("from" in options && (stated === undefined || stated === "")) {
       throw new TypeError(
@@ -1275,7 +1260,6 @@ export class Computer {
       {
         name: forkName,
         forkOf: { source: { computer: record.id }, entry },
-        ...present("workspaceOnly", workspaceOnly),
         ...present("idempotencyKey", idempotencyKey),
       },
       signalOf(options),
@@ -1467,7 +1451,7 @@ export function computerInfoOf(record: ComputerRecord): ComputerInfo {
 
 /** The image catalogue entry a Computer can start from. */
 export interface ComputerImage {
-  /** The name a create or update states, such as `ubuntu-26.04`. */
+  /** The name a create or update states, such as `ubuntu-26.04-machine`. */
   readonly name: string;
   /** The name to show a person, such as `Ubuntu 26.04 LTS`. */
   readonly displayName: string;
@@ -1481,28 +1465,10 @@ export interface ComputerImage {
   readonly desktop: boolean;
   /** Its current patch level. */
   readonly patch: string;
-  /**
-   * Whether a create in the image's isolation class that states no image
-   * receives this image.
-   */
+  /** Whether a create that states no image receives this image. */
   readonly default: boolean;
-  /**
-   * The isolation class the image serves, `secure-container` or `vm`: only a
-   * Computer in that class runs the image.
-   */
-  readonly isolation:
-    "secure-container" | "vm" | (string & Record<never, never>);
-}
-
-/** Which images `images` lists. */
-export interface ImagesOptions extends CallOptions {
-  /**
-   * The isolation class whose images to list, `secure-container` or `vm`.
-   * The list of a class not offered where the Account's Computers live is
-   * empty, so a class is offered exactly when its list is not. When absent, the
-   * `secure-container` images are listed.
-   */
-  readonly isolation?: "secure-container" | "vm";
+  /** The isolation class IDYL states for the image: `vm` for a Full VM. */
+  readonly isolation?: string;
 }
 
 /** One size a Computer can run at, as offered by IDYL. */
@@ -1559,7 +1525,7 @@ export interface ComputerSecretUsage {
  * ```ts
  * const computer = await idyl.computers.create({
  *   name: "research",
- *   image: "ubuntu-26.04",
+ *   image: "ubuntu-26.04-machine",
  * });
  *
  * const same = await idyl.computers.get("research");
@@ -1571,8 +1537,10 @@ export interface ComputerSecretUsage {
  */
 export interface Computers {
   /**
-   * Creates a Computer and returns its handle. Every setting is optional;
-   * one left out takes IDYL's default, the image the catalogue's default.
+   * Creates a Computer and returns its handle. A Computer is a Full VM: a
+   * whole Linux machine with its own kernel, which you administer. Every
+   * setting is optional; one left out takes IDYL's default, the image the
+   * catalogue's default.
    *
    * @throws {@link TypeError} an option is invalid, naming the field, before
    * any request is sent
@@ -1684,16 +1652,12 @@ export interface Computers {
     options?: UsageOptions,
   ): Promise<ComputerSecretUsage>;
   /**
-   * The image catalogue a Computer can start from, for one isolation class:
-   * `secure-container` unless `isolation` names another. Empty for a class
-   * that is not offered.
+   * The image catalogue a Computer can start from.
    *
-   * @throws {@link TypeError} `isolation` names no isolation class, before
-   * any request is sent
    * @throws {@link ApiError} IDYL refuses the request
    * @throws {@link TransportError} the request does not complete
    */
-  images(options?: ImagesOptions): Promise<readonly ComputerImage[]>;
+  images(options?: CallOptions): Promise<readonly ComputerImage[]>;
   /**
    * The sizes a Computer can run at, smallest first, as IDYL offers them. The
    * read needs no credential and no Account.
@@ -1821,14 +1785,14 @@ export function computers(
       const name = requireName(options.name);
       const spec = settingsRequest(options);
       const client = clientOf(options.client);
-      const { idempotencyKey, workspaceOnly, noDefaultSecrets } = options;
+      refuseWorkspaceOnly(options);
+      const { idempotencyKey, noDefaultSecrets } = options;
       const { computer } = await (
         await serviceOf(state, options)
       ).create(
         {
           name,
           ...(Object.keys(spec).length === 0 ? {} : { spec }),
-          ...present("workspaceOnly", workspaceOnly),
           ...present("noDefaultSecrets", noDefaultSecrets),
           ...present("idempotencyKey", idempotencyKey),
           client,
@@ -1910,15 +1874,9 @@ export function computers(
         buildConnector({ ...options, network: stated, trustKeys: keys }),
       );
     },
-    async images(options: ImagesOptions = {}) {
-      const { isolation } = options;
-      // A class no Computer may select is refused before the client's
-      // context, which may read the network, is resolved.
-      if (isolation !== undefined) imageCatalogQuery(isolation);
+    async images(options: CallOptions = {}) {
       const computers = await service(options);
-      const catalogue = await (isolation === undefined
-        ? computers.listImages(signalOf(options))
-        : computers.listImagesFor(isolation, signalOf(options)));
+      const catalogue = await computers.listImages(signalOf(options));
       return Object.freeze(
         catalogue.items.map((image) =>
           Object.freeze({
@@ -1933,7 +1891,7 @@ export function computers(
             desktop: image.desktop === true,
             patch: image.patch,
             default: image.default,
-            isolation: image.isolation ?? "secure-container",
+            ...present("isolation", image.isolation),
           }),
         ),
       );

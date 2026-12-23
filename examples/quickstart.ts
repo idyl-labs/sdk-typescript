@@ -5,10 +5,7 @@ import { Idyl } from "@idyl-sh/sdk";
 
 const idyl = new Idyl({ apiKey: process.env.IDYL_API_KEY });
 
-const computer = await idyl.computers.create({
-  name: "eval",
-  image: "dev-ubuntu-26.04",
-});
+const computer = await idyl.computers.create({ name: "eval" });
 
 await computer.files.upload("eval.py", await readFile("eval.py"));
 const { stdout } = await computer.exec("python3 eval.py");

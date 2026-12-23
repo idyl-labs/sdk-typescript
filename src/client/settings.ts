@@ -14,9 +14,10 @@ import {
   validateComputerSpec,
   type ComputerSpec,
 } from "../resource/computer.js";
-import type {
-  ComputerEnvironmentVariable,
-  ComputerSecretAttachment,
+import {
+  validateComputerImageName,
+  type ComputerEnvironmentVariable,
+  type ComputerSecretAttachment,
 } from "../resource/computer-execution-settings.js";
 import { isResourceId } from "../resource/uuid-id.js";
 import type { WorkloadNetwork } from "../resource/workload-network.js";
@@ -43,20 +44,10 @@ export interface SecretAttachment {
 /** The settings a create may state; each one left out takes IDYL's default. */
 export interface ComputerSettingsOptions {
   /**
-   * The image: a catalogue name such as `ubuntu-26.04` (see
-   * `idyl.computers.images()`), or the reference of your own public image
-   * such as `ghcr.io/example/toolbox:1.4`. A value with `/`, `:` or `@` is
-   * a reference; a catalogue name never has one.
+   * The image: a catalogue name such as `ubuntu-26.04-machine`, as
+   * `idyl.computers.images()` lists them.
    */
   readonly image?: string;
-  /**
-   * How the Computer is isolated: `secure-container` (the default), a
-   * container behind an application kernel, or `vm`, a whole Linux machine
-   * you administer. `idyl.computers.images({ isolation })` lists the images
-   * of a class, and is empty for a class that is not offered. An
-   * `update` can change it later.
-   */
-  readonly isolation?: "secure-container" | "vm";
   /**
    * The tier of machine it runs on: `economy`, `standard` or `performance`,
    * which it runs on alone, or `best-available` (the default), the first of
@@ -157,18 +148,11 @@ export interface UpdateComputerOptions extends CallOptions {
    * it, while its ID, files, history and running commands stay as they are.
    */
   readonly name?: string;
-  /** The image, as on create. */
-  readonly image?: string;
   /**
-   * Moves the Computer to another isolation class, `secure-container` or
-   * `vm`, from its next start; its files under `/workspace` carry over.
-   * Each image serves one class: without `image`, the Computer takes the
-   * default image of the class it moves to, and an `image` stated beside
-   * it must be one of that class (`idyl.computers.images({ isolation })`).
-   * A class not offered where the Computer lives is refused with
-   * `ERROR_CODE_ISOLATION_CLASS_NOT_ADMITTED`.
+   * The image, as on create. A change is refused while the Computer runs and
+   * once it has been saved.
    */
-  readonly isolation?: "secure-container" | "vm";
+  readonly image?: string;
   /**
    * The tier of machine it runs on, as on create, from its next start. A
    * `best-available` Computer may run on another tier at each start;
@@ -238,12 +222,12 @@ export interface UpdateComputerOptions extends CallOptions {
 export function settingsRequest(
   options: ComputerSettingsOptions,
 ): ComputerSpec {
+  refuseOption(options, "isolation", "vm", "a Computer is a Full VM");
   const execution = {
     ...field("image", options.image, image),
     ...field("size", options.size, text),
     ...field("cpu", options.cpu, (cpu) => decodeCpu(text(cpu))),
     ...field("memory", options.memory, (memory) => decodeMemory(text(memory))),
-    ...field("isolation", options.isolation, text),
     ...field("tier", options.tier, text),
     ...field("cpuAllocationPolicy", options.cpuAllocationPolicy, text),
     ...networkField(options.network, options.allow),
@@ -269,6 +253,7 @@ export function settingsRequest(
 export function updateRequest(
   options: UpdateComputerOptions,
 ): UpdateComputerRequest {
+  refuseOption(options, "isolation", undefined, "it cannot be changed");
   const set: Record<string, string> = {};
   const remove: string[] = [];
   for (const [name, value] of Object.entries(options.env ?? {})) {
@@ -286,7 +271,6 @@ export function updateRequest(
   const request: UpdateComputerRequest = {
     ...field("name", options.name, text),
     ...field("image", options.image, image),
-    ...field("isolation", options.isolation, text),
     ...field("tier", options.tier, text),
     ...nullable("cpuAllocationPolicy", options.cpuAllocationPolicy, text),
     ...field("size", options.size, text),
@@ -373,13 +357,39 @@ function nullable<K extends string, T>(
   return field(key, value, parse);
 }
 
+/** The image by its catalogue name; an image reference is refused. */
+function image(value: unknown): { idyl: string } {
+  const idyl = text(value);
+  validateComputerImageName(idyl);
+  return { idyl };
+}
+
 /**
- * An image as stated: a reference when it has `/`, `:` or `@`, which a
- * catalogue name never has, and a catalogue name otherwise.
+ * Refuses the option `name`, which this package does not take, when a caller
+ * without types states it. Leaving it out would silently give that caller
+ * something else than it asked for, unless it states `same`, which is what
+ * leaving it out gives.
  */
-function image(value: unknown): { idyl: string } | { ref: string } {
-  const stated = text(value);
-  return /[/:@]/u.test(stated) ? { ref: stated } : { idyl: stated };
+export function refuseOption(
+  options: object,
+  name: string,
+  same: unknown,
+  why: string,
+): void {
+  const stated = (options as Readonly<Record<string, unknown>>)[name];
+  if (stated !== undefined && stated !== same) {
+    throw new TypeError(`${name}: ${why}`);
+  }
+}
+
+/** Refuses `workspaceOnly`, for a caller without types, on a create or fork. */
+export function refuseWorkspaceOnly(options: object): void {
+  refuseOption(
+    options,
+    "workspaceOnly",
+    false,
+    "a Computer saves its whole system",
+  );
 }
 
 /**

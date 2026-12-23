@@ -52,7 +52,6 @@ export {
   type Computers,
   type ConnectorOptions,
   type ImageShell,
-  type ImagesOptions,
   type ComputerSecretDefaults,
   type ReplaceSecretDefaultsOptions,
   type CreateComputerOptions,
