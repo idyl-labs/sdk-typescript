@@ -86,8 +86,10 @@ jobs:
       - name: Verify the release before staging it with provenance
         if: github.event_name == 'push' && github.ref_type == 'tag'
         run: |
+          # The checkout can store an annotated tag as its commit alone.
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           scripts/ci/check-release.sh "$GITHUB_REF_NAME" release/SHA256SUMS
-          npm stage publish release/*.tgz --provenance --access public
+          npm stage publish ./release/*.tgz --provenance --access public
       - name: Rehearse staging
         if: github.event_name == 'workflow_dispatch'
-        run: npm stage publish release/*.tgz --provenance --access public --dry-run
+        run: npm stage publish ./release/*.tgz --provenance --access public --dry-run
