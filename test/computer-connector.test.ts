@@ -84,6 +84,34 @@ async function settle(
     });
   }
 }
+
+/**
+ * Watches Web Crypto, whose work takes real time under fake timers. The
+ * returned function resolves once no call is running or about to follow.
+ * `vi.restoreAllMocks` ends the watch.
+ */
+function cryptoIdle(): () => Promise<void> {
+  let running = 0;
+  for (const name of ["digest", "importKey", "verify"] as const) {
+    const real = crypto.subtle[name].bind(crypto.subtle) as (
+      ...args: unknown[]
+    ) => Promise<unknown>;
+    vi.spyOn(crypto.subtle, name).mockImplementation(((...args: unknown[]) => {
+      running++;
+      return real(...args).finally(() => {
+        running--;
+      });
+    }) as never);
+  }
+  return async () => {
+    do {
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+    } while (running > 0);
+  };
+}
+
 const COMPUTER = "01954e20-7540-7ec4-93ec-14f783e6ab04";
 const OTHER = "01954e20-7540-7ec4-93ec-14f783e6ab05";
 const EVENT_NAMESPACE = "01954e20-7540-7ec4-93ec-14f783e6ab10" as NamespaceId;
@@ -2627,11 +2655,15 @@ describe("client dock states", () => {
     try {
       if (terminal === undefined) throw new Error("no terminal is open");
       const before = issuer.asked;
+      const verified = cryptoIdle();
       h.worker.unreachable = Infinity;
       h.worker.loseDock(1);
-      // Each second leaves real time for a new trust to be verified.
-      for (let second = 0; second < 120; second++)
+      // A new trust is verified in real time. Finish that before each fake
+      // second, so the certificate request does not reach its fake limit.
+      for (let second = 0; second < 120; second++) {
+        await verified();
         await vi.advanceTimersByTimeAsync(1_000);
+      }
       expect(issuer.asked - before).toBeLessThanOrEqual(3);
       h.worker.unreachable = 0;
       const began = Date.now();
