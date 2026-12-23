@@ -43,7 +43,10 @@ async function watched(
   const afters: (string | null)[] = [];
   const network = new FakeNetwork((request) => {
     const { pathname } = request.url;
-    if (pathname === `${computersPath}/api-dev`) {
+    if (
+      pathname === `${computersPath}/api-dev` ||
+      pathname === `${computersPath}/by-id/${ID}`
+    ) {
       return json({ computer: computerRecord() });
     }
     if (pathname === watchPath) {
@@ -63,26 +66,50 @@ async function watched(
 }
 
 /**
- * Lets the client's pending work run, a turn of the event loop at a time,
- * advancing the faked clock by `stepMs` after each turn, until `condition`
- * holds.
+ * One event and a wait for it. The client signs each request on another
+ * thread, so no number of turns of the event loop says that it was sent.
  */
-async function until(condition: () => boolean, stepMs = 0): Promise<void> {
-  for (let turn = 0; turn < 1_000 && !condition(); turn += 1) {
-    await new Promise((resolve) => setImmediate(resolve));
-    if (stepMs > 0) await vi.advanceTimersByTimeAsync(stepMs);
-  }
-  expect(condition()).toBe(true);
+function event<T = void>(): {
+  readonly happens: (value: T) => void;
+  readonly happened: Promise<T>;
+} {
+  let happens: (value: T) => void = () => undefined;
+  const happened = new Promise<T>((resolve) => {
+    happens = resolve;
+  });
+  return { happens, happened };
 }
 
-/** Lets the client's pending work run for `turns` turns of the event loop. */
-async function turns(count: number): Promise<void> {
-  for (let turn = 0; turn < count; turn += 1) {
-    await new Promise((resolve) => setImmediate(resolve));
-  }
+/**
+ * Fakes the client's clock. `onNextTimer` is told how long the next timer it
+ * sets runs, in milliseconds.
+ */
+function fakeClock(): {
+  onNextTimer: (told: (milliseconds: number) => void) => void;
+} {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const faked = globalThis.setTimeout;
+  let next: ((milliseconds: number) => void) | undefined;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation((...timer) => {
+    next?.(timer[1] ?? 0);
+    next = undefined;
+    return faked(...timer);
+  });
+  return {
+    onNextTimer: (told) => {
+      next = told;
+    },
+  };
+}
+
+/** Holds a timer to the bounds of the wait after a first failure. */
+function expectFirstRetryWait(milliseconds: number): void {
+  expect(milliseconds).toBeGreaterThanOrEqual(250);
+  expect(milliseconds).toBeLessThanOrEqual(500);
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -275,11 +302,15 @@ describe("computer.files.watch", () => {
   // asked again after a wait with the cursor held, and a definite refusal
   // ends the iteration with that error.
   it("delivers moved answers, retries a server error and ends on a refusal", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const clock = fakeClock();
+    const waiting = event<number>();
     const { computer, afters } = await watched([
       () => answer("c-1"),
       () => answer("c-1"),
-      () => errorResponse(503, "UNAVAILABLE", "busy"),
+      () => {
+        clock.onNextTimer(waiting.happens);
+        return errorResponse(503, "UNAVAILABLE", "busy");
+      },
       () =>
         answer("c-2", {
           syncing: true,
@@ -319,7 +350,13 @@ describe("computer.files.watch", () => {
       relist: false,
     });
     const second = updates.next();
-    await until(() => afters.length === 4, 10);
+    expectFirstRetryWait(await waiting.happened);
+    // While the clock stands still another request goes out and is answered,
+    // and the watch starts none: a request sets a timer of its own.
+    await computer.refresh();
+    expect(vi.getTimerCount()).toBe(1);
+    expect(afters).toEqual([null, "c-1", "c-1"]);
+    await vi.advanceTimersByTimeAsync(500);
     expect((await second).value).toEqual({
       syncing: true,
       changes: [
@@ -400,16 +437,20 @@ describe("computer.files.watch", () => {
     const held = new Promise<Response>((resolve) => {
       release = resolve;
     });
+    const asked = event();
     const { computer, afters } = await watched([
       () => answer("c-1"),
-      () => held,
+      () => {
+        asked.happens();
+        return held;
+      },
     ]);
     const controller = new AbortController();
     const watching = computer.files.watch("", { signal: controller.signal });
     const updates = watching[Symbol.asyncIterator]();
     expect((await updates.next()).done).toBe(false);
     const pending = updates.next().catch((error: unknown) => error);
-    await until(() => afters.length === 2);
+    await asked.happened;
     expect(afters).toEqual([null, "c-1"]);
     const reason = new DOMException("caller left", "AbortError");
     controller.abort(reason);
@@ -421,17 +462,20 @@ describe("computer.files.watch", () => {
   // Contract: aborting the signal while a failed request waits to be asked
   // again rejects with the signal's reason and clears the wait's timer.
   it("stops on abort while it waits to retry", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const clock = fakeClock();
+    const waiting = event<number>();
     const { computer, afters } = await watched([
-      () => errorResponse(500, "INTERNAL", "failed"),
+      () => {
+        clock.onNextTimer(waiting.happens);
+        return errorResponse(500, "INTERNAL", "failed");
+      },
     ]);
     const controller = new AbortController();
     const watching = computer.files.watch("", { signal: controller.signal });
     const pending = watching[Symbol.asyncIterator]()
       .next()
       .catch((error: unknown) => error);
-    await until(() => afters.length === 1);
-    await turns(20);
+    expectFirstRetryWait(await waiting.happened);
     expect(vi.getTimerCount()).toBe(1);
     const reason = new DOMException("caller left", "AbortError");
     controller.abort(reason);
