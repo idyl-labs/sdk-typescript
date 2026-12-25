@@ -110,14 +110,22 @@ try {
 ```
 
 `exec` wakes a sleeping Computer, runs the command in `/workspace`, and
-resolves once it has ended and its changes are saved. A command that exits
-other than with 0 rejects with an `ExitError` carrying its output.
+resolves once it has ended. A command that exits other than with 0 rejects
+with an `ExitError` carrying its output.
+
+The next command sees what the last one wrote at once. A download and a fork
+hold saved files, and `exec` does not wait for the save, so before one of them
+pass `waitForSave: true`, or call `computer.save()`. Both also report a save
+that fails. On a Computer with automatic saving off, only `computer.save()`
+saves.
 
 ### Move files in and out
 
 ```ts
 await computer.files.upload("data/test.csv", await readFile("test.csv"));
-await computer.exec("python3 eval.py --data data/test.csv --out results.json");
+await computer.exec("python3 eval.py --data data/test.csv --out results.json", {
+  waitForSave: true, // the download reads saved files
+});
 
 const results = await computer.files.download("results.json");
 console.log(await results.json());
@@ -129,7 +137,7 @@ A Computer keeps its files between commands, so install dependencies once
 and fork a copy for each run:
 
 ```ts
-await computer.exec("pip install -r requirements.txt");
+await computer.exec("pip install -r requirements.txt", { waitForSave: true });
 
 for (const config of ["baseline", "tuned"]) {
   const run = await computer.fork({ name: `eval-${config}` });

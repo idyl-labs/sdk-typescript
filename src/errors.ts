@@ -14,9 +14,9 @@
  * - A request that does not complete rejects with a
  *   {@link TransportError}, classified by its `code`.
  * - A command that ends other than with exit code 0 rejects with an
- *   {@link ExitError}, one whose changes cannot be saved with a
- *   {@link CommandSaveError}, and one whose session fails before its end
- *   is known with a {@link CommandSessionError}.
+ *   {@link ExitError}, one run with `waitForSave` whose changes cannot be
+ *   saved with a {@link CommandSaveError}, and one whose session fails before
+ *   its end is known with a {@link CommandSessionError}.
  * - A Computer session that ends before it opens is a
  *   {@link ComputerSessionEndedError}, an open whose Computer started but
  *   whose endpoint never answered a {@link ComputerEndpointUnavailableError},
@@ -634,8 +634,8 @@ export interface CommandOutput {
 }
 
 /**
- * A command ran and ended other than with exit code 0. Its changes were saved
- * as usual; `code` and `signal` are what a caller branches on.
+ * A command ran and ended other than with exit code 0. Its changes are kept as
+ * any command's are; `code` and `signal` are what a caller branches on.
  */
 export class ExitError extends Error implements CommandOutput {
   /** Its exit code, when it exited by itself. */
@@ -678,8 +678,9 @@ export class ExitError extends Error implements CommandOutput {
 }
 
 /**
- * A command ran but its changes could not be saved, so a read of the files does
- * not show them. `exitCode` is how the command itself ended.
+ * A command run with `waitForSave` ended but its changes could not be saved, so
+ * a read of the files does not show them. `exitCode` is how the command itself
+ * ended.
  */
 export class CommandSaveError extends Error implements CommandOutput {
   /**

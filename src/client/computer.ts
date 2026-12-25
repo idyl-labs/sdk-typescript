@@ -1064,11 +1064,8 @@ export class Computer {
   }
 
   /**
-   * Runs a command in the Computer and returns once it has ended and its
-   * changes are saved, so a read of the files after it sees what it wrote.
-   * With automatic saving off at admission, it resolves at the command's end
-   * with `save: "off"`. Its exit does not trigger an automatic save.
-   * A Computer that is asleep wakes. A string runs through `/bin/sh -c`, so its
+   * Runs a command in the Computer and returns once it has ended. A Computer
+   * that is asleep wakes. A string runs through `/bin/sh -c`, so its
    * pipes, quotes and variables work; a list runs its program as given. It
    * starts in `/workspace`.
    *
@@ -1079,16 +1076,27 @@ export class Computer {
    * Any other program needs nothing more: the client connects on the first
    * command and closes the connection a moment after the last.
    *
-   * After the command's process on the Computer exits, the client waits up
-   * to 30 seconds to confirm the save.
-   * If the outcome is still unknown, the result reports `save: "unconfirmed"`.
+   * It does not wait until the command's changes are saved: the result
+   * reports `save: "pending"`. The next command sees them at once. A download,
+   * a fork and the list of versions hold saved files alone, so before one of
+   * them wait for the save: pass `waitForSave: true`, or call `save`, which
+   * waits and returns the version. A save that fails after the call has
+   * returned is not reported by it; `waitForSave` and `save` report it. `sleep`
+   * saves first, unless automatic saving is off.
+   *
+   * With `waitForSave: true` it returns once the changes are saved, and its
+   * result names the version. It waits up to 30 seconds after the command's
+   * process exits; if the outcome is still unknown, the result reports
+   * `save: "unconfirmed"`. With automatic saving off when the command's session
+   * was admitted, it returns at the command's end with `save: "off"`: a
+   * command's exit then saves nothing, and only `save` does.
    *
    * @param command a shell command line, run through `/bin/sh -c`, or a
    * program and its arguments, run as given
    * @throws {@link ExitError} the command exits other than with 0; it
    * carries the exit code and the output
-   * @throws {@link CommandSaveError} the command ended but its changes could
-   * not be saved; it carries the output
+   * @throws {@link CommandSaveError} with `waitForSave`, the command ended but
+   * its changes could not be saved; it carries the output
    * @throws {@link CommandSessionError} the session failed before the
    * command's end was known, or a stream passed 16 MiB; it carries the
    * output so far. Its `code` is `machine_not_ready` when `waitUntilReady`
@@ -1123,6 +1131,7 @@ export class Computer {
           mode: "exec",
           command: argv,
           ...(options.waitUntilReady === true ? { waitUntilReady: true } : {}),
+          ...(options.waitForSave === true ? {} : { saveResult: false }),
         },
         (session, signal) =>
           service.getSessionById(

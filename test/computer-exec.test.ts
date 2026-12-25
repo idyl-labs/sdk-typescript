@@ -364,7 +364,7 @@ describe("runCommand", () => {
         { stayOpen: true },
       );
       handleStateOf(computer).state.connections.adopt(connector);
-      const result = computer.exec(["example"]);
+      const result = computer.exec(["example"], { waitForSave: true });
       await new Promise((resolve) => setTimeout(resolve, 0));
       send({ type: "saved", outcome: "off" });
       await expect(result).resolves.toEqual({
@@ -377,6 +377,64 @@ describe("runCommand", () => {
       expect(network.computerCalls()).toEqual(before);
     },
   );
+
+  // Contract: a command returns at its end by default: it asks for no save
+  // result, says that its save is pending, never that it is saved, waits for
+  // nothing, reads nothing, and closes its session.
+  it("returns at the command's end without its save", async () => {
+    vi.useFakeTimers();
+    try {
+      const network = new FakeNetwork((request) =>
+        request.url.pathname.endsWith("/api-dev")
+          ? json({ computer: computerRecord({}) })
+          : undefined,
+      );
+      const computer = await network.client().computers.get("api-dev");
+      const before = network.computerCalls();
+      const { connector, opens, closed } = fake(
+        [opened, data("stdout", "done"), exit0],
+        { stayOpen: true },
+      );
+      handleStateOf(computer).state.connections.adopt(connector);
+      const result = await computer.exec(["example"]);
+      expect(result).toEqual({
+        exitCode: 0,
+        stdout: "done",
+        stderr: "",
+        save: "pending",
+      });
+      expect(opens).toEqual([
+        { mode: "exec", command: ["example"], saveResult: false },
+      ]);
+      expect(closed()).toBe(1);
+      expect(network.computerCalls()).toEqual(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Contract: a command that fails rejects at its end too, with its exit and
+  // output, and without its save.
+  it("rejects a failed command at its end without its save", async () => {
+    const { connector, closed } = fake(
+      [opened, data("stderr", "oops"), { type: "exit", code: 3 }],
+      { stayOpen: true },
+    );
+    const read = vi.fn(noRead);
+    const error = await rejection(
+      runCommand(
+        connector,
+        COMPUTER,
+        { mode: "exec", command: ["false"], saveResult: false },
+        read,
+        undefined,
+      ),
+    );
+    expect(error).toBeInstanceOf(ExitError);
+    expect(error).toMatchObject({ code: 3, stderr: "oops" });
+    expect(read).not.toHaveBeenCalled();
+    expect(closed()).toBe(1);
+  });
 
   // Contract: a save result already on the stream settles the command with
   // no read of the session.
@@ -489,9 +547,10 @@ describe("runCommand", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  // Contract: while the stream stays open after exit, the save result is
-  // awaited on it alone, and the output before exit is kept whole.
-  it("uses the stream alone for a delayed save and keeps all output preceding exit", async () => {
+  // Contract: a save result that arrives on the open stream within 5 s of the
+  // exit settles the command with no read of the session, and the output
+  // before exit is kept whole.
+  it("uses the stream alone for a prompt save and keeps all output preceding exit", async () => {
     vi.useFakeTimers();
     try {
       const { connector, send } = fake(
@@ -512,7 +571,7 @@ describe("runCommand", () => {
         read,
         undefined,
       );
-      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.advanceTimersByTimeAsync(4_999);
       expect(read).not.toHaveBeenCalled();
       send(published);
       await expect(result).resolves.toMatchObject({
@@ -522,6 +581,81 @@ describe("runCommand", () => {
         version: 7,
       });
       expect(read).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Contract: while the open stream says nothing of the save, the session's
+  // record is read every 5 s from the exit, and the save it states settles the
+  // command: an endpoint does not hold every command's outcome.
+  it("reads the session's save while the stream says nothing", async () => {
+    vi.useFakeTimers();
+    try {
+      const { connector, opens, closed } = fake([opened, exit0], {
+        stayOpen: true,
+      });
+      const states = [
+        { save: { state: "pending" } },
+        { save: { state: "saved", version: 9 } },
+      ];
+      const read = vi.fn<(session: string) => Promise<never>>(() =>
+        Promise.resolve({ status: states.shift() } as never),
+      );
+      const result = runCommand(
+        connector,
+        COMPUTER,
+        { mode: "exec", command: ["true"] },
+        read,
+        undefined,
+      );
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(closed()).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(result).resolves.toMatchObject({
+        save: "published",
+        version: 9,
+      });
+      expect(read.mock.calls.map(([session]) => session)).toEqual([
+        SESSION,
+        SESSION,
+      ]);
+      expect(opens).toHaveLength(1);
+      expect(closed()).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Contract: neither a failed read of the record nor one that states no save
+  // ends the wait for the stream, which still settles the command.
+  it("still takes the stream's save after reads that say nothing", async () => {
+    vi.useFakeTimers();
+    try {
+      const { connector, send } = fake([opened, exit0], { stayOpen: true });
+      const read = vi
+        .fn<() => Promise<never>>()
+        .mockRejectedValueOnce(new Error("unavailable"))
+        .mockResolvedValue({ status: {} } as never);
+      const result = runCommand(
+        connector,
+        COMPUTER,
+        { mode: "exec", command: ["true"] },
+        read,
+        undefined,
+      );
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(read).toHaveBeenCalledTimes(2);
+      send(published);
+      await expect(result).resolves.toMatchObject({
+        save: "published",
+        version: 7,
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(read).toHaveBeenCalledTimes(2);
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
@@ -549,10 +683,12 @@ describe("runCommand", () => {
         undefined,
       );
       await vi.advanceTimersByTimeAsync(29_900);
-      expect(read).not.toHaveBeenCalled();
+      expect(read).toHaveBeenCalledTimes(1);
+      const early = checking;
       send({ type: "broken" });
       await vi.advanceTimersByTimeAsync(99);
-      expect(read).toHaveBeenCalledTimes(1);
+      expect(early?.aborted).toBe(true);
+      expect(read).toHaveBeenCalledTimes(2);
       expect(closed()).toBe(0);
       await vi.advanceTimersByTimeAsync(1);
       await expect(result).resolves.toMatchObject({ save: "unconfirmed" });
