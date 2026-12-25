@@ -3036,6 +3036,28 @@ describe("computer connector", () => {
     });
   });
 
+  // Contract: only an exec states whether it wants its save result, as a
+  // boolean; anything else is refused before anything is sent.
+  it("refuses saveResult for anything but an exec", async () => {
+    const h = await harness();
+    const sent = h.worker.requests.length;
+    for (const saveResult of [true, false]) {
+      await expect(
+        h.connector.open(COMPUTER, { mode: "shell", ...TERMINAL, saveResult }),
+      ).rejects.toThrow("only an exec takes saveResult");
+    }
+    await expect(
+      h.connector.open(COMPUTER, {
+        mode: "exec",
+        command: ["true"],
+        saveResult: "no" as unknown as boolean,
+      }),
+    ).rejects.toThrow("saveResult must be a boolean");
+    expect(h.creates).toEqual([]);
+    expect(h.worker.requests).toHaveLength(sent);
+    h.connector.close();
+  });
+
   // Contract: with the Computer's place known, the stream is sent without
   // waiting for the create: the create and the stream travel together.
   it("sends the stream before the create answers when the place is known", async () => {
@@ -6073,7 +6095,6 @@ describe("an open that waits until the machine is ready", () => {
     expect(h.creates).toHaveLength(6);
     expect(opens(h.worker)[0]?.features).toEqual([
       "reattach",
-      "save-result",
       "wait-until-ready",
     ]);
     await vi.waitFor(() => {
@@ -7072,6 +7093,54 @@ describe("a lost session's reattach, case by case", () => {
     ]);
     saving.close();
     exec.connector.close();
+  });
+
+  // Contract: an exec that wants no save result asks for none, when it opens
+  // and when it is reattached, and its exit is its last frame: a loss after
+  // it ends the output and reattaches nothing.
+  it("ends an exec without its save result at its exit", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["true"],
+      saveResult: false,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    expect(lastStream(h)[0]).toMatchObject({ features: ["reattach"] });
+    h.worker.answers.push({ frame: ATTACHED });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(lastStream(h)[0]).toMatchObject({
+        mode: "reattach",
+        features: ["reattach"],
+      });
+    });
+    h.worker.deliver({ type: "exit", code: 0 });
+    expect(await first(session.output, 1)).toEqual([{ type: "exit", code: 0 }]);
+    const creates = h.creates.length;
+    h.worker.endDock();
+    expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
+    expect(h.creates).toHaveLength(creates);
+    h.connector.close();
+  });
+
+  // Contract: a session whose exit has arrived is closed without `end`: its
+  // command is over, and nothing is left to end.
+  it("sends no end to an exec closed after its exit", async () => {
+    const h = await harness();
+    const session = await h.connector.open(COMPUTER, {
+      mode: "exec",
+      command: ["true"],
+      saveResult: false,
+    });
+    h.worker.deliver({ type: "exit", code: 0 });
+    expect(await first(session.output, 2)).toEqual([
+      OPENED,
+      { type: "exit", code: 0 },
+    ]);
+    session.close();
+    expect(types(lastStream(h))).toEqual(["open"]);
+    h.connector.close();
   });
 
   // Contract: a stream lost before its first frame, whose session the

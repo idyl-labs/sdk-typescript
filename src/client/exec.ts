@@ -16,7 +16,12 @@ import {
 } from "../errors.js";
 import { abortable, managedSignal } from "../internal/abort.js";
 import { signalOption } from "../internal/options.js";
-import { pollUntil, saveResultPauses, type WaitEvents } from "../wait.js";
+import {
+  pollUntil,
+  saveResultPauses,
+  type PauseSchedule,
+  type WaitEvents,
+} from "../wait.js";
 import { connectorWaitEvents } from "../computer-connection/connector.js";
 import { sessionChange } from "./changes.js";
 import type { CallOptions } from "./common.js";
@@ -29,6 +34,14 @@ const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
  * The total time after process exit to confirm a save, in milliseconds.
  */
 const SAVE_WAIT_MS = 30_000;
+
+/**
+ * How long after process exit, and then how often, a save the stream has not
+ * reported is looked up in the session's record, in milliseconds. A Computer's
+ * endpoint holds the outcomes of a limited number of commands, so a save can
+ * end without a word on the stream; one that ends sooner costs no lookup.
+ */
+const SAVE_RECORD_EVERY_MS = 5_000;
 
 /** Runs a command. */
 export interface ExecOptions extends CallOptions {
@@ -46,10 +59,29 @@ export interface ExecOptions extends CallOptions {
    * ran.
    */
   readonly waitUntilReady?: boolean;
+  /**
+   * Returns only once the command's changes are saved, so a download, a fork
+   * or a list of versions after it holds what the command wrote. The wait ends
+   * after 30 seconds, with `save: "unconfirmed"` while the outcome is not
+   * known. With automatic saving off a command's end saves nothing, so there
+   * is nothing to wait for: the call returns with `save: "off"`, and only the
+   * Computer's `save` saves. `false` or absent returns at the command's end,
+   * with `save: "pending"`.
+   */
+  readonly waitForSave?: boolean;
 }
 
 /** What became of the files a command wrote. */
 export type CommandSave =
+  /**
+   * The call returned at the command's end and did not wait for the save, so
+   * its changes may not be saved yet. With automatic saving on, IDYL saves them
+   * by itself; with it off, nothing is saved until a save is asked for. A save
+   * that fails later is not reported by this call. The Computer's `save` saves
+   * and reports the outcome, whatever automatic saving is, and `waitForSave`
+   * in {@link ExecOptions} waits for it in the call.
+   */
+  | "pending"
   /** Its changes are saved, as the version `version`. */
   | "published"
   /** There was nothing to save. */
@@ -63,8 +95,8 @@ export type CommandSave =
   | "unconfirmed";
 
 /**
- * A command that ran to its end, with exit code 0, and whose save did not
- * fail. It carries the command's `stdout` and `stderr`, as
+ * A command that ran to its end, with exit code 0. With `waitForSave`, its
+ * save did not fail either. It carries the command's `stdout` and `stderr`, as
  * {@link CommandOutput} describes.
  */
 export interface ExecResult extends CommandOutput {
@@ -152,8 +184,10 @@ export async function openSession(
 }
 
 /**
- * Runs the command `open` names on the Computer `computer` and
- * returns its output and save outcome. The session closes however the call ends.
+ * Runs the command `open` names on the Computer `computer` and returns its
+ * output and what became of its changes: `pending` as soon as the command has
+ * ended when `open` asks for no save result, and the save's outcome otherwise.
+ * The session closes however the call ends.
  */
 export async function runCommand(
   connector: ComputerConnector,
@@ -211,10 +245,19 @@ export async function runCommand(
     if (exit === undefined) {
       throw new CommandSessionError("no_exit", output());
     }
-    const state: SaveState =
-      saved ??
-      (await saveAfterExit(reader, connector, id, readSession, output, signal));
-    if (state.outcome === "failed") {
+    const state: SaveState | undefined =
+      open.saveResult === false
+        ? undefined
+        : (saved ??
+          (await saveAfterExit(
+            reader,
+            connector,
+            id,
+            readSession,
+            output,
+            signal,
+          )));
+    if (state?.outcome === "failed") {
       throw new CommandSaveError(state.reason, exit.code, output());
     }
     if (exit.code !== 0 || exit.signal !== undefined) {
@@ -223,8 +266,8 @@ export async function runCommand(
     return Object.freeze({
       exitCode: 0,
       ...output(),
-      save: saveOf(state.outcome),
-      ...(state.revision === undefined ? {} : { version: state.revision }),
+      save: state === undefined ? "pending" : saveOf(state.outcome),
+      ...(state?.revision === undefined ? {} : { version: state.revision }),
     });
   } finally {
     session.close();
@@ -232,7 +275,10 @@ export async function runCommand(
   }
 }
 
-/** Waits for the save frame, recovering from the session record if the stream is lost. */
+/**
+ * Waits for the save frame. The session's record states the save instead when
+ * the stream is lost, or when it says nothing for {@link SAVE_RECORD_EVERY_MS}.
+ */
 async function saveAfterExit(
   reader: ReadableStreamDefaultReader<SessionOutput>,
   connector: ComputerConnector,
@@ -244,9 +290,25 @@ async function saveAfterExit(
   signal?.throwIfAborted();
   const until = performance.now() + SAVE_WAIT_MS;
   const wait = managedSignal(signal, SAVE_WAIT_MS, "command save wait expired");
+  const streamEnded = new AbortController();
+  const recorded =
+    id === undefined
+      ? undefined
+      : silentSave(
+          id,
+          read,
+          AbortSignal.any([wait.signal, streamEnded.signal]),
+        );
   try {
     for (;;) {
-      const { done, value } = await abortable(reader.read(), wait.signal);
+      const next = await abortable(
+        recorded === undefined
+          ? reader.read()
+          : Promise.race([reader.read(), recorded]),
+        wait.signal,
+      );
+      if ("outcome" in next) return next;
+      const { done, value } = next;
       if (done || value.type === "broken") break;
       if (value.type === "saved") return value;
       if (value.type === "error")
@@ -262,6 +324,7 @@ async function saveAfterExit(
       throw error;
     }
   } finally {
+    streamEnded.abort();
     wait.cleanup();
   }
 
@@ -276,6 +339,29 @@ async function saveAfterExit(
   );
 }
 
+/**
+ * The save `session`'s record states while the stream says nothing of it,
+ * first read {@link SAVE_RECORD_EVERY_MS} from now and then as often. It never
+ * settles once `signal` has aborted, or while the record states no save.
+ */
+async function silentSave(
+  session: string,
+  read: SaveRead,
+  signal: AbortSignal,
+): Promise<SaveState> {
+  const state = await sessionSave(
+    session,
+    read,
+    signal,
+    SAVE_WAIT_MS,
+    undefined,
+    { initial: true, pauses: () => SAVE_RECORD_EVERY_MS },
+  ).catch(() => undefined);
+  return state === undefined || state.outcome === "unconfirmed"
+    ? await new Promise<never>(() => undefined)
+    : state;
+}
+
 function saveOf(outcome: string): CommandSave {
   return outcome === "published" || outcome === "unchanged" || outcome === "off"
     ? outcome
@@ -285,8 +371,9 @@ function saveOf(outcome: string): CommandSave {
 /**
  * The save of a session that sent no save result, as the platform records it.
  * Reads use the time remaining since process exit and pause according to
- * {@link saveResultPauses}. A failed read is retried within that budget.
- * An unknown outcome at expiry leaves the command's save unconfirmed.
+ * {@link saveResultPauses}, or to `schedule`, which can also put a pause before
+ * the first read. A failed read is retried within that budget. An unknown
+ * outcome at expiry leaves the command's save unconfirmed.
  */
 async function sessionSave(
   session: string,
@@ -294,13 +381,16 @@ async function sessionSave(
   signal: AbortSignal | undefined,
   remaining: number,
   events: WaitEvents | undefined,
+  schedule: { readonly initial?: true; readonly pauses: PauseSchedule } = {
+    pauses: saveResultPauses(),
+  },
 ): Promise<SaveState> {
   let stated: SaveState | undefined;
   try {
     await pollUntil<true>(
       { timeoutMs: remaining, ...signalOption(signal) },
       {
-        pauses: saveResultPauses(),
+        ...schedule,
         ...(events === undefined ? {} : { events }),
         read: async (readSignal) => {
           try {

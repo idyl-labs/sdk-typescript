@@ -267,6 +267,13 @@ export interface SessionOpen {
    * sent again without the wait.
    */
   readonly waitUntilReady?: boolean;
+  /**
+   * Whether an `exec` session's `output` goes on after `exit` until the
+   * Computer's changes are saved, and ends with a `saved` frame that says how
+   * the save went. `false` ends the output at `exit`; the changes are then
+   * saved as without it. `true` when absent. Only an `exec` session states it.
+   */
+  readonly saveResult?: boolean;
 }
 
 /** What an open asks for beside its stream. */
@@ -331,8 +338,8 @@ const MAX_TERMINAL_DIMENSION = 10_000;
  * alone, 1 to 1024 arguments of at most 32 KiB together, the first naming
  * its program. A `system-console` stream and a `desktop` stream name nothing
  * else. An `ssh` stream is refused: it carries raw bytes after `opened` and opens with
- * OpenSSH. Only an exec or a shell takes `waitUntilReady`. Throws a
- * `TypeError`.
+ * OpenSSH. Only an exec or a shell takes `waitUntilReady`, and only an exec
+ * `saveResult`. Throws a `TypeError`.
  */
 export function validateSessionOpen(open: StreamOpen): void {
   const mode: string = open.mode;
@@ -349,6 +356,13 @@ export function validateSessionOpen(open: StreamOpen): void {
     if (wait && mode !== "exec" && mode !== "shell") {
       throw new TypeError("only an exec or a shell takes waitUntilReady");
     }
+  }
+  const saveResult: unknown = open.saveResult;
+  if (saveResult !== undefined) {
+    if (typeof saveResult !== "boolean") {
+      throw new TypeError("saveResult must be a boolean");
+    }
+    if (mode !== "exec") throw new TypeError("only an exec takes saveResult");
   }
   const tty = open.tty ?? false;
   const command = open.command ?? [];
@@ -460,20 +474,25 @@ function validateCommand(command: readonly string[]): void {
   }
 }
 
+/** Whether the session `open` opens ends with its save result, not its exit. */
+function endsWithSave(open: StreamOpen): boolean {
+  return open.mode === "exec" && open.saveResult !== false;
+}
+
 /**
  * The features an open asks for, by mode: a shell and an exec ask for a
  * session that survives the loss of its stream, and an exec also for its
- * save result after exit; a System Console and a desktop each ask for raw
- * bytes after `opened`, the one feature they take. The endpoint refuses a
- * feature its mode does not take: a shell takes no save result, and a
- * files stream takes no feature.
+ * save result after exit unless it wants none; a System Console and a
+ * desktop each ask for raw bytes after `opened`, the one feature they take.
+ * The endpoint refuses a feature its mode does not take: a shell takes no
+ * save result, and a files stream takes no feature.
  */
-function featuresFor(mode: StreamOpen["mode"]): readonly SessionFeature[] {
-  switch (mode) {
+function featuresFor(open: StreamOpen): readonly SessionFeature[] {
+  switch (open.mode) {
     case "shell":
       return ["reattach"];
     case "exec":
-      return ["reattach", "save-result"];
+      return endsWithSave(open) ? ["reattach", "save-result"] : ["reattach"];
     case "system-console":
     case "desktop":
       return ["raw-after-opened"];
@@ -487,7 +506,7 @@ function featuresFor(mode: StreamOpen["mode"]): readonly SessionFeature[] {
  * it waits for the Computer's machine to be ready.
  */
 function openFeatures(open: StreamOpen): readonly SessionFeature[] {
-  const features = featuresFor(open.mode);
+  const features = featuresFor(open);
   return open.waitUntilReady === true
     ? [...features, "wait-until-ready"]
     : features;
@@ -2607,6 +2626,7 @@ class Connector implements ComputerConnector {
     const session = new SessionStream(
       requestID,
       open.mode,
+      endsWithSave(open),
       path,
       () => {
         this.#sessions.get(computer)?.delete(session.id ?? "");
@@ -2742,7 +2762,7 @@ class Connector implements ComputerConnector {
           path,
           encodeFrame({
             type: "open",
-            ...reattachFrame(requestID, open.mode, id, cursor),
+            ...reattachFrame(requestID, open, id, cursor),
           }),
           limit.at,
           halt,
@@ -2807,6 +2827,7 @@ class Connector implements ComputerConnector {
       const ender = new SessionStream(
         requestID,
         "reattach",
+        false,
         path,
         () => undefined,
         () => undefined,
@@ -3025,13 +3046,13 @@ interface GrantAnswer {
 
 /**
  * The open frame of a stream that reattaches the session `session`, opened
- * in `mode`, from `cursor`: the bytes of output already delivered. It asks
- * for the features the session's own open asked for, as its mode's, and no
- * wait for the machine: the session's process has started.
+ * with `open`, from `cursor`: the bytes of output already delivered. It asks
+ * for the features the session's own open asked for, and no wait for the
+ * machine: the session's process has started.
  */
 function reattachFrame(
   requestID: string,
-  mode: StreamOpen["mode"],
+  open: StreamOpen,
   session: string,
   cursor: number,
 ): OpenFrame {
@@ -3041,7 +3062,7 @@ function reattachFrame(
     tty: false,
     session,
     cursor,
-    features: featuresFor(mode),
+    features: featuresFor(open),
   };
 }
 
@@ -3405,6 +3426,8 @@ class SessionStream implements ComputerSessionStream {
   readonly output: ReadableStream<SessionOutput>;
   /** The mode the stream's open names, which its `opened` must answer. */
   readonly #mode: SessionMode;
+  // The session's last frame is its save result, after its exit.
+  readonly #endsWithSave: boolean;
   #id: string | undefined;
   // The stream the session runs on.
   #path: StreamPath;
@@ -3509,12 +3532,14 @@ class SessionStream implements ComputerSessionStream {
   constructor(
     requestId: string,
     mode: SessionMode,
+    endsWithSave: boolean,
     path: StreamPath,
     forget: () => void,
     abandon: (id: string) => void,
   ) {
     this.requestId = requestId;
     this.#mode = mode;
+    this.#endsWithSave = endsWithSave;
     this.#reader = new FrameReader(
       mode === "system-console" || mode === "desktop",
     );
@@ -4132,7 +4157,7 @@ class SessionStream implements ComputerSessionStream {
       this.#cursor += out.data.length;
     } else if (out.type === "exit") {
       this.#exited = true;
-      this.#finished = this.#mode !== "exec";
+      this.#finished = !this.#endsWithSave;
     } else if (out.type === "saved" || out.type === "error") {
       this.#finished = true;
     }
