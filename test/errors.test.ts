@@ -80,6 +80,7 @@ describe("public error classes", () => {
       "ERROR_CODE_COMPUTER_TERMINATING",
       "ERROR_CODE_PROFILE_FITS_NO_HOST",
       "ERROR_CODE_WAKE_TIMEOUT",
+      "ERROR_CODE_START_FAILED",
       "ERROR_CODE_SESSION_BUDGET_EXCEEDED",
       "ERROR_CODE_SESSION_FINAL",
     ] as const) {

@@ -1386,6 +1386,67 @@ describe("saved state", () => {
   });
 });
 
+describe("Computer.versionsPage", () => {
+  // Contract: the versions list of a running Computer whose saves fail says
+  // since when and why, on every page and beside its versions. A reason this
+  // package does not name is carried, a member it does not know is dropped,
+  // and a list without `saving` is a Computer whose saves do not fail. One
+  // request answers all of it.
+  it.each([
+    { saving: undefined, read: undefined },
+    { saving: null, read: undefined },
+    {
+      saving: { failingSince: "2026-01-02T03:04:05Z", reason: "name-limit" },
+      read: { failingSince: "2026-01-02T03:04:05Z", reason: "name-limit" },
+    },
+    {
+      saving: {
+        failingSince: "2026-01-02T03:04:05Z",
+        reason: "a-later-reason",
+        later: true,
+      },
+      read: { failingSince: "2026-01-02T03:04:05Z", reason: "a-later-reason" },
+    },
+  ])("says whether the saves fail: $saving", async ({ saving, read }) => {
+    const network = new FakeNetwork(({ url: { pathname } }) =>
+      pathname === `${byId}/versions`
+        ? json({
+            items: [
+              {
+                number: 4,
+                createdAt: "2026-01-02T01:04:05Z",
+                origin: "commit",
+                logicalBytes: 0,
+              },
+            ],
+            totalCount: 5,
+            continue: "following",
+            ...(saving === undefined ? {} : { saving }),
+          })
+        : json({ computer: computerRecord() }),
+    );
+    const computer = await network.client().computers.get("api-dev");
+    const page = await computer.versionsPage({ limit: 1 });
+    expect(page).toEqual({
+      items: [
+        {
+          number: 4,
+          createdAt: "2026-01-02T01:04:05Z",
+          origin: "commit",
+          bytes: 0,
+        },
+      ],
+      continue: "following",
+      ...(read === undefined ? {} : { saving: read }),
+    });
+    expect("saving" in page).toBe(read !== undefined);
+    expect(Object.isFrozen(page) && Object.isFrozen(page.saving)).toBe(true);
+    expect(
+      network.computerCalls().filter((call) => call.includes("/versions")),
+    ).toEqual([`GET ${byId}/versions?limit=1`]);
+  });
+});
+
 describe("Computer.fork", () => {
   // Contract: a fork creates a Computer from an entry of this one's
   // history and resolves once its copy has finished.

@@ -213,13 +213,16 @@ separated, with no empty, `.` or `..` segment and no NUL. Upload data is a
 string, bytes, a `Blob` or a stream, always sent as a stream. A listing walks
 pages, and with `recursive` every directory below, depth first. A listing of
 the latest version states each entry's status, and a recursive one, which
-reads one named version throughout, states none.
+reads one named version throughout, states none. While a Computer that does
+not run left changes unsaved, no entry states a status, and the page and the
+watch's answers carry `saving` instead.
 
 `watch` is a sequence of single requests to `files/watch`, never a held
 stream: each asks with the cursor of the answer before, the platform answers
 at once when the folder's status or its published versions moved and
 otherwise after holding the request for at most 10 seconds, and an answer
-whose cursor did not move is asked again without being delivered. An answer
+in which neither the cursor nor `saving` moved is asked again without being
+delivered: `saving` does not move the cursor. An answer
 with no cursor is refused. A timeout, a rate limit, a server error or a
 network failure is asked again after a wait drawn from the upper half of a
 bound of 500 ms doubling to 30 s, raised to `Retry-After`; any other failure
@@ -417,7 +420,9 @@ the bytes of output already delivered. Output the endpoint no longer held
 is reported by an `opened` frame with `dropped` set. A terminal's input
 written meanwhile waits, up to 1 MiB; a session without a terminal whose
 stream carried input is not reattached, ends `broken` with `inputLost`,
-and its process is ended over an attachment of its own. Renewals carry on
+and its process is ended over an attachment of its own. A grant refused
+because the Computer's machine does not answer is asked for again, at pauses
+that grow to 8 seconds, since the session can still live there. Renewals carry on
 while it is reattached, for at most the session's lease from the loss, and
 stop when it gives up. `close` sends `end` to a session that has not
 exited; with `reattach`, a session whose client goes away without it runs

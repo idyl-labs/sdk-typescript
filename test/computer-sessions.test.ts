@@ -289,6 +289,7 @@ describe("Computer sessions", () => {
       WaitingForVersion: "progressing",
       PROFILE_FITS_NO_HOST: "blocked",
       WAKE_TIMEOUT: "transient",
+      START_FAILED: "transient",
       COMPUTER_UNREACHABLE: "transient",
       EXECUTION_NOT_ENABLED: "blocked",
       OUT_OF_USAGE: "blocked",
@@ -384,6 +385,7 @@ describe("Computer sessions", () => {
       ["attached", undefined, "computer session is already attached"],
       ["ended", "Exited", "computer session has ended (Exited)"],
       ["failed", "WAKE_TIMEOUT", "computer session failed (WAKE_TIMEOUT)"],
+      ["failed", "START_FAILED", "computer session failed (START_FAILED)"],
       ["cancelled", undefined, "computer session was cancelled"],
     ];
     for (const [phase, reason, message] of finals) {

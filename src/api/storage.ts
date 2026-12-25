@@ -24,6 +24,7 @@ import {
   string,
 } from "../internal/strictdecode.js";
 import { type JsonObject } from "../resource/json.js";
+import type { ListResponse } from "./types.js";
 import { timestampShape } from "../resource/shapes.js";
 import {
   type JournalEntryId,
@@ -192,6 +193,61 @@ export interface CommitRetry {
 }
 
 /**
+ * A page of a Computer's saved versions, newest first, and whether its saves
+ * fail now. `saving` is present while the saves of a running Computer fail:
+ * from the third failed attempt in a row, or from the first where the
+ * platform does not try the save again by itself, as at a limit, until a
+ * save succeeds, one that finds nothing changed included. It is absent
+ * otherwise, and for a Computer that does not run. While it is present,
+ * changes that are not in the newest version are on the running Computer
+ * alone.
+ */
+export interface ListComputerVersionsResponse extends ListResponse<Version> {
+  readonly saving?: ComputerSaving;
+}
+
+/**
+ * Why and since when a running Computer's saves fail or, beside a listing of
+ * files, why and since when the changes of a run that has ended are in no
+ * saved version.
+ */
+export interface ComputerSaving {
+  /**
+   * When the first of the failed attempts in a row failed, as an RFC 3339
+   * instant. A later failed attempt does not move it. For a run that ended
+   * with no such attempt, when the run ended.
+   */
+  readonly failingSince: string;
+  /**
+   * A token naming why the last attempt failed:
+   * `SAVE_REASON_ACCOUNT_STORAGE_LIMIT`, `SAVE_REASON_COMPUTER_SIZE`,
+   * `SAVE_REASON_NAME_LIMIT`, one of the `SAVING_REASON_` constants, or
+   * another. The set grows, so an unknown one is carried, not rejected, and
+   * reads as saves that fail for a cause the caller cannot change.
+   */
+  readonly reason: string;
+}
+
+/**
+ * The saves of a Computer fail because the drive of the machine that runs it
+ * takes no more writes. The machine ends its Computers, and each goes on from
+ * its newest version: changes that are not in it are lost.
+ */
+export const SAVING_REASON_NODE_DRIVE_FAILED = "node-drive-failed";
+
+/**
+ * The saves of a Computer fail because its own file system has errors. They
+ * do not succeed again by themselves.
+ */
+export const SAVING_REASON_COMPUTER_DISK_DAMAGED = "computer-disk-damaged";
+
+/**
+ * The saves of a Computer fail for a cause the platform does not name, or a
+ * run ended with changes unsaved though none of its saves had failed.
+ */
+export const SAVING_REASON_OTHER = "other";
+
+/**
  * A save that is ready to publish and waits for its turn: behind the
  * Account's other publications, as many at once as its plan allows, or
  * behind other publications IDYL runs. The save waits and publishes by
@@ -335,6 +391,12 @@ export const commitRetryFields = {
 /** The canonical wire shape of CommitRetry. */
 export const commitRetryShape: Shape<CommitRetry> =
   object<CommitRetry>(commitRetryFields);
+/** The canonical wire shape of ComputerSaving. */
+export const computerSavingShape: Shape<ComputerSaving> =
+  object<ComputerSaving>({
+    failingSince: always(timestampShape),
+    reason: always(string()),
+  });
 
 /** The canonical wire fields of Commit. */
 export const commitFields = {

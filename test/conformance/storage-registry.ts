@@ -52,6 +52,7 @@ const fileListPageShape: Shape<fileStatus.FileListResponse> =
     continue: omitEmpty(string()),
     syncing: pointer(boolean()),
     store: pointer(fileStatus.fileStoreWaitShape),
+    saving: pointer(storage.computerSavingShape),
   });
 
 /** One page of an upload's replaced paths, as the listing serves it. */

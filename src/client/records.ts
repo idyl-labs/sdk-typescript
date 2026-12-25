@@ -11,12 +11,16 @@ import type {
   ComputerSessionSummary,
 } from "../api/computer-awake.js";
 import type { JournalEntry } from "../api/journal.js";
-import type { Version as VersionRecord } from "../api/storage.js";
+import type {
+  ComputerSaving,
+  Version as VersionRecord,
+} from "../api/storage.js";
 import type { ComputerEffectiveExecutionSettings } from "../api/computer.js";
 import type {
   ComputerExecutionSettings,
   ComputerSecretAttachment,
 } from "../resource/computer-execution-settings.js";
+import type { Page } from "./common.js";
 import { present } from "../resource/validation.js";
 import { formatCpu } from "../resource/cpu.js";
 import type { Integer } from "../resource/json.js";
@@ -266,6 +270,36 @@ export interface Version {
   readonly parent?: number;
   /** The size of its files, in bytes. */
   readonly bytes: number;
+}
+
+/**
+ * One page of a Computer's saved versions, newest first, and whether its
+ * saves fail now.
+ */
+export interface VersionsPage extends Page<Version> {
+  /**
+   * Since when and why the running Computer's saves fail. Present from the
+   * third failed attempt in a row, or from the first where IDYL does not try
+   * the save again by itself, as at a limit, until a save succeeds: changes
+   * that are not in the newest version are then on the running Computer
+   * alone. `undefined` otherwise, and for a Computer that does not run. It is
+   * on every page.
+   */
+  readonly saving?: ComputerSaving;
+}
+
+/** The `saving` an answer states, as the public view of it. */
+export function savingOf({ saving }: { readonly saving?: ComputerSaving }): {
+  readonly saving?: ComputerSaving;
+} {
+  return saving === undefined
+    ? {}
+    : {
+        saving: Object.freeze({
+          failingSince: saving.failingSince,
+          reason: saving.reason,
+        }),
+      };
 }
 
 /** An integer the platform served, as a number. */

@@ -17,7 +17,7 @@ import type {
   Upload,
 } from "../api/files.js";
 import { ERROR_CODE_UPLOAD_CONFLICT } from "../api/storage-errors.js";
-import { isSaveSizeReason } from "../api/storage.js";
+import { type ComputerSaving, isSaveSizeReason } from "../api/storage.js";
 import {
   ERROR_CODE_UPLOAD_CANCELLED,
   ERROR_CODE_UPLOAD_EXPIRED,
@@ -50,7 +50,7 @@ import {
   type DownloadOptions,
   type FileBody,
 } from "./download.js";
-import { numberOf, optionalNumber } from "./records.js";
+import { numberOf, optionalNumber, savingOf } from "./records.js";
 
 /**
  * What an upload sends: text (as UTF-8), bytes, a `Blob` or `File`, or a
@@ -207,7 +207,10 @@ export interface FileEntry {
    * Whether its content is safe in the store. A listing of the latest
    * version states it on every entry; a listing of a named version, which a
    * recursive listing reads throughout, leaves it absent, since everything
-   * a saved version holds is in the store.
+   * a saved version holds is in the store. It is also absent on every entry
+   * while a Computer that does not run left changes unsaved: which files those
+   * are in is not known. `listPage` and `watch` then carry `saving`, which
+   * `list` has no place for.
    */
   readonly status?: FileStatus;
   /**
@@ -218,6 +221,24 @@ export interface FileEntry {
 }
 
 /**
+ * One page of a folder's entries, and whether a Computer that does not run
+ * left changes that are in no saved version.
+ */
+export interface FilesPage extends Page<FileEntry> {
+  /**
+   * Since when and why changes are in no saved version, for a Computer that
+   * does not run and whose last run left such changes, or may have left them.
+   * The entries are then those of the latest saved version and carry no
+   * `status`. The reason is one that `versionsPage` gives for a running
+   * Computer whose saves fail, and `SAVING_REASON_OTHER` where no failed save
+   * of that run gave one. `undefined` otherwise, on a page of a named version,
+   * and for a running Computer, for which `versionsPage` says whether the
+   * saves fail. It is on every page.
+   */
+  readonly saving?: ComputerSaving;
+}
+
+/**
  * One answer of `watch`: the whole current status of the watched folder and
  * everything below it, and the versions published since the answer before.
  */
@@ -225,8 +246,8 @@ export interface FolderStatus {
   /**
    * Whether the files hold changes no saved version holds yet, including
    * changes written in place to files a listing shows as `synced`. It is
-   * `true` while a running Computer holds such changes, and when the
-   * platform cannot tell.
+   * `true` while a running Computer holds such changes, while `saving` is
+   * present, and when the platform cannot tell.
    */
   readonly syncing: boolean;
   /**
@@ -245,6 +266,12 @@ export interface FolderStatus {
   readonly relist: boolean;
   /** Present while the running Computer's reads wait for the store. */
   readonly store?: FileStoreWait;
+  /**
+   * Since when and why changes of a Computer that does not run are in no
+   * saved version, as on a {@link FilesPage}. `changes` then names none of
+   * them.
+   */
+  readonly saving?: ComputerSaving;
 }
 
 /** One name of a {@link FolderStatus} that differs from the last saved version. */
@@ -484,6 +511,8 @@ export interface Files {
    * counts the directory's entries in `totalCount`, and that count stops at
    * 1,000: a directory of more than 1,000 entries reads `totalCount` 1,000
    * with `totalCountIsLowerBound` true. `continue` reads the next page.
+   * A page of the latest version of a Computer that does not run carries
+   * `saving` while its last run's changes are, or may be, unsaved.
    *
    * @param path - The directory's path, relative to the workspace; empty or
    *   absent for the workspace itself.
@@ -494,25 +523,22 @@ export interface Files {
    *   listing did not issue
    * @throws {@link TransportError} the request does not complete
    */
-  listPage(
-    path?: string,
-    options?: ListFilesPageOptions,
-  ): Promise<Page<FileEntry>>;
+  listPage(path?: string, options?: ListFilesPageOptions): Promise<FilesPage>;
   /**
    * Follows a folder, the workspace itself when `path` is absent. The first
    * answer is the folder's current status, whether the files are `syncing`
-   * included, and each later one is an answer in which the status or the
-   * published versions moved.
+   * included, and each later one is an answer in which the status, the
+   * published versions or `saving` moved.
    *
    * Each answer is one request that the platform holds for at most 10
    * seconds when nothing moved, asked again with the cursor of the answer
    * before, so nothing is missed between two answers and one request is
-   * open at a time. Watching never wakes a Computer: one that is asleep has
-   * no changes on their way, and its answers move only when a version is
-   * published. A request that fails for a timeout, a rate limit, a server
-   * error or the network is asked again after 500 ms doubling to 30 s, half
-   * of it random, or as long as `Retry-After` asks; any other refusal ends
-   * the iteration with that error. It runs until the consumer stops
+   * open at a time. Watching never wakes a Computer: one that is asleep names
+   * no changes, and its answers move only when a version is published or
+   * `saving` changes. A request that fails for a timeout, a rate limit, a
+   * server error or the network is asked again after 500 ms doubling to 30 s,
+   * half of it random, or as long as `Retry-After` asks; any other refusal
+   * ends the iteration with that error. It runs until the consumer stops
    * iterating, which leaves no request or timer behind, or until `signal`
    * aborts, which rejects with the signal's reason.
    *
@@ -741,7 +767,7 @@ export function files(state: HandleState, computerId: string): Files {
     path: string,
     version: string | undefined,
     options: PageOptions,
-  ): Promise<Page<Listed>> => {
+  ): Promise<Page<Listed> & { readonly saving?: ComputerSaving }> => {
     const limit = requireLimit(options.limit);
     const service = await serviceOf(state, options);
     const page = await service.listFilesById(
@@ -754,25 +780,31 @@ export function files(state: HandleState, computerId: string): Files {
       },
       signalOf(options),
     );
-    return pageOf(
-      page.items.map((entry) => listed(path, entry)),
-      page.continue,
-      page,
-    );
+    return {
+      ...pageOf(
+        page.items.map((entry) => listed(path, entry)),
+        page.continue,
+        page,
+      ),
+      ...savingOf(page),
+    };
   };
 
   async function listPage(
     path = "",
     options: ListFilesPageOptions = {},
-  ): Promise<Page<FileEntry>> {
+  ): Promise<FilesPage> {
     const directory = workspacePath(path, "the workspace");
     const { version } = versionOption(options.version);
     const page = await listedPage(directory, version, options);
-    return pageOf(
-      page.items.map(({ entry }) => entry),
-      page.continue,
-      page,
-    );
+    return Object.freeze({
+      ...pageOf(
+        page.items.map(({ entry }) => entry),
+        page.continue,
+        page,
+      ),
+      ...savingOf(page),
+    });
   }
 
   async function* walkDirectory(
@@ -819,6 +851,8 @@ export function files(state: HandleState, computerId: string): Files {
     const signal = options.signal ?? new AbortController().signal;
     const service = await serviceOf(state, options);
     let after = "";
+    // The cursor moves with the files' status and versions, not with `saving`.
+    let unsaved: string | undefined;
     for (let failures = 0; ;) {
       let answer: WatchFilesResponse;
       try {
@@ -837,8 +871,10 @@ export function files(state: HandleState, computerId: string): Files {
         continue;
       }
       failures = 0;
-      if (answer.cursor === after) continue;
+      const left = answer.saving && JSON.stringify(savingOf(answer));
+      if (answer.cursor === after && left === unsaved) continue;
       after = answer.cursor;
+      unsaved = left;
       yield folderStatus(answer);
     }
   }
@@ -1191,13 +1227,8 @@ function listed(directory: string, entry: FileEntryRecord): Listed {
 }
 
 /** A watch answer as the public view of the folder's status. */
-function folderStatus({
-  syncing,
-  changes,
-  published,
-  relist,
-  store,
-}: WatchFilesResponse): FolderStatus {
+function folderStatus(answer: WatchFilesResponse): FolderStatus {
+  const { syncing, changes, published, relist, store } = answer;
   return Object.freeze({
     syncing,
     changes: Object.freeze(
@@ -1239,6 +1270,7 @@ function folderStatus({
             fillTotal: numberOf(store.fillTotal),
           }),
         }),
+    ...savingOf(answer),
   });
 }
 

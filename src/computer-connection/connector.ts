@@ -270,8 +270,9 @@ export interface SessionOpen {
   /**
    * Whether an `exec` session's `output` goes on after `exit` until the
    * Computer's changes are saved, and ends with a `saved` frame that says how
-   * the save went. `false` ends the output at `exit`; the changes are then
-   * saved as without it. `true` when absent. Only an `exec` session states it.
+   * the save went. `false` ends the output at `exit`, and the changes are
+   * saved in the same way. `true` when absent. Only an `exec` session states
+   * this option.
    */
   readonly saveResult?: boolean;
 }
@@ -554,6 +555,14 @@ const RENEW_EVERY_MS = 60_000;
 const REATTACH_PAUSE_MS = 100;
 const REATTACH_PAUSE_MAX_MS = 2_000;
 const REATTACH_ASKED_MAX_MS = 30_000;
+/**
+ * The longest pause between attempts to reattach while the machine that runs
+ * the Computer does not answer, in milliseconds. Every session on that machine
+ * was lost at once and each attempt creates a grant, so it is longer than
+ * {@link REATTACH_PAUSE_MAX_MS}. The minute the platform advises then is for a
+ * new request: a session whose machine is back would wait it out.
+ */
+const REATTACH_AWAY_MAX_MS = 8_000;
 /**
  * The bounds of the pause after a certificate request fails, in
  * milliseconds. The renewal of a certificate still in use starts from the
@@ -3098,10 +3107,12 @@ function asCause(error: unknown): unknown {
  * refused it with an error frame other than `not_granted`, which a new
  * grant answers; the session ended; the platform refused the grant other
  * than in passing; or the session trust or a frame failed its check. Any
- * other failure, as a lost dock or connection, is tried again.
+ * other failure, as a lost dock or connection, is tried again, and so is a
+ * machine that does not answer: the session can still live there.
  */
 function reattachFinal(error: unknown): boolean {
   if (error instanceof ConnectorClosed) return true;
+  if (machineAway(error)) return false;
   if (error instanceof ReattachRefusal) return error.code !== "not_granted";
   if (error instanceof ApiError) {
     return !(error.status === 408 || passing(error));
@@ -3110,6 +3121,18 @@ function reattachFinal(error: unknown): boolean {
     error instanceof ComputerSessionEndedError ||
     error instanceof SessionTrustError ||
     error instanceof FrameError
+  );
+}
+
+/**
+ * Whether a grant was refused, or ended, because the machine that runs the
+ * Computer does not answer.
+ */
+function machineAway(error: unknown): boolean {
+  return (
+    (error instanceof ApiError && error.code === "COMPUTER_UNREACHABLE") ||
+    (error instanceof ComputerSessionEndedError &&
+      error.reason === "COMPUTER_UNREACHABLE")
   );
 }
 
@@ -3912,9 +3935,11 @@ class SessionStream implements ComputerSessionStream {
    * arrived: its output ends as broken with `inputLost`. Any other session
    * is opened again from its cursor, at once and then after pauses whose
    * bound doubles from {@link REATTACH_PAUSE_MS} to
-   * {@link REATTACH_PAUSE_MAX_MS}, or longer when the platform asks for a
-   * longer one, for at most {@link COMPUTER_SESSION_LEASE_MS} from the
-   * loss. Its renewals carry on meanwhile. It is given up, its renewals
+   * {@link REATTACH_PAUSE_MAX_MS}, or are longer when the platform asks for a
+   * longer one. While the Computer's machine does not answer, the bound doubles
+   * to {@link REATTACH_AWAY_MAX_MS} and what the platform asks for is not
+   * waited for, since the machine can be back sooner. This goes on for at most
+   * {@link COMPUTER_SESSION_LEASE_MS} from the loss. Its renewals carry on meanwhile. It is given up, its renewals
    * stopped and its output ended as the loss would have ended it, when an
    * attempt fails in a way another cannot get past, when the platform no
    * longer holds the session, or at the bound.
@@ -3947,13 +3972,21 @@ class SessionStream implements ComputerSessionStream {
           return;
         } catch (error) {
           if (signal.aborted) return;
-          const wait = reattachPause(pause, error);
+          const away = machineAway(error);
+          // What the pause grew to while the machine was away holds up no
+          // other failure, such as a connection that is not back yet.
+          const wait = away
+            ? reattachPause(pause, undefined)
+            : reattachPause(Math.min(pause, REATTACH_PAUSE_MAX_MS), error);
           if (reattachFinal(error) || Date.now() + wait > until) {
             this.#giveUp(resuming);
             return;
           }
           await delay(wait, signal);
-          pause = Math.min(2 * pause, REATTACH_PAUSE_MAX_MS);
+          pause = Math.min(
+            2 * pause,
+            away ? REATTACH_AWAY_MAX_MS : REATTACH_PAUSE_MAX_MS,
+          );
         }
       }
     } catch {
