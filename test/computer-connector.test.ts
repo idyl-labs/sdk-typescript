@@ -33,6 +33,7 @@ import type {
 } from "../src/computer-connection/trust.js";
 import {
   ERROR_CODE_SESSION_FINAL,
+  ERROR_CODE_START_FAILED,
   type ComputerSession as ServedSession,
   type CreateComputerSessionRequest,
 } from "../src/api/computer-session.js";
@@ -821,8 +822,15 @@ async function harness(
     failTrustOnce?: boolean;
     certifying?: () => void;
     refuseCreate?: Error;
-    /** Refuses only the nth create, counted from 1, with this error. */
-    refuseCreateAt?: { readonly n: number; readonly error: Error };
+    /**
+     * Refuses the nth create, counted from 1, up to `last`, by default only
+     * it, with this error or the one made for its number.
+     */
+    refuseCreateAt?: {
+      readonly n: number;
+      readonly last?: number;
+      readonly error: Error | ((n: number) => Error);
+    };
     /** Holds only the nth create, counted from 1, until `release`. */
     holdCreateAt?: number;
     renewals?: string[][];
@@ -886,8 +894,17 @@ async function harness(
       if (options.refuseCreate !== undefined) {
         return Promise.reject(options.refuseCreate);
       }
-      if (options.refuseCreateAt?.n === h.creates.length) {
-        return Promise.reject(options.refuseCreateAt.error);
+      const refused = options.refuseCreateAt;
+      if (
+        refused !== undefined &&
+        h.creates.length >= refused.n &&
+        h.creates.length <= (refused.last ?? refused.n)
+      ) {
+        return Promise.reject(
+          typeof refused.error === "function"
+            ? refused.error(h.creates.length)
+            : refused.error,
+        );
       }
       const answer = (options.answer ?? ((s) => s))(served(request));
       if (!options.holdCreate && options.holdCreateAt !== h.creates.length) {
@@ -3656,6 +3673,34 @@ describe("a pending answer without its endpoint", () => {
     expect(answered.reads).toEqual([]);
   });
 
+  // Contract: a command and a terminal whose Computer could not be started
+  // reject with a ComputerSessionEndedError that names the cause as its reason
+  // and the session to report. It is no ApiError and carries no code.
+  it.each([
+    { mode: "exec", command: ["true"] },
+    { mode: "shell", ...TERMINAL },
+  ] as const)("names a failed start to a $mode", async (request) => {
+    const h = await harness({
+      answer: (session) => ({
+        ...session,
+        status: {
+          phase: "failed",
+          reason: ERROR_CODE_START_FAILED,
+          readyBy: session.status.readyBy,
+        },
+      }),
+    });
+    const error = await refusal(h.connector.open(COMPUTER, request));
+    expect(error).toBeInstanceOf(ComputerSessionEndedError);
+    expect(error).toMatchObject({
+      phase: "failed",
+      reason: "START_FAILED",
+      session: "01954e20-7540-7ec4-93ec-14f783e6ab20",
+    });
+    expect(error).not.toHaveProperty("code");
+    h.connector.close();
+  });
+
   // Contract: a stream sent to the Computer's known place before the
   // create answered fails with the ComputerSessionEndedError as soon as the
   // create answers the session final without its endpoint.
@@ -5306,6 +5351,15 @@ async function bytesOf(
   return Uint8Array.from(chunks);
 }
 
+/** The platform's refusal while the machine that runs a Computer does not answer. */
+const machineAway = (): ApiError =>
+  new ApiError({
+    status: 409,
+    code: "COMPUTER_UNREACHABLE",
+    message: "away",
+    retryAfterMs: 60_000,
+  });
+
 describe("System Console", () => {
   // Contract: openSystemConsole creates a system-console session, with
   // quietBoot only when asked for, rides a connection of its own to the
@@ -6949,6 +7003,146 @@ describe("a lost session's reattach, case by case", () => {
     expect(await first(session.output, 1)).toEqual([{ type: "broken" }]);
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(h.creates).toHaveLength(2);
+    h.connector.close();
+  });
+
+  // Contract: a machine that does not answer for a moment ends no session.
+  // The reattach is tried again once the platform's refusals stop, sooner
+  // than the minute they advise, and the output carries on where it was.
+  it("carries a terminal on after its machine was away", async () => {
+    const h = await harness({
+      refuseCreateAt: { n: 2, last: 3, error: machineAway() },
+    });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    h.worker.deliver({ type: "stdout", data: encodeBase64(enc.encode("ab")) });
+    expect(await first(session.output, 2)).toEqual([
+      OPENED,
+      { type: "stdout", data: enc.encode("ab") },
+    ]);
+    h.worker.answers.push({ frame: { ...ATTACHED, cursor: 2 } });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(lastStream(h)[0]).toMatchObject({ mode: "reattach", cursor: 2 });
+    });
+    h.worker.deliver({ type: "stdout", data: encodeBase64(enc.encode("cd")) });
+    expect(await first(session.output, 1)).toEqual([
+      { type: "stdout", data: enc.encode("cd") },
+    ]);
+    expect(h.creates).toHaveLength(4);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: a grant the platform admits and then fails because the machine
+  // does not answer is the same absence, and is asked for again.
+  it("carries a terminal on after a grant failed on an absent machine", async () => {
+    let created = 0;
+    const h = await harness({
+      answer: (session) => {
+        created += 1;
+        return created === 2
+          ? {
+              ...session,
+              status: {
+                phase: "failed",
+                reason: "COMPUTER_UNREACHABLE",
+                readyBy: session.status.readyBy,
+              },
+            }
+          : session;
+      },
+    });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    h.worker.answers.push({ frame: { ...ATTACHED, cursor: 0 } });
+    h.worker.endDock();
+    await vi.waitFor(() => {
+      expect(lastStream(h)[0]).toMatchObject({ mode: "reattach", cursor: 0 });
+    });
+    h.worker.deliver({ type: "stdout", data: encodeBase64(enc.encode("ab")) });
+    expect(await first(session.output, 1)).toEqual([
+      { type: "stdout", data: enc.encode("ab") },
+    ]);
+    expect(h.creates).toHaveLength(3);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: the pauses that grew while the machine was away hold up no
+  // other failure. Once the machine answers again and something else fails,
+  // the next attempt comes at the ordinary pace.
+  it("goes back to the ordinary pace once the machine answers", async () => {
+    const at: number[] = [];
+    const busy = new ApiError({ status: 503, code: "BUSY", message: "busy" });
+    const h = await harness({
+      refuseCreateAt: {
+        n: 2,
+        last: Infinity,
+        error: (n) => (n < 12 ? machineAway() : busy),
+      },
+      renew: () => Promise.resolve(),
+    });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    h.worker.endDock();
+    for (let i = 0; i < 2_000 && h.creates.length < 15; i++) {
+      await vi.advanceTimersByTimeAsync(50);
+      while (at.length < h.creates.length) at.push(Date.now());
+    }
+    const gap = (n: number): number => (at[n - 1] ?? 0) - (at[n - 2] ?? 0);
+    expect(gap(12)).toBeGreaterThan(3_900);
+    // At most two seconds, and one step of the clock on either side.
+    for (const n of [13, 14, 15]) expect(gap(n)).toBeLessThanOrEqual(2_100);
+    session.close();
+    h.connector.close();
+  });
+
+  // Contract: a machine that stays away ends the session when its lease would
+  // have lapsed, and is asked for it a bounded number of times until then.
+  it("gives a session up when its machine stays away for its lease", async () => {
+    const at: number[] = [];
+    const h = await harness({
+      refuseCreateAt: { n: 2, last: Infinity, error: machineAway() },
+      renew: () => Promise.resolve(),
+    });
+    const session = await h.connector.open(COMPUTER, {
+      mode: "shell",
+      ...TERMINAL,
+    });
+    expect(await first(session.output, 1)).toEqual([OPENED]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const start = Date.now();
+    h.worker.endDock();
+    const seenEnd = new Set<true>();
+    const last = first(session.output, 1).then((frames) => {
+      seenEnd.add(true);
+      return frames;
+    });
+    for (let seen = 1; seenEnd.size === 0 && Date.now() - start < 200_000;) {
+      await vi.advanceTimersByTimeAsync(50);
+      if (h.creates.length > seen) {
+        seen = h.creates.length;
+        at.push(Date.now() - start);
+      }
+    }
+    expect(await last).toEqual([{ type: "broken" }]);
+    expect(Date.now() - start).toBeGreaterThan(170_000);
+    expect(Date.now() - start).toBeLessThanOrEqual(180_050);
+    expect(at.length).toBeGreaterThan(20);
+    expect(at.length).toBeLessThan(56);
+    expect(
+      Math.max(...at.slice(1).map((t, i) => t - (at[i] ?? 0))),
+    ).toBeLessThanOrEqual(8_050);
     h.connector.close();
   });
 

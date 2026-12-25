@@ -12,6 +12,9 @@ import {
   SAVE_REASON_NAME_LIMIT,
   SAVE_REASON_PUBLICATION_HELD,
   SAVE_WAITING_FOR_PUBLICATION_TURN,
+  SAVING_REASON_COMPUTER_DISK_DAMAGED,
+  SAVING_REASON_NODE_DRIVE_FAILED,
+  SAVING_REASON_OTHER,
 } from "../api/storage.js";
 
 /**
@@ -54,6 +57,19 @@ export const ERROR_CODE_PROFILE_FITS_NO_HOST = "PROFILE_FITS_NO_HOST";
  * succeed.
  */
 export const ERROR_CODE_WAKE_TIMEOUT = "WAKE_TIMEOUT";
+
+/**
+ * The Computer could not be started: every machine that was tried failed to.
+ * IDYL has tried again already where another machine had room, so report it
+ * rather than repeat it in a loop; a later attempt may succeed. The
+ * Computer's saved files are safe.
+ *
+ * A wake that fails so is an `ApiError` with this code and with its ID in
+ * `details.operationId`. A command or a terminal rejects with a
+ * `ComputerSessionEndedError` whose `reason` is this code and whose `session`
+ * is the ID. Give the ID when you write to IDYL about the failure.
+ */
+export const ERROR_CODE_START_FAILED = "START_FAILED";
 
 /**
  * The Computer's machine is not answering (HTTP 409). It may still be
@@ -369,6 +385,17 @@ export {
   SAVE_WAITING_FOR_PUBLICATION_TURN,
 };
 
+/*
+ * Why a running Computer's saves fail, or a Computer that does not run left
+ * changes unsaved, as `ComputerSaving.reason` says it beside the three reasons
+ * for size. Each is defined beside the contract of the versions list.
+ */
+export {
+  SAVING_REASON_COMPUTER_DISK_DAMAGED,
+  SAVING_REASON_NODE_DRIVE_FAILED,
+  SAVING_REASON_OTHER,
+};
+
 /**
  * The code an `ApiError` carries. It is an open union: the platform may add
  * codes, which arrive as their own strings.
@@ -378,6 +405,7 @@ export type ApiErrorCode =
   | typeof ERROR_CODE_COMPUTER_TERMINATING
   | typeof ERROR_CODE_PROFILE_FITS_NO_HOST
   | typeof ERROR_CODE_WAKE_TIMEOUT
+  | typeof ERROR_CODE_START_FAILED
   | typeof ERROR_CODE_COMPUTER_UNREACHABLE
   | typeof ERROR_CODE_SESSION_BUDGET_EXCEEDED
   | typeof ERROR_CODE_INSUFFICIENT_CAPACITY

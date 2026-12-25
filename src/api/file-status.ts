@@ -21,6 +21,7 @@ import {
 } from "../internal/strictdecode.js";
 import type { Integer } from "../resource/json.js";
 import { timestampShape } from "../resource/shapes.js";
+import { type ComputerSaving, computerSavingShape } from "./storage.js";
 
 /**
  * FileStatus says whether a file's content is safe in the store. A file's name
@@ -56,10 +57,17 @@ export function validateFileStatus(value: FileStatus): void {
  * `syncing` is stated when the listing reads the latest saved version: `true`
  * while the files' owner is a running Computer holding changes no saved
  * version holds yet, including changes written in place to files the listing
- * shows as `synced`, and `false` otherwise. When the service cannot tell, it
- * states `true`. It is `undefined` on a listing of a named version. `store`
- * is present on such a listing while the running Computer's reads wait for
- * the store.
+ * shows as `synced`, or while `saving` is present, and `false` otherwise.
+ * When the service cannot tell, it states `true`. It is `undefined` on a
+ * listing of a named version. `store` is present on such a listing while the
+ * running Computer's reads wait for the store.
+ *
+ * `saving` is present on such a listing while the files' owner is a Computer
+ * that does not run and whose last run left, or may have left, changes no
+ * saved version holds. Its entries then state no `status`: which of them that
+ * run changed is not known. The reason is `SAVING_REASON_OTHER` where no
+ * failed save of that run gave one. For a running Computer it is absent, and
+ * `ListComputerVersionsResponse` states whether its saves fail.
  *
  * Entries are in byte order of name, and each page starts at the position
  * the previous one returned. `totalCount` is present on the first page only,
@@ -75,6 +83,7 @@ export interface FileListResponse {
   readonly continue?: string;
   readonly syncing?: boolean;
   readonly store?: FileStoreWait;
+  readonly saving?: ComputerSaving;
 }
 
 /**
@@ -103,8 +112,8 @@ export interface WatchFilesOptions extends FilePath {
  * published since `after`, oldest first, such as a save, an upload or a
  * restore. `relist` says that `after` is older than the service still
  * remembers, so the caller lists the folder again instead of applying
- * `published`. `syncing` has {@link FileListResponse}'s meaning. `store` is
- * present while the Computer's reads wait for the store.
+ * `published`. `syncing` and `saving` have {@link FileListResponse}'s
+ * meaning. `store` is present while the Computer's reads wait for the store.
  */
 export interface WatchFilesResponse {
   readonly cursor: string;
@@ -113,6 +122,7 @@ export interface WatchFilesResponse {
   readonly published: readonly FilePublication[];
   readonly relist?: boolean;
   readonly store?: FileStoreWait;
+  readonly saving?: ComputerSaving;
 }
 
 /**
@@ -247,6 +257,7 @@ export const watchFilesResponseShape: Shape<WatchFilesResponse> =
     published: always(array(filePublicationShape)),
     relist: omitEmpty(boolean()),
     store: pointer(fileStoreWaitShape),
+    saving: pointer(computerSavingShape),
   });
 
 /** Checks the byte path of a file watch when one is set. */

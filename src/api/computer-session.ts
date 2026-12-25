@@ -402,7 +402,8 @@ export function encodeCreateComputerSessionRequest(
  * Every phase that is not final has a deadline the platform enforces, so a
  * session nobody attaches releases what it holds without the client's
  * help: a pending session that is not ready by
- * {@link ComputerSessionStatus.readyBy} fails with `WAKE_TIMEOUT`, a ready
+ * {@link ComputerSessionStatus.readyBy} fails with `WAKE_TIMEOUT`, or with
+ * `START_FAILED` when its Computer's starts failed, a ready
  * session that is not attached by {@link ComputerSessionStatus.attachBy}
  * is cancelled with `ATTACH_TIMEOUT`, and an attached session that is not
  * renewed ends with `Expired` at {@link ComputerSessionStatus.expiresAt}.
@@ -476,6 +477,10 @@ export function isComputerSessionPhaseTerminal(
  *   was starting. A later attempt may succeed.
  * - `WAKE_TIMEOUT`: a failed session whose Computer was not ready by
  *   {@link ComputerSessionStatus.readyBy}. A new session may succeed.
+ * - `START_FAILED`: a failed session whose Computer could not be started, as
+ *   `ERROR_CODE_START_FAILED` describes. The session fails as soon as that is
+ *   known, or by {@link ComputerSessionStatus.readyBy} while the one machine
+ *   that can take the Computer is tried again. A new session may succeed.
  * - `EXECUTION_NOT_ENABLED`: a failed session whose Computer's Namespace
  *   stopped having execution turned on in the Subnet while the session was
  *   pending.
@@ -542,6 +547,7 @@ export type ComputerSessionReason =
   | "WaitingForVersion"
   | "PROFILE_FITS_NO_HOST"
   | "WAKE_TIMEOUT"
+  | "START_FAILED"
   | "COMPUTER_UNREACHABLE"
   | "EXECUTION_NOT_ENABLED"
   | "OUT_OF_USAGE"
@@ -577,6 +583,7 @@ const REASON_CLASSES: ReadonlyMap<string, ConditionReasonClass> = new Map([
   ["WaitingForVersion", "progressing"],
   ["PROFILE_FITS_NO_HOST", "blocked"],
   ["WAKE_TIMEOUT", "transient"],
+  ["START_FAILED", "transient"],
   ["COMPUTER_UNREACHABLE", "transient"],
   ["EXECUTION_NOT_ENABLED", "blocked"],
   ["OUT_OF_USAGE", "blocked"],
@@ -659,7 +666,8 @@ export interface ComputerSessionStatus {
   /**
    * The instant by which the session must be ready: its creation plus the
    * Subnet's wake timeout. A session still pending then fails with
-   * `WAKE_TIMEOUT`. Always written.
+   * `WAKE_TIMEOUT`, or with `START_FAILED` when its Computer's starts failed
+   * until then. Always written.
    */
   readonly readyBy: string;
   /**
@@ -892,6 +900,18 @@ export const ERROR_CODE_PROFILE_FITS_NO_HOST = "PROFILE_FITS_NO_HOST";
  * retry that should run uses a new key.
  */
 export const ERROR_CODE_WAKE_TIMEOUT = "WAKE_TIMEOUT";
+
+/**
+ * Names a wake or a session whose Computer every machine that was tried
+ * failed to start. The platform has already tried again where another
+ * machine had room, so a client reports the failure instead of repeating the
+ * request by itself; a new request may succeed. The Computer's saved files
+ * are not affected. The wake's or the session's ID names the failed start in
+ * a report to IDYL. A pending session fails with it as its reason. Under the
+ * same idempotency key the create returns the failed session until the key's
+ * window closes, so a retry that should run uses a new key.
+ */
+export const ERROR_CODE_START_FAILED = "START_FAILED";
 
 /**
  * Returned with HTTP 429 when a limit on concurrent sessions is reached. A

@@ -6,11 +6,13 @@ import type {
   ComputerWake,
 } from "../api/computer-operations.js";
 import type { ReplaceComputerSecretDefaultsRequest } from "../api/computer-secrets.js";
+import { ERROR_CODE_START_FAILED } from "../api/computer-session.js";
 import type { ComputerSize } from "../api/billing.js";
 import type { Computer as ComputerRecord } from "../api/computer.js";
 import type { ListComputerSizesResponse } from "../api/computer-size.js";
 import { type Commit, isSaveSizeReason } from "../api/storage.js";
 import { formatCpu } from "../resource/cpu.js";
+import type { JsonObject } from "../resource/json.js";
 import { formatMemory } from "../resource/memory.js";
 import { evaluateComputerWait } from "../api/wait.js";
 import { ApiError, TransportError } from "../errors.js";
@@ -63,12 +65,14 @@ import {
   optionalNumber,
   settingsOf,
   spelled,
+  savingOf,
   versionOf,
   type Awake,
   type ExecutionSettings,
   type HistoryEntry,
   type OpenSession,
   type Version,
+  type VersionsPage,
 } from "./records.js";
 import { decryptionOf, type Decryption } from "./decryptions.js";
 import { files, type Files } from "./files.js";
@@ -729,8 +733,9 @@ export class Computer {
    * @throws {@link ApiError} IDYL refuses the wake, or the wake fails:
    * status 409 whose `code` and `detail` are the reason, the code that would
    * fail a command for the same cause, such as
-   * `ERROR_CODE_COMPUTER_UNREACHABLE`, `ERROR_CODE_INSUFFICIENT_CAPACITY`
-   * or `ERROR_CODE_WAKE_TIMEOUT`. A
+   * `ERROR_CODE_COMPUTER_UNREACHABLE`, `ERROR_CODE_INSUFFICIENT_CAPACITY`,
+   * `ERROR_CODE_WAKE_TIMEOUT` or `ERROR_CODE_START_FAILED`, which gives the
+   * wake's ID in `details.operationId`. A
    * rescue wake is refused with `ERROR_CODE_FULL_VM_REQUIRED` for a Computer
    * that is not a Full VM, and with `ERROR_CODE_COMPUTER_AWAKE` for one that
    * is awake
@@ -772,7 +777,15 @@ export class Computer {
         timeoutMessage: (ms) => `wake did not finish within ${String(ms)} ms`,
       })) ?? created;
     if (settled.state !== "awake") {
-      throw outcomeRefused("wake", settled.state, settled.reason, true);
+      throw outcomeRefused(
+        "wake",
+        settled.state,
+        settled.reason,
+        true,
+        settled.reason === ERROR_CODE_START_FAILED
+          ? { operationId: created.id }
+          : undefined,
+      );
     }
     return Object.freeze({ state: settled.state });
   }
@@ -972,14 +985,16 @@ export class Computer {
   }
 
   /**
-   * One page of the Computer's saved versions, newest first.
+   * One page of the Computer's saved versions, newest first, with `saving`
+   * while the running Computer's saves fail. A page read with a `limit` of
+   * one holds the newest version and says whether the saves fail.
    *
    * @throws {@link TypeError} `limit` is not a positive integer
    * @throws {@link ApiError} IDYL refuses the request, such as a `continue`
    * this listing did not issue
    * @throws {@link TransportError} the request does not complete
    */
-  async versionsPage(options: PageOptions = {}): Promise<Page<Version>> {
+  async versionsPage(options: PageOptions = {}): Promise<VersionsPage> {
     const { state, record } = internalsOf(this);
     const service = await serviceOf(state, options);
     const page = await service.listVersionsById(
@@ -987,7 +1002,10 @@ export class Computer {
       pageRequest(options),
       signalOf(options),
     );
-    return pageOf(page.items.map(versionOf), page.continue);
+    return Object.freeze({
+      ...pageOf(page.items.map(versionOf), page.continue),
+      ...savingOf(page),
+    });
   }
 
   /**
@@ -1080,9 +1098,9 @@ export class Computer {
    * reports `save: "pending"`. The next command sees them at once. A download,
    * a fork and the list of versions hold saved files alone, so before one of
    * them wait for the save: pass `waitForSave: true`, or call `save`, which
-   * waits and returns the version. A save that fails after the call has
-   * returned is not reported by it; `waitForSave` and `save` report it. `sleep`
-   * saves first, unless automatic saving is off.
+   * waits and returns the version. Both report a save that fails; without
+   * them the call has returned by then and reports none. `sleep` saves first,
+   * unless automatic saving is off.
    *
    * With `waitForSave: true` it returns once the changes are saved, and its
    * result names the version. It waits up to 30 seconds after the command's
@@ -1951,17 +1969,19 @@ function versionSelector(version: number | string): string {
  * An operation that ended without the outcome asked for, as the `ApiError`
  * a refusal of it would be: status 409, the platform's reason as `detail`.
  * An operation whose reasons are stable codes also carries its reason as
- * `code`.
+ * `code`. `details` is what the error says beside its reason.
  */
 function outcomeRefused(
   operation: string,
   state: string,
   reason: string | undefined,
   coded = false,
+  details?: JsonObject,
 ): ApiError {
   return new ApiError({
     status: 409,
     message: reason ?? `${operation} ended ${state}`,
     ...(coded && reason !== undefined ? { code: reason } : {}),
+    ...present("details", details),
   });
 }

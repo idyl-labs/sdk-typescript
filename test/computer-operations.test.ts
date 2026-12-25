@@ -7,6 +7,7 @@ import {
   ERROR_CODE_COMPUTER_AWAKE,
   ERROR_CODE_FULL_VM_REQUIRED,
   ERROR_CODE_INSUFFICIENT_CAPACITY,
+  ERROR_CODE_START_FAILED,
   ERROR_CODE_SAVE_FAILED,
   SAVE_REASON_PUBLICATION_HELD,
   SAVE_WAITING_FOR_PUBLICATION_TURN,
@@ -382,6 +383,37 @@ describe("Computer.wake", () => {
     expect((error as ApiError).code).toBe("INSUFFICIENT_CAPACITY");
     expect((error as ApiError).detail).toBe("INSUFFICIENT_CAPACITY");
     expect(isApiCode(error, ERROR_CODE_INSUFFICIENT_CAPACITY)).toBe(true);
+  });
+
+  // Contract: a wake whose Computer could not be started rejects with the
+  // wake's ID in its details, the number a person writes to IDYL with, and is
+  // not sent again. No other failed wake names an operation, which would say
+  // that it may still finish.
+  it("gives the number of a wake whose Computer could not be started", async () => {
+    const failed = (reason: string) => ({
+      ...golden("computer-wake.failed"),
+      reason,
+    });
+    const network = operations("wakes", golden("computer-wake.pending"), [
+      failed("START_FAILED"),
+    ]);
+    const computer = await network.client().computers.get("api-dev");
+    const error = await rejection(computer.wake());
+    expect(isApiCode(error, ERROR_CODE_START_FAILED)).toBe(true);
+    expect((error as ApiError).details).toEqual({
+      operationId: golden("computer-wake.pending")["id"],
+    });
+    expect(
+      network.computerCalls().filter((call) => call.startsWith("POST")),
+    ).toHaveLength(1);
+
+    const other = operations("wakes", golden("computer-wake.pending"), [
+      failed("COMPUTER_UNREACHABLE"),
+    ]);
+    const second = await other.client().computers.get("api-dev");
+    expect(((await rejection(second.wake())) as ApiError).details).toBe(
+      undefined,
+    );
   });
 
   // Contract: a timeout that is not a non-negative number is refused

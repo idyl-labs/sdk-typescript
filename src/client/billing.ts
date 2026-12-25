@@ -387,11 +387,11 @@ export interface AccountBillingStatus {
    * allowance and the extra usage are used and auto-refill cannot buy
    * more. An `out` Account's wakes and session starts are refused with
    * `ERROR_CODE_OUT_OF_USAGE` and its awake Computers are asked to sleep,
-   * their files kept. It is `ok` again after a purchase, an upgrade or the
-   * start of its next period; its Computers are not woken by that.
+   * their saved files kept. It is `ok` again after a purchase, an upgrade or
+   * the start of its next period; its Computers are not woken by that.
    * `unavailable` is an Account whose wakes, session starts and purchases
    * are refused with `ERROR_CODE_ACCOUNT_UNAVAILABLE`; its awake Computers
-   * are asked to sleep, their files kept.
+   * are asked to sleep, their saved files kept.
    */
   readonly standing: BillingStanding;
   /**
@@ -443,7 +443,7 @@ export interface AccountBillingStatus {
    */
   readonly storedData?: string;
   /**
-   * How long, in milliseconds, an Account keeps its files once it has no
+   * How long, in milliseconds, an Account keeps its saved files once it has no
    * plan and nothing left to spend, under the default rate card in force.
    * The files are deleted no earlier than that. An Account whose files
    * are already being kept this way keeps the terms it started with.
@@ -1365,8 +1365,8 @@ function count<K extends string>(
 }
 
 /**
- * The served terms on which the Account's files are kept, in milliseconds,
- * present only when the status states a retention.
+ * The served terms on which the Account's saved files are kept, in
+ * milliseconds, present only when the status states a retention.
  */
 function fileTerms(status: Record<string, unknown>): {
   readonly fileRetentionMs?: number;

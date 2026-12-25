@@ -61,24 +61,24 @@ const CONTENT_ROUTES = {
 
 /** Saved-state operations of a Computer's files. */
 export interface StorageMethods {
-  /** Reads saved versions newest first; pass `continue` back unchanged to resume the listing. */
+  /** Reads saved versions newest first, and whether the Computer's saves fail now; pass `continue` back unchanged to resume the listing. */
   listVersions(
     address: string,
     options?: storage.PageOptions,
     requestOptions?: RequestOptions,
-  ): Promise<ListResponse<storage.Version>>;
+  ): Promise<storage.ListComputerVersionsResponse>;
   /** Reads one saved version by number or name, without changing the current files. Addresses the resource by stable identity. */
   getVersionById(
     address: string,
     version: string,
     requestOptions?: RequestOptions,
   ): Promise<storage.Version>;
-  /** Reads saved versions newest first; pass `continue` back unchanged to resume the listing. Addresses the resource by stable identity. */
+  /** Reads saved versions newest first, and whether the Computer's saves fail now; pass `continue` back unchanged to resume the listing. Addresses the resource by stable identity. */
   listVersionsById(
     address: string,
     options?: storage.PageOptions,
     requestOptions?: RequestOptions,
-  ): Promise<ListResponse<storage.Version>>;
+  ): Promise<storage.ListComputerVersionsResponse>;
   /** Names a saved version by its non-negative number; empty removes the name. */
   updateVersion(
     address: string,
@@ -493,6 +493,23 @@ function storageRoutes(context: PlacementContext) {
       signalOption(options.signal),
     );
   }
+  /** One page of a Computer's saved versions, with whether its saves fail when the listing states it. */
+  async function listVersions(
+    path: ResourcePath,
+    query: string,
+    options: RequestOptions,
+  ): Promise<storage.ListComputerVersionsResponse> {
+    const value = await served(path, "versions", query, options);
+    const { saving } = asRecord(value);
+    return {
+      ...readList(value, "versions", storage.decodeVersion),
+      ...(saving === undefined || saving === null
+        ? {}
+        : {
+            saving: decodeValue(saving, storage.computerSavingShape, "lenient"),
+          }),
+    };
+  }
   async function list<T>(
     path: ResourcePath,
     collection: string,
@@ -508,7 +525,7 @@ function storageRoutes(context: PlacementContext) {
       decode,
     );
   }
-  /** One page of saved children, with whether the files are syncing and the wait for the store when the listing states them. */
+  /** One page of saved children, with whether the files are syncing, the wait for the store, and unsaved changes left behind, when the listing states them. */
   async function listFiles(
     path: ResourcePath,
     options: files.FileListOptions,
@@ -526,7 +543,7 @@ function storageRoutes(context: PlacementContext) {
       requestOptions,
     );
     const page = readCountedPage(value, "files", files.decodeFileEntry);
-    const { syncing, store } = asRecord(value);
+    const { syncing, store, saving } = asRecord(value);
     return {
       ...page,
       ...(typeof syncing === "boolean" ? { syncing } : {}),
@@ -534,6 +551,11 @@ function storageRoutes(context: PlacementContext) {
         ? {}
         : {
             store: decodeValue(store, fileStatus.fileStoreWaitShape, "lenient"),
+          }),
+      ...(saving === undefined || saving === null
+        ? {}
+        : {
+            saving: decodeValue(saving, storage.computerSavingShape, "lenient"),
           }),
     };
   }
@@ -844,6 +866,7 @@ function storageRoutes(context: PlacementContext) {
   return {
     exchange,
     list,
+    listVersions,
     listFiles,
     watchFiles,
     head,
@@ -869,7 +892,7 @@ function storageAt(
 ): HandleStorage {
   const {
     exchange,
-    list,
+    listVersions,
     listFiles,
     watchFiles,
     head,
@@ -892,13 +915,7 @@ function storageAt(
     async listVersionsById(address, options = {}, requestOptions = {}) {
       const path = computerPath(address);
       submission(options, storage.pageOptionsShape);
-      return await list(
-        path,
-        "versions",
-        storage.decodeVersion,
-        pageQuery(options),
-        requestOptions,
-      );
+      return await listVersions(path, pageQuery(options), requestOptions);
     },
     async updateVersionById(address, number, request, requestOptions = {}) {
       const path = computerPath(address);

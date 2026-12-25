@@ -117,7 +117,9 @@ export type {
   HistoryEntry,
   OpenSession,
   Version,
+  VersionsPage,
 } from "./client/records.js";
+export type { ComputerSaving } from "./api/storage.js";
 export type {
   DownloadOptions,
   DownloadProgress,
@@ -133,6 +135,7 @@ export type {
   FileEntry,
   FilePublication,
   Files,
+  FilesPage,
   FileStatus,
   FileStoreWait,
   FolderStatus,

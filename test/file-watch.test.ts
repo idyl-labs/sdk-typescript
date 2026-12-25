@@ -1,7 +1,12 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, TransportError, type Computer } from "../src/index.js";
+import {
+  ApiError,
+  TransportError,
+  type Computer,
+  type FolderStatus,
+} from "../src/index.js";
 import {
   FakeControlPlane,
   errorResponse,
@@ -296,6 +301,51 @@ describe("computer.files.list status", () => {
   });
 });
 
+describe("computer.files.listPage", () => {
+  // Contract: a page of a Computer that does not run and left changes unsaved
+  // says since when and why, and its entries carry no status. A reason this
+  // package does not name is carried, a member it does not know is dropped,
+  // and a page without `saving` carries none.
+  it.each([
+    { saving: undefined, read: undefined },
+    { saving: null, read: undefined },
+    {
+      saving: { failingSince: "2026-01-02T03:04:05Z", reason: "other" },
+      read: { failingSince: "2026-01-02T03:04:05Z", reason: "other" },
+    },
+    {
+      saving: {
+        failingSince: "2026-01-02T03:04:05Z",
+        reason: "a-later-reason",
+        later: true,
+      },
+      read: { failingSince: "2026-01-02T03:04:05Z", reason: "a-later-reason" },
+    },
+  ])("says what was left unsaved: $saving", async ({ saving, read }) => {
+    const network = new FakeNetwork(({ url: { pathname } }) =>
+      pathname === `${computersPath}/by-id/${ID}/files`
+        ? json({
+            items: [{ name: "a", type: "file", mode: 420, size: 1 }],
+            totalCount: 1,
+            continue: "following",
+            syncing: read !== undefined,
+            ...(saving === undefined ? {} : { saving }),
+          })
+        : json({ computer: computerRecord() }),
+    );
+    const computer = await network.client().computers.get("api-dev");
+    const page = await computer.files.listPage();
+    expect(page).toEqual({
+      items: [{ path: "a", type: "file", mode: 420, size: 1 }],
+      totalCount: 1,
+      continue: "following",
+      ...(read === undefined ? {} : { saving: read }),
+    });
+    expect("saving" in page).toBe(read !== undefined);
+    expect(Object.isFrozen(page) && Object.isFrozen(page.saving)).toBe(true);
+  });
+});
+
 describe("computer.files.watch", () => {
   // Contract: the first answer is delivered at once, an answer whose cursor
   // did not move is asked again without being delivered, a server error is
@@ -390,6 +440,34 @@ describe("computer.files.watch", () => {
     expect((ended as ApiError).status).toBe(403);
     expect(afters).toEqual([null, "c-1", "c-1", "c-1", "c-2"]);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // Contract: `saving` says that a Computer that does not run left changes
+  // unsaved, and an answer in which it alone moved is delivered: the cursor
+  // moves with the files' status and versions only. One in which neither moved
+  // is asked again.
+  it("delivers an answer in which only `saving` moved", async () => {
+    const saving = { failingSince: "2026-01-02T03:04:05Z", reason: "other" };
+    const { computer, afters } = await watched([
+      () => answer("c-1"),
+      () => answer("c-1", { syncing: true, saving }),
+      () => answer("c-1", { syncing: true, saving: { ...saving, later: 1 } }),
+      () => answer("c-1"),
+    ]);
+    const updates = computer.files.watch()[Symbol.asyncIterator]();
+    expect("saving" in (await updates.next()).value).toBe(false);
+    const left = (await updates.next()).value as FolderStatus;
+    expect(left).toEqual({
+      syncing: true,
+      changes: [],
+      published: [],
+      relist: false,
+      saving,
+    });
+    expect(Object.isFrozen(left.saving)).toBe(true);
+    expect("saving" in (await updates.next()).value).toBe(false);
+    expect(afters).toEqual([null, "c-1", "c-1", "c-1"]);
+    await updates.return?.();
   });
 
   // Contract: a watch of a folder names it as `path`, and the workspace

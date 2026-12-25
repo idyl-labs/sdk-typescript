@@ -257,13 +257,13 @@ export function validateAccountBillingSpec(spec: AccountBillingSpec): void {
  * - `out`: an Account that has used its month's allowance and its extra
  *   usage, and that auto-refill cannot refill. Its wakes and session starts
  *   are refused with `ERROR_CODE_OUT_OF_USAGE` and its awake Computers are
- *   asked to sleep, their files kept. It is `ok` again after a purchase, an
- *   upgrade or the start of its next period; its Computers are not woken by
- *   that.
+ *   asked to sleep, their saved files kept. It is `ok` again after a
+ *   purchase, an upgrade or the start of its next period; its Computers are
+ *   not woken by that.
  * - `unavailable`: an Account that is unavailable. Its wakes, session
  *   starts and purchases are refused with
  *   `ERROR_CODE_ACCOUNT_UNAVAILABLE`, and its awake Computers are asked to
- *   sleep, their files kept.
+ *   sleep, their saved files kept.
  *
  * The union is open: a token the platform reports that this SDK does not
  * know is carried as a string.
@@ -949,8 +949,8 @@ export function validateBillingPlanOffer(offer: BillingPlanOffer): void {
 }
 
 /**
- * Judges the terms on which an Account's files are kept: warnings only beside
- * a retention, each positive and shorter than it, longest first.
+ * Judges the terms on which an Account's saved files are kept: warnings only
+ * beside a retention, each positive and shorter than it, longest first.
  */
 function validateFileRetention(
   retention: Duration | undefined,
@@ -1169,7 +1169,7 @@ export interface AccountBillingStatus {
   /** The Account's effective limit on vCPU awake at once, when reported. */
   readonly awakeVCPU?: Integer;
   /**
-   * How long an Account keeps its files once it has no plan and nothing
+   * How long an Account keeps its saved files once it has no plan and nothing
    * left to spend, under the platform's default rate card in force now. The
    * files are deleted no earlier than that. An Account whose files are
    * already being kept this way keeps the terms it started with.
