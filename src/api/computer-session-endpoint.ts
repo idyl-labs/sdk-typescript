@@ -39,7 +39,12 @@ import {
  * The first session starts the desktop, and every session shows the same
  * one, which outlives them until the Computer sleeps. It wakes a sleeping
  * Computer and keeps it awake as an open terminal does, and it cannot be
- * reattached. The union is open;
+ * reattached. A `desktop-view` session looks at the desktop a Computer
+ * already runs, in the bytes of a `desktop` session. It never starts the
+ * desktop, saves nothing, never wakes the Computer and never keeps it awake:
+ * a Computer that is not awake refuses it with `COMPUTER_NOT_AWAKE`. It is
+ * for a client that only looks, though what the client writes still reaches
+ * the desktop. It cannot be reattached either. The union is open;
  * {@link validateComputerSessionMode} judges membership.
  */
 export type ComputerSessionMode =
@@ -52,6 +57,7 @@ export type ComputerSessionMode =
   | "ssh"
   | "system-console"
   | "desktop"
+  | "desktop-view"
   | (string & Record<never, never>);
 
 /** Judges that the mode is one this SDK names. Throws a `TypeError`. */
@@ -66,6 +72,7 @@ export function validateComputerSessionMode(mode: ComputerSessionMode): void {
     case "ssh":
     case "system-console":
     case "desktop":
+    case "desktop-view":
       return;
     case "":
       throw new TypeError("mode is required");

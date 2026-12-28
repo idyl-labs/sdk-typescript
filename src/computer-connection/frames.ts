@@ -24,9 +24,10 @@ export const MAX_DATA_BYTES = 32 << 10;
  * survives the loss of its stream and ends on purpose only with `end`,
  * which this package asks for on an exec and a shell; `raw-after-opened`,
  * raw bytes in both directions from the byte after `opened`, the one
- * feature of an `ssh`, a `system-console` and a `desktop` stream, which no
- * other mode takes; and `wait-until-ready`, a session whose process starts
- * only once the Computer's machine has finished starting its services.
+ * feature of an `ssh`, a `system-console`, a `desktop` and a `desktop-view`
+ * stream, which no other mode takes; and `wait-until-ready`, a session whose
+ * process starts only once the Computer's machine has finished starting its
+ * services.
  * The endpoint takes it on an exec, a shell or a notebook cell, and this
  * package asks for it on an exec and a shell. The endpoint holds such a
  * session for at most 20 s before it asks the machine to start it, and
@@ -47,6 +48,8 @@ export type SessionFeature =
  * graphical desktop of a Computer: its `opened` frame, which names the
  * session alone, is the last frame, and from the byte after it both
  * directions carry the Remote Framebuffer protocol raw, the desktop first.
+ * A `desktop-view` stream carries the same of a desktop that already runs,
+ * and starts none.
  */
 export type SessionMode =
   | "shell"
@@ -55,7 +58,8 @@ export type SessionMode =
   | "files"
   | "ssh"
   | "system-console"
-  | "desktop";
+  | "desktop"
+  | "desktop-view";
 
 /**
  * A terminal's size in character cells: `cols` and `rows` are whole
@@ -341,8 +345,8 @@ export type OpenedFrame = Extract<EndpointFrame, { readonly type: "opened" }>;
  * Judges an `opened` frame as the answer to an open of `mode`: an `ssh`
  * stream's carries its session and host key and nothing else, a
  * `system-console` stream's carries its session and replay length and
- * nothing else, a `desktop` stream's carries its session and nothing else,
- * every other mode's carries no host key, and none but a
+ * nothing else, a `desktop` or a `desktop-view` stream's carries its session
+ * and nothing else, every other mode's carries no host key, and none but a
  * `system-console` stream's carries a replay length other than zero.
  * Throws a `TypeError`.
  */
@@ -371,7 +375,7 @@ export function validateOpenedFor(
     }
     return;
   }
-  if (mode === "desktop") {
+  if (mode === "desktop" || mode === "desktop-view") {
     if (
       opened.shell !== undefined ||
       opened.cursor !== undefined ||
@@ -380,7 +384,7 @@ export function validateOpenedFor(
       opened.replayBytes !== undefined
     ) {
       throw new TypeError(
-        "a desktop stream's opened carries its session alone",
+        `a ${mode} stream's opened carries its session alone`,
       );
     }
     return;

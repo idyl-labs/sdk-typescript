@@ -85,6 +85,7 @@ const PUBLIC_SURFACE = [
   "Computer",
   "ComputerChange",
   "ComputerConnector",
+  "ComputerDesktopNotRunningError",
   "ComputerDesktopStream",
   "ComputerEndpointUnavailableError",
   "ComputerEventPart",

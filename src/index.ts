@@ -69,6 +69,7 @@ export {
 export type { CommandSave, ExecOptions, ExecResult } from "./client/exec.js";
 export type { TerminalOptions } from "./client/terminal.js";
 export {
+  ComputerDesktopNotRunningError,
   ComputerEndpointUnavailableError,
   ComputerNoDesktopError,
   ComputerSessionEndedError,

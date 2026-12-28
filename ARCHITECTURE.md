@@ -441,8 +441,11 @@ the connection that carries the Computer's terminals; its stream asks for
 `raw-after-opened` alone, its `opened` must carry its session and nothing
 else, and from the byte after `opened` both directions carry the Remote
 Framebuffer protocol as it is. The endpoint's `no_desktop` is a
-`ComputerNoDesktopError`. `open` refuses both modes before anything is
-sent. Every minute the connector renews each
+`ComputerNoDesktopError`. `viewDesktop` opens a `desktop-view` session the
+same way, for the desktop a Computer already runs: it starts none, and
+neither wakes the Computer nor keeps it awake. The endpoint's
+`desktop_not_running` is a `ComputerDesktopNotRunningError`. `open` refuses
+these three modes before anything is sent. Every minute the connector renews each
 session it holds, until the session's stream is closed: one POST with no
 body to that session's own renew route, the renewals of one Computer sent
 together on one placement resolution, off the path of any session's open.
@@ -464,8 +467,8 @@ on one placement resolution. A create's answer must carry a canonical
 session ID and Computer ID, and a read or a renewal that names another
 session is refused. A session create is judged before it is sent: the shell
 operation, the endpoint attachment and its arm, no shell for an `ssh`, a
-`system-console` or a `desktop` session, `quietBoot` only for a `system-console`
-session, and the idempotency key its stream names.
+`system-console`, a `desktop` or a `desktop-view` session, `quietBoot` only for
+a `system-console` session, and the idempotency key its stream names.
 
 ## Change events
 
@@ -521,7 +524,7 @@ class and code:
 | --------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `TypeError`                 | Invalid input, before any request, named by field.                                                     |
 | `ApiError`                  | The platform refused: `status`, `code`, `detail`, `requestId`.                                         |
-| `ComputerNotAwakeError`     | An `ApiError` carrying `COMPUTER_NOT_AWAKE`: a `files` session on a Computer that is not awake.        |
+| `ComputerNotAwakeError`     | An `ApiError`, `COMPUTER_NOT_AWAKE`: a `files` session or a view of a desktop on a Computer not awake. |
 | `TransportError`            | The request did not complete, or its answer could not be used; `code` is a closed vocabulary.          |
 | `SessionTrustError`         | The Network's signed session trust was refused; the connector's `ready` rejects with it.               |
 | `FrameError`                | A session frame could not be read; that session's stream ends and its `output` errors with it.         |

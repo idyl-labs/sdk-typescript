@@ -73,9 +73,10 @@ export const COMPUTER_SESSION_RENEW_INTERVAL_MS = 60_000;
  * endpoint. The create records the session's grant; the client opens the
  * session's stream on the endpoint, naming the create's `idempotencyKey` as
  * the stream's request ID, and the endpoint runs the session once its grant
- * is installed. A dormant Computer is woken to serve a session, except a
- * files stream, and the session counts toward the Computer's idle timeout
- * from its creation until it ends.
+ * is installed. A dormant Computer is woken to serve a session, and the
+ * session counts toward the Computer's idle timeout from its creation until
+ * it ends. A files stream and a view of a desktop do neither: each is
+ * refused with `COMPUTER_NOT_AWAKE` for a Computer that is not awake.
  *
  * Creating a session records it and answers at once with the
  * {@link ComputerSession}: `ready` when the Computer was awake or woke
@@ -299,9 +300,9 @@ export function validateCreateComputerSessionRequest(
 
 /**
  * Judges a create of attachment `endpoint`: the endpoint arm, no shell for
- * an ssh, a system-console or a desktop session, a quiet start only for a
- * system-console session, a notebook exactly for a cell or a records
- * stream, and the idempotency key the session's stream names.
+ * an ssh, a system-console, a desktop or a desktop-view session, a quiet
+ * start only for a system-console session, a notebook exactly for a cell or
+ * a records stream, and the idempotency key the session's stream names.
  */
 function validateEndpointAttachment(
   request: CreateComputerSessionRequest,
@@ -323,9 +324,12 @@ function validateEndpointAttachment(
       "a system-console session states no shell: it is the machine's own console",
     );
   }
-  if (endpoint.mode === "desktop" && request.shell !== undefined) {
+  if (
+    (endpoint.mode === "desktop" || endpoint.mode === "desktop-view") &&
+    request.shell !== undefined
+  ) {
     throw new TypeError(
-      "a desktop session states no shell: it is the Computer's graphical desktop",
+      `a ${endpoint.mode} session states no shell: it is the Computer's graphical desktop`,
     );
   }
   if (endpoint.quietBoot === true && endpoint.mode !== "system-console") {
@@ -914,8 +918,9 @@ export const ERROR_CODE_WAKE_TIMEOUT = "WAKE_TIMEOUT";
 export const ERROR_CODE_START_FAILED = "START_FAILED";
 
 /**
- * Returned with HTTP 429 when a limit on concurrent sessions is reached. A
- * session can be created once one ends.
+ * Returned with HTTP 429 when a limit on concurrent sessions is reached, or
+ * the one on the views of one Computer's desktop. A session can be created
+ * once one ends.
  */
 export const ERROR_CODE_SESSION_BUDGET_EXCEEDED = "SESSION_BUDGET_EXCEEDED";
 
@@ -953,10 +958,11 @@ export const ERROR_CODE_SESSION_FINAL = "SESSION_FINAL";
 
 /**
  * Returned with HTTP 409 when a System Console session (mode
- * `system-console`) or a rescue wake (`CreateComputerWakeRequest.rescue`)
- * is asked of a Computer whose isolation class is not Full VM: only a Full
- * VM Computer offers either. The Computer's other sessions and its ordinary
- * wakes are unaffected.
+ * `system-console`), a desktop or a view of one (modes `desktop` and
+ * `desktop-view`) or a rescue wake (`CreateComputerWakeRequest.rescue`) is
+ * asked of a Computer whose isolation class is not Full VM: only a Full VM
+ * Computer offers them. The Computer's other sessions and its ordinary wakes
+ * are unaffected.
  */
 export const ERROR_CODE_FULL_VM_REQUIRED = "FULL_VM_REQUIRED";
 

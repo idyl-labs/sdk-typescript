@@ -47,6 +47,7 @@ import {
   TransportError,
 } from "../src/errors.js";
 import {
+  ComputerDesktopNotRunningError,
   ComputerEndpointUnavailableError,
   ComputerNoDesktopError,
   ComputerSessionEndedError,
@@ -266,7 +267,7 @@ class FakeWorker implements WorkerPort {
   /** Raw bytes the endpoint sends right after its answer to an open. */
   afterOpened: Uint8Array | undefined;
   /**
-   * The streams whose open named `system-console` or `desktop`: every byte written on
+   * The streams whose open named `system-console`, `desktop` or `desktop-view`: every byte written on
    * them after the open is raw, recorded here by stream handle.
    */
   readonly raw = new Map<number, Uint8Array[]>();
@@ -727,7 +728,11 @@ class FakeWorker implements WorkerPort {
         this.sent.set(m.stream, log);
         if (sent.type === "open") {
           this.#last = { dock: m.dock, computer: m.computer, stream: m.stream };
-          if (sent.mode === "system-console" || sent.mode === "desktop") {
+          if (
+            sent.mode === "system-console" ||
+            sent.mode === "desktop" ||
+            sent.mode === "desktop-view"
+          ) {
             this.raw.set(m.stream, []);
           }
           const queued = this.answers.shift();
@@ -5773,6 +5778,97 @@ describe("desktop", () => {
       connector.open(COMPUTER, { mode: "desktop" as "shell" }),
     ).rejects.toThrow(
       new TypeError("a desktop session opens with openDesktop"),
+    );
+    expect(creates).toEqual([]);
+    connector.close();
+  });
+});
+
+describe("a view of a desktop", () => {
+  // Contract: viewDesktop creates a session of a mode of its own, which its
+  // stream names too, and otherwise carries what a desktop's does: the
+  // desktop's bytes arrive on output as they are.
+  it("opens as a desktop does, under its own mode", async () => {
+    const { connector, worker, creates } = await harness();
+    worker.answerOpen = { type: "opened", session: "s-1" };
+    const greeting = enc.encode("RFB 003.008\n");
+    worker.afterOpened = greeting;
+    const view = await connector.viewDesktop(COMPUTER);
+    expect(view.id).toBe("s-1");
+    expect(creates).toEqual([
+      {
+        operation: "shell",
+        attachment: "endpoint",
+        endpoint: { mode: "desktop-view" },
+        idempotencyKey: expect.any(String) as string,
+        client: "sdk",
+      },
+    ]);
+    const [stream] = [...worker.sent.keys()];
+    expect(worker.sent.get(stream ?? 0)).toEqual([
+      {
+        type: "open",
+        profile: "workload-session/json-v2",
+        requestID: creates[0]?.idempotencyKey,
+        mode: "desktop-view",
+        tty: false,
+        features: ["raw-after-opened"],
+      },
+    ]);
+    expect(await bytesOf(view.output, greeting.length)).toEqual(greeting);
+    view.close();
+    connector.close();
+  });
+
+  // Contract: a desktop that does not run rejects the view with a
+  // ComputerDesktopNotRunningError. An endpoint that does not have the mode
+  // rejects it with another Error that names the endpoint's code and never
+  // its message.
+  it("tells a desktop that does not run from another refusal", async () => {
+    for (const [code, message] of [
+      ["desktop_not_running", "the Computer's desktop does not run"],
+      ["unsupported", "the desktop did not open: unsupported"],
+    ] as const) {
+      const { connector, worker } = await harness();
+      worker.answerOpen = { type: "error", code, message: "from the endpoint" };
+      const error = await connector
+        .viewDesktop(COMPUTER)
+        .catch((reason: unknown) => reason);
+      expect(error).toBeInstanceOf(Error);
+      expect(error instanceof ComputerDesktopNotRunningError).toBe(
+        code === "desktop_not_running",
+      );
+      expect((error as Error).message).toBe(message);
+      connector.close();
+    }
+  });
+
+  // Contract: a view of a Computer that is not awake rejects with IDYL's
+  // refusal and never reaches the Computer.
+  it("never reaches a Computer that is not awake", async () => {
+    const refused = new ComputerNotAwakeError({
+      status: 409,
+      message: "",
+      code: "COMPUTER_NOT_AWAKE",
+    });
+    const { connector, worker } = await harness({
+      known: { epoch: 12, sequence: 3 },
+      refuseCreate: refused,
+    });
+    await connector.ready();
+    expect(await refusal(connector.viewDesktop(COMPUTER))).toBe(refused);
+    expect(worker.requests.some((r) => r.type === "open-computer")).toBe(false);
+    expect(worker.sent.size).toBe(0);
+    connector.close();
+  });
+
+  // Contract: open refuses the mode before anything is sent.
+  it("opens only with viewDesktop", async () => {
+    const { connector, creates } = await harness();
+    await expect(
+      connector.open(COMPUTER, { mode: "desktop-view" as "shell" }),
+    ).rejects.toThrow(
+      new TypeError("a desktop-view session opens with viewDesktop"),
     );
     expect(creates).toEqual([]);
     connector.close();
