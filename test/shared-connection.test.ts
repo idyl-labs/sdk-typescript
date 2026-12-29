@@ -1,7 +1,7 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
 import { EventEmitter, once } from "node:events";
-import { constants } from "node:http2";
+import { type connect as Connect, constants } from "node:http2";
 import {
   createServer as createNetServer,
   type AddressInfo,
@@ -494,6 +494,48 @@ describe("the request and response, as fetch has them", () => {
     expect(response.headers.get("x-request-id")).toBe("request-1");
     expect(response.headers.get("x-listed")).toBe("first, second");
     expect(await response.text()).toBe("{}");
+  });
+
+  // Contract: an answer is whole whatever Node.js reports first. Some
+  // versions report the first bytes of a body before the response they
+  // belong to, when both arrive together.
+  it("keeps the bytes that Node.js reports before their response", async () => {
+    const origin = await http2Origin();
+    const own = host();
+    const late = {
+      ...own,
+      getBuiltinModule: (id: string): unknown => {
+        const found = own.getBuiltinModule(id);
+        if (id !== "node:http2") return found;
+        const { connect } = found as { readonly connect: typeof Connect };
+        return {
+          connect: (...to: Parameters<typeof Connect>) => {
+            const session = connect(...to);
+            const request = session.request.bind(session);
+            session.request = (...asked) => {
+              const stream = request(...asked);
+              const emit = stream.emit.bind(stream) as (
+                event: string,
+                ...values: unknown[]
+              ) => boolean;
+              stream.emit = (event: string, ...values: unknown[]) => {
+                if (event !== "response") return emit(event, ...values);
+                setTimeout(() => emit(event, ...values), 20);
+                return true;
+              };
+              return stream;
+            };
+            return session;
+          },
+        };
+      },
+    };
+    const send = sharedConnectionFetch(runtime().fetch, {
+      host: late,
+      tls: { ca: certificates.ca },
+    });
+    const response = await send(`${origin.url}/whole`, { redirect: "manual" });
+    expect(await response.text()).toBe("/whole");
   });
 
   // Contract: a redirect is handed back as it is and never followed; the

@@ -852,6 +852,18 @@ class Exchange {
       if (empty) {
         finished = true;
         stream.resume();
+      } else {
+        // Listened for only now: Node.js can report the first bytes of a body
+        // before its response, and keeps them while nobody listens.
+        stream.on("data", (chunk) => {
+          if (finished) return;
+          // A copy, so no caller holds memory Node.js may use again.
+          reader?.enqueue(new Uint8Array(chunk));
+          if ((reader?.desiredSize ?? 0) <= 0) stream.pause();
+        });
+        stream.on("end", () => {
+          finish();
+        });
       }
       let response: Response;
       try {
@@ -865,15 +877,6 @@ class Exchange {
       this.#settle(() => {
         this.#resolve(response);
       });
-    });
-    stream.on("data", (chunk) => {
-      if (finished || reader === undefined) return;
-      // A copy, so no caller holds memory Node.js may use again.
-      reader.enqueue(new Uint8Array(chunk));
-      if ((reader.desiredSize ?? 0) <= 0) stream.pause();
-    });
-    stream.on("end", () => {
-      finish();
     });
     stream.on("close", () => {
       if (responded) {
