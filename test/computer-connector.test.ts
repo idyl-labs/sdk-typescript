@@ -1435,10 +1435,14 @@ describe("client dock succession", () => {
 
   it("retries one failed renewal before the final opening", async () => {
     timers();
+    // Drawn in turn: the first renewal at half-life, its retry after the
+    // shortest pause, and the new dock's own renewal at half-life, which is
+    // after the time this test lets pass.
     const random = vi
       .spyOn(Math, "random")
       .mockReturnValueOnce(0.5)
-      .mockReturnValue(0);
+      .mockReturnValueOnce(0)
+      .mockReturnValue(0.5);
     let attempts = 0;
     const { worker, connector } = await harness({
       certifying: () => {
