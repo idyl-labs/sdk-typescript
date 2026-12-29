@@ -658,47 +658,110 @@ describe("what keeps the runtime's fetch", () => {
     ).toBe(true);
   });
 
-  // Contract: any dispatcher the application installed for Node.js's
-  // fetch keeps every request on the runtime's fetch, whatever its class;
-  // none, or an instance of Node.js's default class, does not.
-  it("leaves every request to the runtime's fetch under an installed dispatcher", async () => {
-    const key = Symbol.for("undici.globalDispatcher.1");
-    class EnvHttpProxyAgent {
-      readonly role = "proxy";
-    }
-    class MockAgent {
-      readonly role = "mock";
-    }
-    class RetryingDispatcher {
-      readonly role = "retry";
-    }
-    // A class with the name of Node.js's default dispatcher class.
-    const Default = Object.defineProperty(
-      class {
-        readonly role = "default";
-      },
-      "name",
-      { value: "Agent" },
-    );
-    expect(installedDispatcher({})).toBe(false);
-    expect(installedDispatcher({ [key]: new Default() })).toBe(false);
-    expect(installedDispatcher({ [key]: new EnvHttpProxyAgent() })).toBe(true);
-    expect(installedDispatcher({ [key]: new MockAgent() })).toBe(true);
-    expect(installedDispatcher({ [key]: new RetryingDispatcher() })).toBe(true);
-    const origin = await http2Origin();
-    const fallback = runtime();
-    const send = shared(fallback.fetch);
-    const scope = globalThis as unknown as Record<symbol, unknown>;
-    const before = scope[key];
-    scope[key] = new RetryingDispatcher();
-    try {
-      await send(`${origin.url}/one`);
-    } finally {
-      scope[key] = before;
-    }
-    expect(fallback.calls).toEqual([`${origin.url}/one`]);
-    expect(origin.sessions).toHaveLength(0);
+  // Contract: Node.js's own dispatcher is none the application installed,
+  // however a Node.js version keeps it: under the first key, under both, or
+  // under the second with a wrapper of it under the first. Anything else
+  // under either key is the application's, a wrapper with nothing of
+  // Node.js's own behind it too.
+  it.each([
+    ["nothing used yet", undefined, undefined, false],
+    ["Node.js 22's own", "Agent", undefined, false],
+    ["Node.js 24's own", "Agent", "Agent", false],
+    ["Node.js 26's own", "Dispatcher1Wrapper", "Agent", false],
+    ["a proxy under the first key", "ProxyAgent", undefined, true],
+    ["a proxy beside Node.js's own", "ProxyAgent", "Agent", true],
+    ["a proxy under both", "ProxyAgent", "ProxyAgent", true],
+    ["a wrapped proxy", "Dispatcher1Wrapper", "ProxyAgent", true],
+    ["a wrapper alone", "Dispatcher1Wrapper", undefined, true],
+    ["a mock", "MockAgent", undefined, true],
+    ["a retry wrapper", "RetryAgent", "RetryAgent", true],
+    ["a class without a name", "", undefined, true],
+  ])("reads %s", (_what, first, second, installed) => {
+    const made = (name: string | undefined): object | undefined => {
+      if (name === undefined) return undefined;
+      const type = class {
+        readonly role = "dispatcher";
+      };
+      Object.defineProperty(type, "name", { value: name });
+      return new type();
+    };
+    expect(
+      installedDispatcher({
+        [Symbol.for("undici.globalDispatcher.1")]: made(first),
+        [Symbol.for("undici.globalDispatcher.2")]: made(second),
+      }),
+    ).toBe(installed);
   });
+
+  // Contract: a dispatcher composed with interceptors is the application's.
+  // It answers to the name of the class it was made from, and dispatches by
+  // a function of its own.
+  it("reads a composed dispatcher as the application's", () => {
+    class Own {
+      dispatch(): string {
+        return "Node.js's own";
+      }
+    }
+    class Wrapper extends Own {}
+    Object.defineProperty(Own, "name", { value: "Agent" });
+    Object.defineProperty(Wrapper, "name", { value: "Dispatcher1Wrapper" });
+    const composed = new Proxy(new Own(), {
+      get: (target, key, receiver): unknown =>
+        key === "dispatch"
+          ? () => "with a retry"
+          : Reflect.get(target, key, receiver),
+    });
+    const first = Symbol.for("undici.globalDispatcher.1");
+    const second = Symbol.for("undici.globalDispatcher.2");
+    expect(installedDispatcher({ [first]: new Own() })).toBe(false);
+    expect(installedDispatcher({ [first]: composed })).toBe(true);
+    const wrapper = new Wrapper();
+    expect(installedDispatcher({ [first]: wrapper, [second]: new Own() })).toBe(
+      false,
+    );
+    expect(installedDispatcher({ [first]: wrapper, [second]: composed })).toBe(
+      true,
+    );
+  });
+
+  // Contract: a value under a key that is no object is no dispatcher of
+  // Node.js's own.
+  it("reads a value that is no object as the application's", () => {
+    for (const held of [null, 1, "Agent"]) {
+      expect(
+        installedDispatcher({
+          [Symbol.for("undici.globalDispatcher.1")]: held,
+        }),
+      ).toBe(true);
+    }
+  });
+
+  // Contract: while a dispatcher of the application's is installed, every
+  // request goes to the runtime's fetch, whichever key holds it.
+  it.each([
+    Symbol.for("undici.globalDispatcher.1"),
+    Symbol.for("undici.globalDispatcher.2"),
+  ])(
+    "leaves every request to the runtime's fetch under an installed dispatcher",
+    async (key) => {
+      class RetryingDispatcher {
+        readonly role = "retry";
+      }
+      const origin = await http2Origin();
+      const fallback = runtime();
+      const send = shared(fallback.fetch);
+      const scope = globalThis as unknown as Record<symbol, unknown>;
+      const before = scope[key];
+      scope[key] = new RetryingDispatcher();
+      try {
+        await send(`${origin.url}/one`);
+      } finally {
+        scope[key] = before;
+      }
+      expect(fallback.calls).toEqual([`${origin.url}/one`]);
+      expect(origin.sessions).toHaveLength(0);
+    },
+  );
 
   // Contract: a request whose init holds a member this path does not act
   // on, with a value that changes what Node.js's fetch sends or returns,

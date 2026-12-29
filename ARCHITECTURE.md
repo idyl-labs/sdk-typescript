@@ -17,8 +17,8 @@ loads, `./computer-connection` and `./computer-connection.wasm`.
 
 The package keeps these properties:
 
-- **One build for every runtime.** Node.js 22 and 24, evergreen browsers and
-  Workers-class edge runtimes run the same ES module or CommonJS build. The
+- **One build for every runtime.** Node.js 22, 24 and 26, evergreen browsers
+  and Workers-class edge runtimes run the same ES module or CommonJS build. The
   package uses web-standard APIs only: `fetch`, `WebSocket`, `AbortSignal`,
   web streams, `TextEncoder` and `TextDecoder`, `URL` and WebCrypto. Nothing
   in `src/` imports a Node.js module or sees Node.js types.
@@ -678,9 +678,12 @@ that selects anything but `h2` is reached through Node.js's `fetch` for
 the life of the client, and so is an `http:` origin and every origin while
 Node.js is told to use a proxy from the environment, or while a dispatcher
 the application installed for Node.js's `fetch` is in place: a proxy, a
-mock, a retry wrapper or TLS settings of its own. A dispatcher of the same class as
-Node.js's default, built with options of the application's own, cannot
-be told apart from the default and does not count as installed. A request
+mock, a retry wrapper, or one composed with interceptors. Node.js 22 and 24
+use the dispatcher under one global key. Node.js 26 uses the one under a
+second key and leaves a wrapper under the first, so both keys are read. A
+dispatcher of the same class as Node.js's default, built with options of
+the application's own such as TLS settings, cannot be told apart from the
+default and does not count as installed. A request
 with a `fetch` option this path does not act on, such as a cache mode, is
 sent through Node.js's `fetch` too. Requests beyond the peer's limit on
 concurrent streams wait their turn in the order they were made. A
@@ -830,7 +833,7 @@ reference contract first.
 ## Gates
 
 `pnpm check` runs every gate, and a change lands only when it is green on
-Node.js 22 and on Node.js 24:
+Node.js 22, 24 and 26:
 
 | Gate                   | Proves                                                                                                                                                                         |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

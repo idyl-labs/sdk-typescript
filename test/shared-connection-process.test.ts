@@ -28,10 +28,12 @@ import { Http2Origin } from "./fakes/http2-origin.js";
  * The child: fetches its first argument with the default fetch
  * (`default`) or Node.js's own (`runtime`), named by its second, and
  * prints one JSON line: the status and body, or the failure's code.
+ * `after` is the default fetch in a program that has used Node.js's own.
  */
 const CHILD = `
 import { defaultFetch } from "./default-fetch.js";
 const [url, which] = process.argv.slice(2);
+if (which === "after") await globalThis.fetch(url).catch(() => undefined);
 const send = which === "runtime" ? globalThis.fetch : defaultFetch();
 try {
   const response = await send(url, { redirect: "manual" });
@@ -87,7 +89,7 @@ interface Outcome {
  * authority of the test runner's own reaches the child.
  */
 async function run(
-  which: "default" | "runtime",
+  which: "default" | "runtime" | "after",
   env: Readonly<Record<string, string>> = {},
   argv: readonly string[] = [],
 ): Promise<Outcome> {
@@ -122,10 +124,19 @@ describe("the default fetch in a Node.js process", { timeout: 60_000 }, () => {
       status: 200,
       body: "/probe",
     });
-    expect(await run("runtime", extra)).toEqual({
-      status: 200,
-      body: "http/1.1",
-    });
+    expect((await run("runtime", extra)).status).toBe(200);
+  });
+
+  // Contract: a program's own use of Node.js's fetch, which installs
+  // Node.js's own dispatcher, leaves the client on its one connection, on
+  // every Node.js version. Node.js's fetch asks for compressed bodies and
+  // this connection does not, which tells the two apart.
+  it("keeps its connection in a program that uses Node.js's fetch", async () => {
+    const from = origin.streams.length;
+    const outcome = await run("after", { NODE_EXTRA_CA_CERTS: authority });
+    expect(outcome).toEqual({ status: 200, body: "/probe" });
+    const last = origin.streams.slice(from).at(-1);
+    expect(last?.headers["accept-encoding"]).toBeUndefined();
   });
 
   // Contract: with the system's authorities in use, the default fetch

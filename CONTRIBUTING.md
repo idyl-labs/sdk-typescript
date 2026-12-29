@@ -34,7 +34,7 @@ pnpm check
 ```
 
 `pnpm check` runs every gate, and a pull request is ready when it is green on
-Node.js 22 and on Node.js 24. CI runs it on both for every pull request and
+Node.js 22, 24 and 26. CI runs it on each of them for every pull request and
 every change to `main`, with the Rust connection's format, lints, tests and
 dependency check, and the publication scan of the pull request's title and
 body, which become the merged commit's message.

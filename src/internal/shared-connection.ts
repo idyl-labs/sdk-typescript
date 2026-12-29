@@ -83,10 +83,12 @@ const NORMALIZED_METHODS = new Set([
 const FORBIDDEN_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
 
 /**
- * The global object's key under which Node.js's `fetch` finds the
- * dispatcher that performs its requests.
+ * The global object's keys under which Node.js's `fetch` finds the
+ * dispatcher that performs its requests: Node.js 22 and 24 read the first,
+ * Node.js 26 the second.
  */
 const GLOBAL_DISPATCHER = Symbol.for("undici.globalDispatcher.1");
+const GLOBAL_DISPATCHER_2 = Symbol.for("undici.globalDispatcher.2");
 
 /** The part of a Node.js `process` this module reads. */
 export interface NodeHost {
@@ -234,23 +236,48 @@ export function environmentProxy(host: NodeHost): boolean {
 
 /**
  * Whether the application installed a dispatcher for Node.js's `fetch`,
- * as a proxy, a mock, a retry wrapper or TLS settings of its own install
- * one. `scope` is the global object by default. Node.js installs its own,
- * an instance of the class named "Agent", on its `fetch`'s first call, and
- * the key is empty until then: either means no dispatcher was installed.
- * Any other value means one was. An instance of that same class built
- * with options of the application's own cannot be told apart from
- * Node.js's own, and is read as Node.js's own.
+ * as a proxy, a mock or a retry wrapper installs one. `scope` is the global
+ * object by default. Node.js installs its own, an instance of the class
+ * named "Agent", when a program first uses its `fetch`, and a key is empty
+ * until then. Node.js 26 installs its own under the second key and a wrapper
+ * of the class "Dispatcher1Wrapper" under the first, and so does undici 8 in
+ * a program that loads it on an earlier Node.js. Anything else under either
+ * key means one was installed. An instance of the class "Agent" built with
+ * options of the application's own, such as TLS settings, cannot be told
+ * apart from Node.js's own, and is read as Node.js's own.
  */
 export function installedDispatcher(scope: object = globalThis): boolean {
-  const dispatcher = (scope as Record<symbol, unknown>)[GLOBAL_DISPATCHER];
-  if (dispatcher === undefined) return false;
-  const type =
-    typeof dispatcher === "object" && dispatcher !== null
-      ? (dispatcher as { readonly constructor?: { readonly name?: unknown } })
-          .constructor
-      : undefined;
-  return type?.name !== "Agent";
+  const first = classAt(scope, GLOBAL_DISPATCHER);
+  const second = classAt(scope, GLOBAL_DISPATCHER_2);
+  if (second !== undefined && second !== "Agent") return true;
+  if (first === "Dispatcher1Wrapper") return second === undefined;
+  return first !== undefined && first !== "Agent";
+}
+
+/** What a dispatcher and its class show of themselves. */
+interface Dispatcher {
+  readonly dispatch?: unknown;
+  readonly constructor?: {
+    readonly name?: unknown;
+    readonly prototype?: { readonly dispatch?: unknown };
+  };
+}
+
+/**
+ * The name of the class of the dispatcher `scope` holds under `key`:
+ * `undefined` when the key is empty, and an empty string for what is not
+ * plainly an instance of a class: a value that names none, and a dispatcher
+ * composed with interceptors, which goes by its class's name and dispatches
+ * by a function of its own.
+ */
+function classAt(scope: object, key: symbol): string | undefined {
+  const held = (scope as Record<symbol, unknown>)[key];
+  if (held === undefined) return undefined;
+  if (typeof held !== "object" || held === null) return "";
+  const { constructor: type, dispatch } = held as Dispatcher;
+  return typeof type?.name === "string" && dispatch === type.prototype?.dispatch
+    ? type.name
+    : "";
 }
 
 /**
