@@ -196,7 +196,10 @@ they settle; no request is held open.
 service. Every change, `upload`, `createFolder`, `move` or `remove`, is one
 upload operation: opened on the current files, its files sent in bounded,
 resumable parts with sequence numbers in the order given (or its change
-page sent), published, and read until it settles. A folder is an archive
+page sent), published, and read until it settles. A step of a transfer that
+ends with a lost answer, HTTP 408 or 429, or a server error is tried up to
+three times: a part names its offset and its digest, so one sent twice
+counts once. A folder is an archive
 of one empty directory entry sent into its parent; before it is sent the
 parent is listed at the upload's base version, and a name already there
 cancels the upload, since an archive entry would replace a file of the
@@ -641,13 +644,22 @@ makes:
   the URL. A caller's own signal aborts with the signal's reason.
 - Anonymous requests, which carry no token and no proof, exist only for
   the network's public metadata and Computer sizes.
-- No automatic retries, with three exceptions. A 401 whose
+- No automatic retries, with three exceptions. A request whose answer was
+  lost, because the connection failed before the answer was whole, is sent
+  once more when sending it twice has the effect of sending it once: a GET,
+  the create of a session, which names the session by its key, and a wake,
+  since two wakes start a Computer once. A rescue wake without a key is sent
+  once, as IDYL refuses a second one, and so is the create of a session
+  nobody waits for any longer. The second try is made at once, with a fresh
+  proof, in what is left of the request's timeout, and when its answer is
+  lost too, the request fails as one sent once does. A 401 whose
   `WWW-Authenticate` names `invalid_dpop_proof`, as a proof stating a
   skewed time is refused, is sent once more with a fresh proof at the
-  clock the refusal's `Date` set, when its body can be sent again. The
-  reads of `files.download`, which change nothing, resume by the retry rule
-  under Files. And in Node.js, a request the HTTP/2 peer did not process
-  is sent once more, as described below.
+  clock the refusal's `Date` set, when its body can be sent again. And in
+  Node.js, a request the HTTP/2 peer did not process is sent once more, as
+  described below. The layers above have rules of their own: the reads of
+  `files.download` and `files.watch` are tried again as described under
+  Files, and so is each step of an upload.
 - The package identifies itself through `User-Agent` on every runtime where
   the caller owns that header. In a browser document the browser owns it,
   so the transport sends no default `User-Agent` there, decided once from
@@ -694,10 +706,15 @@ An idle connection never keeps the process alive, and one idle for more
 than 4 seconds is replaced by the next request, since a NAT or load
 balancer may have dropped it without a word. A connect that no request
 waits for any longer is closed. A connection that ends is made again by
-the next request. A request is sent again only when HTTP/2 says the peer
-did not process the request: the stream was refused, or its identifier is
-above the last one the peer's GOAWAY names. Every other failure is the
-failure of a `fetch` that rejected. The module obtains `node:http2` and
+the next request. The connection sends a request again by itself only when
+HTTP/2 says the peer did not process the request: the stream was refused, or
+its identifier is above the last one the peer's GOAWAY names. Every other
+failure is the failure of a `fetch` that rejected. One in which an answer was
+lost leaves the connection without new requests: those under way go on, and
+the next one, which may be the transport's second try, makes a connection of
+its own, within the limit on concurrent streams the peer stated last. So the
+peer processes a request at most twice, and one it refuses each time is sent
+as at most four streams. The module obtains `node:http2` and
 `node:tls` from the running process with `process.getBuiltinModule`, so
 no import names them. It is a chunk of its own beside each build, loaded
 by a client's first request in Node.js. The client's module carries only

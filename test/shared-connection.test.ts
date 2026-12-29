@@ -1,7 +1,11 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
 import { EventEmitter, once } from "node:events";
-import { type connect as Connect, constants } from "node:http2";
+import {
+  type connect as Connect,
+  constants,
+  type ServerHttp2Stream,
+} from "node:http2";
 import {
   createServer as createNetServer,
   type AddressInfo,
@@ -27,6 +31,7 @@ import {
 } from "./fakes/certificate.js";
 import { testCredential } from "./fakes/keys.js";
 import {
+  answerPath,
   Http1Origin,
   Http2Origin,
   type ReceivedStream,
@@ -424,6 +429,166 @@ describe("one connection an origin", () => {
       others.map(async (response) => (await response).status),
     );
     expect(statuses).toEqual([200, 200]);
+    expect(origin.sessions).toHaveLength(1);
+  });
+
+  // Contract: a request its caller gave up says nothing of its connection,
+  // which carries the next one.
+  it("keeps a connection whose request was given up", async () => {
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.path !== "/given-up") answerPath(received);
+      },
+    });
+    const send = shared();
+    const controller = new AbortController();
+    const givenUp = send(`${origin.url}/given-up`, {
+      signal: controller.signal,
+    }).catch(() => undefined);
+    await arrived(origin, 1);
+    controller.abort(new Error("caller stopped"));
+    await givenUp;
+    expect((await send(`${origin.url}/next`)).status).toBe(200);
+    expect(origin.sessions).toHaveLength(1);
+  });
+
+  // Contract: a connection that lost an answer takes no request any more.
+  // What is under way on it goes on, and the next request makes a connection
+  // of its own, a request sent again after its answer was lost among them.
+  it.each<[string, (stream: ServerHttp2Stream) => void]>([
+    [
+      "before its response",
+      (stream) => {
+        stream.close(constants.NGHTTP2_INTERNAL_ERROR);
+      },
+    ],
+    [
+      "in the middle of its body",
+      (stream) => {
+        // The stream ends before the length its response states.
+        stream.respond({ ":status": 200, "content-length": "9" });
+        stream.end("part");
+      },
+    ],
+  ])("leaves a connection that lost an answer %s", async (_when, lose) => {
+    const held: ReceivedStream[] = [];
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.path === "/lost") lose(received.stream);
+        else if (received.path === "/under-way") held.push(received);
+        else answerPath(received);
+      },
+    });
+    const send = shared();
+    const underWay = send(`${origin.url}/under-way`);
+    await arrived(origin, 1);
+    await expect(
+      send(`${origin.url}/lost`).then((response) => response.text()),
+    ).rejects.toThrow(TypeError);
+    expect(await (await send(`${origin.url}/next`)).text()).toBe("/next");
+    expect(origin.streams.map(({ path, session }) => [path, session])).toEqual([
+      ["/under-way", 0],
+      ["/lost", 0],
+      ["/next", 1],
+    ]);
+    const [first] = held;
+    if (first === undefined) throw new Error("the request never arrived");
+    answerPath(first);
+    expect(await (await underWay).text()).toBe("/under-way");
+    await until(() => origin.sessions[0]?.destroyed === true, "end of it");
+  });
+
+  // Contract: a body cut off by the end of its connection is a lost answer,
+  // whether its length was stated or not, and is never read as a whole one.
+  it.each([
+    ["its length stated", { "content-length": "9" }],
+    ["no length stated", {}],
+  ])("reports a body its connection cut off, %s", async (_what, stated) => {
+    const origin = await http2Origin({
+      handler: ({ stream }) => {
+        stream.respond({ ":status": 200, ...stated });
+        stream.write("part", () => {
+          origin.sockets[0]?.end();
+        });
+      },
+    });
+    const response = await shared()(`${origin.url}/cut`);
+    await expect(response.text()).rejects.toThrow(TypeError);
+  });
+
+  // Contract: requests that waited go to the next connection within the
+  // limit the peer stated on the last one, so none is refused for being one
+  // too many.
+  it("keeps to the peer's limit as its next connection begins", async () => {
+    const origin = await http2Origin({
+      maxConcurrentStreams: 2,
+      handler: (received) => {
+        setTimeout(() => {
+          if (received.path !== "/0") answerPath(received);
+          else received.stream.close(constants.NGHTTP2_INTERNAL_ERROR);
+        }, 20);
+      },
+    });
+    const send = shared();
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 8 }, async (_, n) => {
+        const response = await send(`${origin.url}/${String(n)}`);
+        return await response.text();
+      }),
+    );
+    expect(outcomes.map(({ status }) => status)).toEqual([
+      "rejected",
+      ...Array.from({ length: 7 }, () => "fulfilled"),
+    ]);
+    expect(origin.sessions).toHaveLength(2);
+    expect(origin.maxOpen).toBeLessThanOrEqual(4);
+  });
+
+  // Contract: a request the peer refuses each time was never processed, so
+  // no answer was lost: it is sent twice, and its connection stays in use.
+  it("keeps a connection whose peer refused a request", async () => {
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.path !== "/refused") answerPath(received);
+        else received.stream.close(constants.NGHTTP2_REFUSED_STREAM);
+      },
+    });
+    const send = shared();
+    await expect(send(`${origin.url}/refused`)).rejects.toThrow(TypeError);
+    expect((await send(`${origin.url}/next`)).status).toBe(200);
+    expect(origin.streams.map(({ path, session }) => [path, session])).toEqual([
+      ["/refused", 0],
+      ["/refused", 0],
+      ["/next", 0],
+    ]);
+  });
+
+  // Contract: a body the caller could not finish says nothing of the
+  // connection, which carries the next request.
+  it("keeps a connection whose caller's body failed", async () => {
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.path !== "/upload") answerPath(received);
+      },
+    });
+    const send = shared();
+    const reason = new Error("the caller's file could not be read");
+    let read = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull: (controller) => {
+        read += 1;
+        if (read === 1) controller.enqueue(new Uint8Array([1, 2, 3]));
+        else controller.error(reason);
+      },
+    });
+    await expect(
+      send(`${origin.url}/upload`, {
+        method: "POST",
+        body,
+        duplex: "half",
+      } as RequestInit),
+    ).rejects.toMatchObject({ cause: reason });
+    expect((await send(`${origin.url}/next`)).status).toBe(200);
     expect(origin.sessions).toHaveLength(1);
   });
 
@@ -856,6 +1021,32 @@ describe("what keeps the runtime's fetch", () => {
       .json("GET", origin.url, "/v1/secret", { bypassCache: true })
       .catch(() => undefined);
     expect(fallback.calls).toEqual([`${origin.url}/v1/secret`]);
+  });
+
+  // Contract: a request the transport sends again after its answer was lost
+  // travels on another connection than the one that lost it.
+  it("carries a request sent again on a new connection", async () => {
+    let asked = 0;
+    const origin = await http2Origin({
+      handler: ({ stream }) => {
+        asked += 1;
+        if (asked === 1) {
+          stream.close(constants.NGHTTP2_INTERNAL_ERROR);
+          return;
+        }
+        stream.respond({ ":status": 200, "content-type": "application/json" });
+        stream.end("{}");
+      },
+    });
+    const transport = new Transport({
+      credential: testCredential,
+      fetch: sharedConnectionFetch(runtime().fetch, {
+        host: host(),
+        tls: { ca: certificates.ca },
+      }),
+    });
+    await transport.json("GET", origin.url, "/v1/read");
+    expect(origin.streams.map(({ session }) => session)).toEqual([0, 1]);
   });
 
   // Contract: an http: origin and a body a stream cannot carry as fetch

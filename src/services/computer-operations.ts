@@ -107,6 +107,7 @@ function operationsAt(
     requestOptions: RequestOptions,
     member?: string,
     body?: unknown,
+    repeatable?: boolean,
   ): Promise<T> {
     const resolved = await resolvePlacement(
       context,
@@ -119,6 +120,7 @@ function operationsAt(
       {
         ...signalOption(requestOptions.signal),
         ...(body === undefined ? {} : { body }),
+        ...(repeatable === undefined ? {} : { repeatable }),
       },
     );
     return decodeValue(value, shape, "lenient");
@@ -138,6 +140,10 @@ function operationsAt(
         options,
         undefined,
         body,
+        // Two wakes start a Computer once, and the second answers for that
+        // start. A second rescue wake is refused, as the Computer is awake,
+        // unless its key names the first.
+        request.rescue !== true || (request.idempotencyKey ?? "") !== "",
       );
     },
     async getWakeById(address, operation, options = {}) {

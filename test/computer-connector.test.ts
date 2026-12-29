@@ -798,6 +798,8 @@ interface Harness {
   readonly connector: ComputerConnector;
   readonly worker: FakeWorker;
   readonly creates: CreateComputerSessionRequest[];
+  /** Whether each create's session is still wanted, in the creates' order. */
+  readonly wanted: (() => boolean)[];
   /** The session reads the connector made, in order. */
   readonly reads: {
     readonly computer: string;
@@ -862,6 +864,7 @@ async function harness(
     connector: undefined as unknown as ComputerConnector,
     worker,
     creates: [],
+    wanted: [],
     reads: [],
     release: undefined,
   };
@@ -889,8 +892,9 @@ async function harness(
         response: trust.response,
       });
     },
-    createSession: (_computer, request) => {
+    createSession: (_computer, request, wanted) => {
       h.creates.push(request);
+      h.wanted.push(wanted);
       if (options.refuseCreate !== undefined) {
         return Promise.reject(options.refuseCreate);
       }
@@ -5971,6 +5975,28 @@ describe("an open that waits until the machine is ready", () => {
     });
     session.close();
     h.connector.close();
+  });
+
+  // Contract: a create is sent once more only while somebody waits for its
+  // session: not once the caller of the open has left, nor once the
+  // connector is closed.
+  it("no longer wants the session of an open that was given up", async () => {
+    const h = await harness({ holdCreate: true });
+    const controller = new AbortController();
+    const left = h.connector.open(COMPUTER, EXEC, {
+      signal: controller.signal,
+    });
+    left.catch(() => undefined);
+    const waiting = h.connector.open(OTHER, EXEC);
+    waiting.catch(() => undefined);
+    await vi.waitFor(() => {
+      expect(h.wanted).toHaveLength(2);
+    });
+    expect(h.wanted.map((wanted) => wanted())).toEqual([true, true]);
+    controller.abort(new Error("caller stopped"));
+    expect(h.wanted.map((wanted) => wanted())).toEqual([false, true]);
+    h.connector.close();
+    expect(h.wanted.map((wanted) => wanted())).toEqual([false, false]);
   });
 
   // Contract: the caller's signal bounds the whole wait. Aborted between

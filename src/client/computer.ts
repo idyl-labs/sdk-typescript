@@ -728,6 +728,11 @@ export class Computer {
    * with `rescue` starts the Computer in rescue mode instead, and is refused
    * for a Computer that is awake.
    *
+   * A wake whose answer is lost on its way is sent once more, except a rescue
+   * wake without an `idempotencyKey`. With a key the two requests are one
+   * wake. Without one, a sleep asked for between them is followed by a second
+   * start.
+   *
    * @throws {@link TypeError} `timeoutMs` is not a non-negative number,
    * before any request is sent
    * @throws {@link ApiError} IDYL refuses the wake, or the wake fails:

@@ -135,19 +135,29 @@ export interface RequestOptions {
    * `undefined` leaves caching to the runtime.
    */
   readonly bypassCache?: boolean;
+  /**
+   * Whether sending the request twice has the effect of sending it once, so
+   * that it is sent once more when its answer is lost. A function is called
+   * at that moment, so that a request nobody wants any longer is not sent
+   * again. `undefined` reads `true` for a GET, which changes nothing, and
+   * `false` for any other.
+   */
+  readonly repeatable?: boolean | (() => boolean);
 }
 
 /**
- * The errors raised because the injected `fetch` itself rejected: the
- * exchange failed before any response, as a refused connection, a reset, a
- * failed name lookup, or a TLS failure does. They are recorded by identity
- * so the error a caller receives stays a plain `Error`.
+ * The errors raised because an answer was lost: the injected `fetch` itself
+ * rejected before any response, as for a refused connection, a reset, a
+ * failed name lookup, or a TLS failure, or the response's body broke off.
+ * They are recorded by identity so the error a caller receives stays a plain
+ * `Error`.
  */
 const fetchFailures = new WeakSet<Error>();
 
 /**
- * Whether `error` is a request whose `fetch` rejected before any response:
- * a failure of the connection rather than an answer from the platform.
+ * Whether `error` is a request whose answer was lost: its `fetch` rejected
+ * before any response, or the response's body broke off. Either is a failure
+ * of the connection rather than an answer from the platform.
  */
 export function isFetchFailure(error: unknown): boolean {
   return error instanceof Error && fetchFailures.has(error);
@@ -585,42 +595,60 @@ export class Transport {
           : {}),
       };
       const failure = `${method} request failed`;
-      let response = await this.#attempt(
-        target,
-        init,
-        presented,
-        failure,
-        digest,
-      );
-      // A proof refused, as one stating a skewed time is, is retried once
-      // with a fresh proof at the clock the refusal's `Date` set.
-      if (
-        presented !== undefined &&
-        presented.bearer !== true &&
-        proofRefused(response)
+      // A lost answer says nothing about the request, so one that may be
+      // sent twice is sent once more: at once, with a fresh proof, in what
+      // is left of its time. A second loss is reported as the first is.
+      for (
+        let again = options.repeatable ?? method === "GET";
+        ;
+        again = false
       ) {
-        await discardBody(response);
-        response = await this.#attempt(
-          target,
-          init,
-          presented,
-          failure,
-          digest,
-        );
+        try {
+          let response = await this.#attempt(
+            target,
+            init,
+            presented,
+            failure,
+            digest,
+          );
+          // A proof refused, as one stating a skewed time is, is retried
+          // once with a fresh proof at the clock the refusal's `Date` set.
+          if (
+            presented !== undefined &&
+            presented.bearer !== true &&
+            proofRefused(response)
+          ) {
+            await discardBody(response);
+            response = await this.#attempt(
+              target,
+              init,
+              presented,
+              failure,
+              digest,
+            );
+          }
+          if (!response.ok) {
+            throw await decodeApiError(response, options.safeErrorCode);
+          }
+          if (options.response === "none" || response.status === 204) {
+            await bodyRead(method, managed.signal, () =>
+              drainBody(response, MAX_SUCCESS_BODY_BYTES),
+            );
+            return undefined;
+          }
+          const bytes = await bodyRead(method, managed.signal, () =>
+            readBodyLimited(response, MAX_SUCCESS_BODY_BYTES),
+          );
+          return decodeOne(bytes);
+        } catch (error) {
+          if (
+            !(typeof again === "function" ? again() : again) ||
+            !isFetchFailure(error)
+          ) {
+            throw error;
+          }
+        }
       }
-      if (!response.ok) {
-        throw await decodeApiError(response, options.safeErrorCode);
-      }
-      if (options.response === "none" || response.status === 204) {
-        await bodyRead(method, managed.signal, () =>
-          drainBody(response, MAX_SUCCESS_BODY_BYTES),
-        );
-        return undefined;
-      }
-      const bytes = await bodyRead(method, managed.signal, () =>
-        readBodyLimited(response, MAX_SUCCESS_BODY_BYTES),
-      );
-      return decodeOne(bytes);
     } catch (error) {
       // The request timeout aborts the managed signal while the caller's own
       // signal stays live; only that abort is the transport's timeout.

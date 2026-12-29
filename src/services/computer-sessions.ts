@@ -72,13 +72,15 @@ export function sessionsById(id: string): SessionCollection {
  * Creates a session in the collection on a fresh resolution and returns it
  * as the platform answered. The request is judged before anything is sent,
  * and a response that does not carry a canonical session ID and its
- * Computer's ID is refused.
+ * Computer's ID is refused. A create whose answer is lost is sent once more,
+ * unless `wanted` says that nobody waits for the session any longer.
  */
 export async function createSession(
   context: PlacementContext,
   collection: SessionCollection,
   request: CreateComputerSessionRequest,
   signal: AbortSignal | undefined,
+  wanted?: () => boolean,
 ): Promise<ComputerSession> {
   prefixed("create computer session request is invalid", () => {
     validateCreateComputerSessionRequest(request);
@@ -91,6 +93,8 @@ export async function createSession(
     collection(resolved.scope),
     {
       body: encodeCreateComputerSessionRequest(request),
+      // Its key names the session, so a second create answers the first's.
+      repeatable: wanted ?? true,
       ...signalOption(signal),
     },
   );

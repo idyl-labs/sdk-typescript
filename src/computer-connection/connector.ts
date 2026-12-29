@@ -133,10 +133,15 @@ export interface ConnectorApi {
    * as the client's placement names it.
    */
   sessionTrust(signal?: AbortSignal): Promise<PlacedSessionTrust>;
-  /** Creates a session of a Computer. */
+  /**
+   * Creates a session of a Computer. When the answer is lost, `wanted` says
+   * whether anybody still waits for the session: only then is the create sent
+   * once more.
+   */
   createSession(
     computer: string,
     request: CreateComputerSessionRequest,
+    wanted: () => boolean,
   ): Promise<ServedSession>;
   /**
    * Reads one session of a Computer as it now is. A response naming
@@ -1179,7 +1184,7 @@ class Connector implements ComputerConnector {
     const opening =
       open.waitUntilReady === true
         ? this.#openWhenReady(computer, open, signal)
-        : this.#open(computer, open);
+        : this.#open(computer, open, signal);
     try {
       return await abortable(opening, signal);
     } catch (error) {
@@ -1216,7 +1221,7 @@ class Connector implements ComputerConnector {
     for (;;) {
       const begun = Date.now();
       started ??= begun;
-      const session = await this.#open(computer, open);
+      const session = await this.#open(computer, open, signal);
       let answer: SessionOutput | undefined;
       try {
         const answered = abortable(session.answer(), closing);
@@ -1283,7 +1288,15 @@ class Connector implements ComputerConnector {
     );
   }
 
-  async #open(computer: string, open: StreamOpen): Promise<SessionStream> {
+  /**
+   * Opens `open` on `computer`. `signal` says when its caller has left; what
+   * is under way goes on, for `#openWithin` to close.
+   */
+  async #open(
+    computer: string,
+    open: StreamOpen,
+    signal?: AbortSignal,
+  ): Promise<SessionStream> {
     // The stream and the create are judged before anything is sent, so a
     // refused open neither wakes the Computer nor reaches it.
     validateSessionOpen(open);
@@ -1311,7 +1324,11 @@ class Connector implements ComputerConnector {
         open.mode === "desktop"
           ? undefined
           : (this.#known.get(computer) ?? this.#recall(computer));
-      const created = this.#o.api.createSession(computer, request);
+      const created = this.#o.api.createSession(
+        computer,
+        request,
+        () => !closing.aborted && signal?.aborted !== true,
+      );
       try {
         // Every stream waits for admission. A remembered placement lets the
         // stream open while the create is pending, but a refused create
@@ -2731,7 +2748,11 @@ class Connector implements ComputerConnector {
         session: id,
       });
       const { ready } = await abortable(this.#admission(), halt);
-      const created = this.#o.api.createSession(computer, request);
+      const created = this.#o.api.createSession(
+        computer,
+        request,
+        () => !halt.aborted,
+      );
       const answered = (async (): Promise<GrantAnswer> => {
         try {
           const [, first] = await Promise.all([ready, created]);
@@ -2817,7 +2838,11 @@ class Connector implements ComputerConnector {
       session: id,
     });
     const { ready } = await this.#admission();
-    const created = this.#o.api.createSession(computer, request);
+    const created = this.#o.api.createSession(
+      computer,
+      request,
+      () => !closing.aborted,
+    );
     const [, first] = await abortable(Promise.all([ready, created]), closing);
     const endpoint = sessionEndpoint(
       unbound(first) ? await this.#bound(computer, first) : first,

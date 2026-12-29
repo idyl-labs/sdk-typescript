@@ -128,6 +128,7 @@ interface Session {
     options: { readonly endStream: boolean },
   ): Stream;
   setLocalWindowSize(size: number): void;
+  close(): void;
   destroy(): void;
   on(event: "goaway", listener: (code: number, last: number) => void): unknown;
   on(event: "close" | "remoteSettings", listener: () => void): unknown;
@@ -443,6 +444,8 @@ class Origin {
   #connecting: TlsSocket | undefined;
   readonly #queue: Exchange[] = [];
   #sequence = 0;
+  /** The most streams at once that the peer last stated it takes. */
+  #limit: number | undefined;
 
   constructor(url: URL, connector: Connector) {
     this.#url = url;
@@ -576,7 +579,9 @@ class Origin {
           socket,
           this.#url.origin,
           this.#connector.now,
-          () => {
+          this.#limit,
+          (limit) => {
+            this.#limit = limit;
             this.#pump();
           },
           (ended) => {
@@ -627,13 +632,18 @@ class Connection {
   readonly #now: () => number;
   /** When the last stream closed, or the connection was made. */
   #idle: number;
+  /** Reports, once, that the connection takes no new stream. */
+  readonly #end: () => void;
+  /** The peer's limit on an earlier connection, until this one states its own. */
+  #assumed: number | undefined;
 
   constructor(
     http2: Http2Module,
     socket: TlsSocket,
     authority: string,
     now: () => number,
-    changed: () => void,
+    assumed: number | undefined,
+    changed: (limit: number | undefined) => void,
     ended: (connection: Connection) => void,
   ) {
     const session = http2.connect(authority, {
@@ -643,11 +653,13 @@ class Connection {
     this.#session = session;
     this.#now = now;
     this.#idle = now();
+    this.#assumed = assumed;
     const end = (): void => {
       if (this.#ended) return;
       this.#ended = true;
       ended(this);
     };
+    this.#end = end;
     // A connection's failure reaches every stream open on the connection,
     // and each stream reports the failure; the connection itself only ends.
     session.on("error", () => undefined);
@@ -656,7 +668,10 @@ class Connection {
       end();
     });
     session.on("close", end);
-    session.on("remoteSettings", changed);
+    session.on("remoteSettings", () => {
+      this.#assumed = undefined;
+      changed(session.remoteSettings.maxConcurrentStreams);
+    });
     session.once("connect", () => {
       try {
         session.setLocalWindowSize(CONNECTION_WINDOW_BYTES);
@@ -673,12 +688,14 @@ class Connection {
 
   /**
    * Whether one more stream stays within the peer's limit on concurrent
-   * streams. Until the peer states one there is none (RFC 9113, section
-   * 6.5.2), and a peer that refuses a stream over its limit has the
-   * request sent again.
+   * streams. Until the peer states one, the one it stated on an earlier
+   * connection holds, and without one there is none (RFC 9113, section
+   * 6.5.2). A peer that refuses a stream over its limit has the request sent
+   * again.
    */
   hasRoom(): boolean {
-    const limit = this.#session.remoteSettings.maxConcurrentStreams;
+    const limit =
+      this.#assumed ?? this.#session.remoteSettings.maxConcurrentStreams;
     return limit === undefined || this.#open < limit;
   }
 
@@ -711,6 +728,16 @@ class Connection {
   retire(): void {
     this.#ended = true;
     this.#session.destroy();
+  }
+
+  /**
+   * Takes no request any more, once an answer was lost on the connection, so
+   * that the next one makes a connection of its own. The requests under way
+   * go on, and the connection closes after the last of them.
+   */
+  leave(): void {
+    this.#end();
+    this.#session.close();
   }
 
   /**
@@ -829,6 +856,8 @@ class Exchange {
     let failure: unknown;
     let responded = false;
     let finished = false;
+    /** The caller's own body failed, so the stream was given up here. */
+    let unsent = false;
     let reader: ReadableStreamDefaultController<Uint8Array> | undefined;
     // The body's reader ends with `reason`, at most once.
     const finish = (reason?: unknown): void => {
@@ -889,7 +918,10 @@ class Exchange {
           if ((reader?.desiredSize ?? 0) <= 0) stream.pause();
         });
         stream.on("end", () => {
-          finish();
+          // Node.js ends a body that its connection cut off as it ends a
+          // whole one, and marks the stream as cancelled. Such a body is not
+          // whole, so it is not finished here.
+          if (stream.rstCode !== CANCEL) finish();
         });
       }
       let response: Response;
@@ -908,25 +940,33 @@ class Exchange {
     stream.on("close", () => {
       if (responded) {
         this.#done();
+        if (!finished && !unsent) connection.leave();
         finish(
           new TypeError("terminated", { cause: failure ?? closedWith(stream) }),
         );
         closed(false);
         return;
       }
+      const unprocessed = connection.unprocessed(stream);
       const resend =
         !this.#settled &&
         this.#attempts < 2 &&
         !(body instanceof ReadableStream) &&
-        connection.unprocessed(stream);
+        unprocessed;
       if (resend) this.#abort = this.#withdraw;
-      else this.fail(failure ?? closedWith(stream));
+      else {
+        // A request the peer did not process lost no answer, and one its
+        // caller gave up, or could not finish, says nothing of the connection.
+        if (!this.#settled && !unprocessed && !unsent) connection.leave();
+        this.fail(failure ?? closedWith(stream));
+      }
       closed(resend);
     });
     if (body instanceof Uint8Array) stream.end(body);
     else if (body !== undefined) {
       sendBody(stream, body).catch((error: unknown) => {
         failure = error;
+        unsent = true;
         stream.close(CANCEL);
       });
     }
