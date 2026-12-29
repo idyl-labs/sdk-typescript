@@ -702,10 +702,11 @@ concurrent streams wait their turn in the order they were made. A
 response is asked for uncompressed, as no `Accept-Encoding` is sent,
 where Node.js's `fetch` asks for compressed bodies and decodes them.
 
-An idle connection never keeps the process alive, and one idle for more
-than 4 seconds is replaced by the next request, since a NAT or load
-balancer may have dropped it without a word. A connect that no request
-waits for any longer is closed. A connection that ends is made again by
+An idle connection never keeps the process alive, and closes after 4
+seconds, so a client that is no longer used holds none. One found idle for
+longer, as after the host slept, is replaced by the next request, since a
+NAT or load balancer may have dropped it without a word. A connect that no
+request waits for any longer is closed. A connection that ends is made again by
 the next request. The connection sends a request again by itself only when
 HTTP/2 says the peer did not process the request: the stream was refused, or
 its identifier is above the last one the peer's GOAWAY names. Every other

@@ -2,16 +2,18 @@
 
 import { EventEmitter, once } from "node:events";
 import {
+  type ClientHttp2Session,
   type connect as Connect,
   constants,
   type ServerHttp2Stream,
 } from "node:http2";
 import {
+  connect as connectNet,
   createServer as createNetServer,
   type AddressInfo,
   type Socket,
 } from "node:net";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { TransportError } from "../src/errors.js";
 import { isNodeJs } from "../src/internal/browser.js";
 import { defaultFetch } from "../src/internal/default-fetch.js";
@@ -54,6 +56,26 @@ function host(env: Readonly<Record<string, string>> = {}): NodeHost {
     getBuiltinModule: (id: string): unknown => process.getBuiltinModule(id),
     env,
     execArgv: [],
+  };
+}
+
+/** The same process, which hands `seen` each HTTP/2 connection as it is made. */
+function watched(seen: (connection: ClientHttp2Session) => void): NodeHost {
+  const own = host();
+  return {
+    ...own,
+    getBuiltinModule: (id: string): unknown => {
+      const found = own.getBuiltinModule(id);
+      if (id !== "node:http2") return found;
+      const { connect } = found as { readonly connect: typeof Connect };
+      return {
+        connect: (...to: Parameters<typeof Connect>) => {
+          const connection = connect(...to);
+          seen(connection);
+          return connection;
+        },
+      };
+    },
   };
 }
 
@@ -343,6 +365,130 @@ describe("one connection an origin", () => {
     });
     await Promise.all([held, ...burst].map(async (r) => (await r).text()));
     expect(origin.sessions).toHaveLength(2);
+  });
+
+  // Contract: a connection closes once it has had no stream for 4 s, so a
+  // client that is no longer used holds none. A stream that is silent for
+  // longer keeps it, and the 4 s start again when that stream ends. Node.js
+  // measures the time; the test shortens it and waits for Node.js's report.
+  it("closes a connection idle for 4 s, and none in use", async () => {
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.path !== "/silent") answerPath(received);
+      },
+    });
+    const made: ClientHttp2Session[] = [];
+    const plain = sharedConnectionFetch(runtime().fetch, {
+      host: watched((connection) => made.push(connection)),
+      tls: { ca: certificates.ca },
+    });
+    const send = async (path: string, init?: RequestInit): Promise<string> => {
+      const asked = { redirect: "manual" as const, ...init };
+      return await (await plain(`${origin.url}${path}`, asked)).text();
+    };
+    await send("/first");
+    const [connection] = made;
+    if (connection === undefined) throw new Error("no connection was made");
+    const givenUp = new AbortController();
+    const silent = send("/silent", { signal: givenUp.signal });
+    connection.setTimeout(1);
+    await once(connection, "timeout");
+    await send("/beside");
+    expect(origin.sessions).toHaveLength(1);
+
+    const time = vi.spyOn(connection, "setTimeout");
+    givenUp.abort();
+    await expect(silent).rejects.toThrow();
+    await until(() => time.mock.calls.length > 0, "time set again");
+    expect(time.mock.calls).toEqual([[4_000]]);
+    connection.setTimeout(1);
+    await until(
+      () => origin.sessions[0]?.destroyed === true,
+      "closed connection",
+    );
+    await send("/next");
+    expect(origin.streams.map(({ path, session }) => [path, session])).toEqual([
+      ["/first", 0],
+      ["/silent", 0],
+      ["/beside", 0],
+      ["/next", 1],
+    ]);
+  });
+
+  // Contract: an idle connection's socket closes at once, without waiting for
+  // the far end to close its half, which one that is gone never does.
+  it("holds no socket for a far end that never closes", async () => {
+    const origin = await http2Origin();
+    const { port } = new URL(origin.url);
+    const sockets: Socket[] = [];
+    const relay = createNetServer({ allowHalfOpen: true }, (near) => {
+      const far = connectNet(Number(port), "127.0.0.1");
+      near.pipe(far, { end: false });
+      far.pipe(near, { end: false });
+      for (const socket of [near, far]) {
+        socket.on("error", () => undefined);
+        sockets.push(socket);
+      }
+    });
+    relay.listen(0, "127.0.0.1");
+    await once(relay, "listening");
+    closing.push({
+      close: async () => {
+        for (const socket of sockets) socket.destroy();
+        relay.close();
+        await once(relay, "close");
+      },
+    });
+    const made: ClientHttp2Session[] = [];
+    let closed = false;
+    const send = sharedConnectionFetch(runtime().fetch, {
+      host: watched((connection) => {
+        made.push(connection);
+        connection.socket.on("close", () => {
+          closed = true;
+        });
+      }),
+      tls: { ca: certificates.ca },
+    });
+    const through = (relay.address() as AddressInfo).port;
+    const url = `https://127.0.0.1:${String(through)}/only`;
+    const response = await send(url, { redirect: "manual" });
+    expect(await response.text()).toBe("/only");
+    await settled();
+    expect(closed).toBe(false);
+    made[0]?.setTimeout(1);
+    await until(() => closed, "closed socket");
+  });
+
+  // Contract: a request that waits while its connection's peer takes no more
+  // streams is sent on a new connection once that one closes as idle.
+  it("serves what waits on a connection that closes idle", async () => {
+    const origin = await http2Origin();
+    const made: ClientHttp2Session[] = [];
+    const plain = sharedConnectionFetch(runtime().fetch, {
+      host: watched((connection) => made.push(connection)),
+      tls: { ca: certificates.ca },
+    });
+    const send = async (path: string): Promise<string> =>
+      await (
+        await plain(`${origin.url}${path}`, { redirect: "manual" })
+      ).text();
+    await send("/first");
+    await settled();
+    const [connection] = made;
+    if (connection === undefined) throw new Error("no connection was made");
+    origin.sessions[0]?.settings({ maxConcurrentStreams: 0 });
+    await until(
+      () => connection.remoteSettings.maxConcurrentStreams === 0,
+      "limit of no streams",
+    );
+    const waiting = send("/waiting");
+    connection.setTimeout(1);
+    expect(await waiting).toBe("/waiting");
+    expect(origin.streams.map(({ path, session }) => [path, session])).toEqual([
+      ["/first", 0],
+      ["/waiting", 1],
+    ]);
   });
 
   // Contract: when every request waiting for a connection being made is
@@ -666,37 +812,24 @@ describe("the request and response, as fetch has them", () => {
   // belong to, when both arrive together.
   it("keeps the bytes that Node.js reports before their response", async () => {
     const origin = await http2Origin();
-    const own = host();
-    const late = {
-      ...own,
-      getBuiltinModule: (id: string): unknown => {
-        const found = own.getBuiltinModule(id);
-        if (id !== "node:http2") return found;
-        const { connect } = found as { readonly connect: typeof Connect };
-        return {
-          connect: (...to: Parameters<typeof Connect>) => {
-            const session = connect(...to);
-            const request = session.request.bind(session);
-            session.request = (...asked) => {
-              const stream = request(...asked);
-              const emit = stream.emit.bind(stream) as (
-                event: string,
-                ...values: unknown[]
-              ) => boolean;
-              stream.emit = (event: string, ...values: unknown[]) => {
-                if (event !== "response") return emit(event, ...values);
-                setTimeout(() => emit(event, ...values), 20);
-                return true;
-              };
-              return stream;
-            };
-            return session;
-          },
+    const late = (connection: ClientHttp2Session): void => {
+      const request = connection.request.bind(connection);
+      connection.request = (...asked) => {
+        const stream = request(...asked);
+        const emit = stream.emit.bind(stream) as (
+          event: string,
+          ...values: unknown[]
+        ) => boolean;
+        stream.emit = (event: string, ...values: unknown[]) => {
+          if (event !== "response") return emit(event, ...values);
+          setTimeout(() => emit(event, ...values), 20);
+          return true;
         };
-      },
+        return stream;
+      };
     };
     const send = sharedConnectionFetch(runtime().fetch, {
-      host: late,
+      host: watched(late),
       tls: { ca: certificates.ca },
     });
     const response = await send(`${origin.url}/whole`, { redirect: "manual" });

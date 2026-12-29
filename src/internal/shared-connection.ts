@@ -38,12 +38,13 @@ const CANCEL = 8;
 const STREAM_WINDOW_BYTES = 4 * 1024 * 1024;
 const CONNECTION_WINDOW_BYTES = 32 * 1024 * 1024;
 /**
- * How long a connection with no open stream may stay idle and still carry
- * the next request, in milliseconds. A NAT or load balancer on the path
- * may drop an idle connection without a word, and a request sent on one
- * waits out its whole timeout. Node.js's `fetch` closes a connection idle
- * for about this long, so a request made after a longer pause makes a new
- * connection, as it would through Node.js's `fetch`.
+ * How long a connection stays open with no stream on it, in milliseconds:
+ * about as long as a connection of Node.js's `fetch` does. It closes then,
+ * so a client that is no longer used holds none. A NAT or load balancer on
+ * the path may drop an idle connection without a word, and a request sent
+ * on one waits out its whole timeout. So a connection found idle for longer,
+ * as after the host slept, does not carry the next request, which makes a
+ * new one.
  */
 const IDLE_BOUND_MS = 4_000;
 /**
@@ -128,10 +129,14 @@ interface Session {
     options: { readonly endStream: boolean },
   ): Stream;
   setLocalWindowSize(size: number): void;
+  setTimeout(ms: number): unknown;
   close(): void;
   destroy(): void;
   on(event: "goaway", listener: (code: number, last: number) => void): unknown;
-  on(event: "close" | "remoteSettings", listener: () => void): unknown;
+  on(
+    event: "close" | "remoteSettings" | "timeout",
+    listener: () => void,
+  ): unknown;
   on(event: "error", listener: (error: Error) => void): unknown;
   once(event: "connect", listener: () => void): unknown;
   ref(): void;
@@ -668,6 +673,9 @@ class Connection {
       end();
     });
     session.on("close", end);
+    session.on("timeout", () => {
+      if (this.#open === 0) this.retire();
+    });
     session.on("remoteSettings", () => {
       this.#assumed = undefined;
       changed(session.remoteSettings.maxConcurrentStreams);
@@ -713,6 +721,11 @@ class Connection {
   release(): void {
     if (--this.#open > 0) return;
     this.#idle = this.#now();
+    // Set again each time the last stream ends. Node.js counts from the last
+    // request, response or settings on the connection and reports the timeout
+    // once, so after a stream that was silent for longer an earlier setting
+    // is used up.
+    this.#session.setTimeout(IDLE_BOUND_MS);
     this.#session.unref();
   }
 
@@ -724,9 +737,12 @@ class Connection {
     return this.#open === 0 && now - this.#idle > IDLE_BOUND_MS;
   }
 
-  /** Ends the connection at once; it carries no request again. */
+  /**
+   * Ends the connection at once, without waiting for the peer to close its
+   * half: a peer that is gone never does. It carries no request again.
+   */
   retire(): void {
-    this.#ended = true;
+    this.#end();
     this.#session.destroy();
   }
 
