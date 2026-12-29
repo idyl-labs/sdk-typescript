@@ -1,6 +1,6 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { networkPlacement } from "../src/internal/placement.js";
 import type { TestClient } from "./fakes/client.js";
 import {
@@ -169,16 +169,25 @@ describe("computer placement", () => {
 
   // Contract: a failed read is never kept: the next operation reads again.
   it("does not keep a failed read", async () => {
+    let discoveries = 0;
     const { client, reads } = networkPlane({
       metadata: (read) =>
         read === 1
           ? errorResponse(503, "unavailable", "try again")
           : json({ computerSubnet: subnetSlug }),
-      identities: (read) => (read === 2 ? [] : [identity()]),
+      identities: (read) => {
+        discoveries = read;
+        return read === 2 ? [] : [identity()];
+      },
     });
     const computers = client().account.computers;
     await expect(computers.get("payments")).rejects.toMatchObject({
       detail: "try again",
+    });
+    // The first operation's discovery goes on after its metadata has failed,
+    // and arrives before the second operation starts its own.
+    await vi.waitFor(() => {
+      expect(discoveries).toBe(1);
     });
     const unavailable = await failure(computers.get("payments"));
     expect((unavailable as Error).message).toBe(
