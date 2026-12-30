@@ -38,12 +38,13 @@ const CANCEL = 8;
 const STREAM_WINDOW_BYTES = 4 * 1024 * 1024;
 const CONNECTION_WINDOW_BYTES = 32 * 1024 * 1024;
 /**
- * How long a connection with no open stream may stay idle and still carry
- * the next request, in milliseconds. A NAT or load balancer on the path
- * may drop an idle connection without a word, and a request sent on one
- * waits out its whole timeout. Node.js's `fetch` closes a connection idle
- * for about this long, so a request made after a longer pause makes a new
- * connection, as it would through Node.js's `fetch`.
+ * How long a connection stays open with no stream on it, in milliseconds:
+ * about as long as a connection of Node.js's `fetch` does. It closes then,
+ * so a client that is no longer used holds none. A NAT or load balancer on
+ * the path may drop an idle connection without a word, and a request sent
+ * on one waits out its whole timeout. So a connection found idle for longer,
+ * as after the host slept, does not carry the next request, which makes a
+ * new one.
  */
 const IDLE_BOUND_MS = 4_000;
 /**
@@ -83,10 +84,12 @@ const NORMALIZED_METHODS = new Set([
 const FORBIDDEN_METHODS = new Set(["CONNECT", "TRACE", "TRACK"]);
 
 /**
- * The global object's key under which Node.js's `fetch` finds the
- * dispatcher that performs its requests.
+ * The global object's keys under which Node.js's `fetch` finds the
+ * dispatcher that performs its requests: Node.js 22 and 24 read the first,
+ * Node.js 26 the second.
  */
 const GLOBAL_DISPATCHER = Symbol.for("undici.globalDispatcher.1");
+const GLOBAL_DISPATCHER_2 = Symbol.for("undici.globalDispatcher.2");
 
 /** The part of a Node.js `process` this module reads. */
 export interface NodeHost {
@@ -126,9 +129,14 @@ interface Session {
     options: { readonly endStream: boolean },
   ): Stream;
   setLocalWindowSize(size: number): void;
+  setTimeout(ms: number): unknown;
+  close(): void;
   destroy(): void;
   on(event: "goaway", listener: (code: number, last: number) => void): unknown;
-  on(event: "close" | "remoteSettings", listener: () => void): unknown;
+  on(
+    event: "close" | "remoteSettings" | "timeout",
+    listener: () => void,
+  ): unknown;
   on(event: "error", listener: (error: Error) => void): unknown;
   once(event: "connect", listener: () => void): unknown;
   ref(): void;
@@ -234,23 +242,48 @@ export function environmentProxy(host: NodeHost): boolean {
 
 /**
  * Whether the application installed a dispatcher for Node.js's `fetch`,
- * as a proxy, a mock, a retry wrapper or TLS settings of its own install
- * one. `scope` is the global object by default. Node.js installs its own,
- * an instance of the class named "Agent", on its `fetch`'s first call, and
- * the key is empty until then: either means no dispatcher was installed.
- * Any other value means one was. An instance of that same class built
- * with options of the application's own cannot be told apart from
- * Node.js's own, and is read as Node.js's own.
+ * as a proxy, a mock or a retry wrapper installs one. `scope` is the global
+ * object by default. Node.js installs its own, an instance of the class
+ * named "Agent", when a program first uses its `fetch`, and a key is empty
+ * until then. Node.js 26 installs its own under the second key and a wrapper
+ * of the class "Dispatcher1Wrapper" under the first, and so does undici 8 in
+ * a program that loads it on an earlier Node.js. Anything else under either
+ * key means one was installed. An instance of the class "Agent" built with
+ * options of the application's own, such as TLS settings, cannot be told
+ * apart from Node.js's own, and is read as Node.js's own.
  */
 export function installedDispatcher(scope: object = globalThis): boolean {
-  const dispatcher = (scope as Record<symbol, unknown>)[GLOBAL_DISPATCHER];
-  if (dispatcher === undefined) return false;
-  const type =
-    typeof dispatcher === "object" && dispatcher !== null
-      ? (dispatcher as { readonly constructor?: { readonly name?: unknown } })
-          .constructor
-      : undefined;
-  return type?.name !== "Agent";
+  const first = classAt(scope, GLOBAL_DISPATCHER);
+  const second = classAt(scope, GLOBAL_DISPATCHER_2);
+  if (second !== undefined && second !== "Agent") return true;
+  if (first === "Dispatcher1Wrapper") return second === undefined;
+  return first !== undefined && first !== "Agent";
+}
+
+/** What a dispatcher and its class show of themselves. */
+interface Dispatcher {
+  readonly dispatch?: unknown;
+  readonly constructor?: {
+    readonly name?: unknown;
+    readonly prototype?: { readonly dispatch?: unknown };
+  };
+}
+
+/**
+ * The name of the class of the dispatcher `scope` holds under `key`:
+ * `undefined` when the key is empty, and an empty string for what is not
+ * plainly an instance of a class: a value that names none, and a dispatcher
+ * composed with interceptors, which goes by its class's name and dispatches
+ * by a function of its own.
+ */
+function classAt(scope: object, key: symbol): string | undefined {
+  const held = (scope as Record<symbol, unknown>)[key];
+  if (held === undefined) return undefined;
+  if (typeof held !== "object" || held === null) return "";
+  const { constructor: type, dispatch } = held as Dispatcher;
+  return typeof type?.name === "string" && dispatch === type.prototype?.dispatch
+    ? type.name
+    : "";
 }
 
 /**
@@ -416,6 +449,8 @@ class Origin {
   #connecting: TlsSocket | undefined;
   readonly #queue: Exchange[] = [];
   #sequence = 0;
+  /** The most streams at once that the peer last stated it takes. */
+  #limit: number | undefined;
 
   constructor(url: URL, connector: Connector) {
     this.#url = url;
@@ -549,7 +584,9 @@ class Origin {
           socket,
           this.#url.origin,
           this.#connector.now,
-          () => {
+          this.#limit,
+          (limit) => {
+            this.#limit = limit;
             this.#pump();
           },
           (ended) => {
@@ -600,13 +637,18 @@ class Connection {
   readonly #now: () => number;
   /** When the last stream closed, or the connection was made. */
   #idle: number;
+  /** Reports, once, that the connection takes no new stream. */
+  readonly #end: () => void;
+  /** The peer's limit on an earlier connection, until this one states its own. */
+  #assumed: number | undefined;
 
   constructor(
     http2: Http2Module,
     socket: TlsSocket,
     authority: string,
     now: () => number,
-    changed: () => void,
+    assumed: number | undefined,
+    changed: (limit: number | undefined) => void,
     ended: (connection: Connection) => void,
   ) {
     const session = http2.connect(authority, {
@@ -616,11 +658,13 @@ class Connection {
     this.#session = session;
     this.#now = now;
     this.#idle = now();
+    this.#assumed = assumed;
     const end = (): void => {
       if (this.#ended) return;
       this.#ended = true;
       ended(this);
     };
+    this.#end = end;
     // A connection's failure reaches every stream open on the connection,
     // and each stream reports the failure; the connection itself only ends.
     session.on("error", () => undefined);
@@ -629,7 +673,13 @@ class Connection {
       end();
     });
     session.on("close", end);
-    session.on("remoteSettings", changed);
+    session.on("timeout", () => {
+      if (this.#open === 0) this.retire();
+    });
+    session.on("remoteSettings", () => {
+      this.#assumed = undefined;
+      changed(session.remoteSettings.maxConcurrentStreams);
+    });
     session.once("connect", () => {
       try {
         session.setLocalWindowSize(CONNECTION_WINDOW_BYTES);
@@ -646,12 +696,14 @@ class Connection {
 
   /**
    * Whether one more stream stays within the peer's limit on concurrent
-   * streams. Until the peer states one there is none (RFC 9113, section
-   * 6.5.2), and a peer that refuses a stream over its limit has the
-   * request sent again.
+   * streams. Until the peer states one, the one it stated on an earlier
+   * connection holds, and without one there is none (RFC 9113, section
+   * 6.5.2). A peer that refuses a stream over its limit has the request sent
+   * again.
    */
   hasRoom(): boolean {
-    const limit = this.#session.remoteSettings.maxConcurrentStreams;
+    const limit =
+      this.#assumed ?? this.#session.remoteSettings.maxConcurrentStreams;
     return limit === undefined || this.#open < limit;
   }
 
@@ -669,6 +721,11 @@ class Connection {
   release(): void {
     if (--this.#open > 0) return;
     this.#idle = this.#now();
+    // Set again each time the last stream ends. Node.js counts from the last
+    // request, response or settings on the connection and reports the timeout
+    // once, so after a stream that was silent for longer an earlier setting
+    // is used up.
+    this.#session.setTimeout(IDLE_BOUND_MS);
     this.#session.unref();
   }
 
@@ -680,10 +737,23 @@ class Connection {
     return this.#open === 0 && now - this.#idle > IDLE_BOUND_MS;
   }
 
-  /** Ends the connection at once; it carries no request again. */
+  /**
+   * Ends the connection at once, without waiting for the peer to close its
+   * half: a peer that is gone never does. It carries no request again.
+   */
   retire(): void {
-    this.#ended = true;
+    this.#end();
     this.#session.destroy();
+  }
+
+  /**
+   * Takes no request any more, once an answer was lost on the connection, so
+   * that the next one makes a connection of its own. The requests under way
+   * go on, and the connection closes after the last of them.
+   */
+  leave(): void {
+    this.#end();
+    this.#session.close();
   }
 
   /**
@@ -802,6 +872,8 @@ class Exchange {
     let failure: unknown;
     let responded = false;
     let finished = false;
+    /** The caller's own body failed, so the stream was given up here. */
+    let unsent = false;
     let reader: ReadableStreamDefaultController<Uint8Array> | undefined;
     // The body's reader ends with `reason`, at most once.
     const finish = (reason?: unknown): void => {
@@ -852,6 +924,21 @@ class Exchange {
       if (empty) {
         finished = true;
         stream.resume();
+      } else {
+        // Listened for only now: Node.js can report the first bytes of a body
+        // before its response, and keeps them while nobody listens.
+        stream.on("data", (chunk) => {
+          if (finished) return;
+          // A copy, so no caller holds memory Node.js may use again.
+          reader?.enqueue(new Uint8Array(chunk));
+          if ((reader?.desiredSize ?? 0) <= 0) stream.pause();
+        });
+        stream.on("end", () => {
+          // Node.js ends a body that its connection cut off as it ends a
+          // whole one, and marks the stream as cancelled. Such a body is not
+          // whole, so it is not finished here.
+          if (stream.rstCode !== CANCEL) finish();
+        });
       }
       let response: Response;
       try {
@@ -866,37 +953,36 @@ class Exchange {
         this.#resolve(response);
       });
     });
-    stream.on("data", (chunk) => {
-      if (finished || reader === undefined) return;
-      // A copy, so no caller holds memory Node.js may use again.
-      reader.enqueue(new Uint8Array(chunk));
-      if ((reader.desiredSize ?? 0) <= 0) stream.pause();
-    });
-    stream.on("end", () => {
-      finish();
-    });
     stream.on("close", () => {
       if (responded) {
         this.#done();
+        if (!finished && !unsent) connection.leave();
         finish(
           new TypeError("terminated", { cause: failure ?? closedWith(stream) }),
         );
         closed(false);
         return;
       }
+      const unprocessed = connection.unprocessed(stream);
       const resend =
         !this.#settled &&
         this.#attempts < 2 &&
         !(body instanceof ReadableStream) &&
-        connection.unprocessed(stream);
+        unprocessed;
       if (resend) this.#abort = this.#withdraw;
-      else this.fail(failure ?? closedWith(stream));
+      else {
+        // A request the peer did not process lost no answer, and one its
+        // caller gave up, or could not finish, says nothing of the connection.
+        if (!this.#settled && !unprocessed && !unsent) connection.leave();
+        this.fail(failure ?? closedWith(stream));
+      }
       closed(resend);
     });
     if (body instanceof Uint8Array) stream.end(body);
     else if (body !== undefined) {
       sendBody(stream, body).catch((error: unknown) => {
         failure = error;
+        unsent = true;
         stream.close(CANCEL);
       });
     }

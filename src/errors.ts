@@ -190,8 +190,10 @@ export function apiError(options: ApiErrorOptions): ApiError {
 /**
  * Why a request did not complete. The vocabulary is closed and only grows.
  *
- * - `network_error`: the request failed before any response: a refused
- *   connection, a reset, a failed name lookup, or a TLS failure.
+ * - `network_error`: the connection failed before the answer was whole: a
+ *   refused connection, a reset, a failed name lookup, or a TLS failure. A
+ *   request the package sends again by itself, such as a read, has been sent
+ *   again when it fails this way.
  * - `timeout`: the request did not complete within the client's request
  *   timeout.
  * - `redirect_refused`: the server answered with a redirect. The package
@@ -216,9 +218,10 @@ export type TransportErrorCode =
  * or text a peer sent. `cause` carries the underlying failure when there is
  * one.
  *
- * A request that failed this way may or may not have reached the platform,
- * so the package never retries it, with one exception: the reads of
- * `files.download`, which change nothing and resume on their own.
+ * A request that failed this way may or may not have reached the platform.
+ * The package sends one again by itself only where sending it twice has the
+ * effect of sending it once, such as a read, a wake or the create of a
+ * session.
  */
 export class TransportError extends Error {
   /** Why the request did not complete. */

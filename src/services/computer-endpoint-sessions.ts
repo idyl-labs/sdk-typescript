@@ -66,12 +66,13 @@ export function computerEndpointApi(
       );
       return { scope: resolved.zone, response };
     },
-    async createSession(computer, request) {
+    async createSession(computer, request, wanted) {
       return await createSession(
         await context(),
         sessionsById(computer),
         request,
         undefined,
+        wanted,
       );
     },
     async readSession(computer, session, signal) {

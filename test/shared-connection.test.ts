@@ -1,13 +1,19 @@
 // Copyright 2026 Idyl Labs. SPDX-License-Identifier: Apache-2.0
 
 import { EventEmitter, once } from "node:events";
-import { constants } from "node:http2";
 import {
+  type ClientHttp2Session,
+  type connect as Connect,
+  constants,
+  type ServerHttp2Stream,
+} from "node:http2";
+import {
+  connect as connectNet,
   createServer as createNetServer,
   type AddressInfo,
   type Socket,
 } from "node:net";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { TransportError } from "../src/errors.js";
 import { isNodeJs } from "../src/internal/browser.js";
 import { defaultFetch } from "../src/internal/default-fetch.js";
@@ -27,6 +33,7 @@ import {
 } from "./fakes/certificate.js";
 import { testCredential } from "./fakes/keys.js";
 import {
+  answerPath,
   Http1Origin,
   Http2Origin,
   type ReceivedStream,
@@ -49,6 +56,26 @@ function host(env: Readonly<Record<string, string>> = {}): NodeHost {
     getBuiltinModule: (id: string): unknown => process.getBuiltinModule(id),
     env,
     execArgv: [],
+  };
+}
+
+/** The same process, which hands `seen` each HTTP/2 connection as it is made. */
+function watched(seen: (connection: ClientHttp2Session) => void): NodeHost {
+  const own = host();
+  return {
+    ...own,
+    getBuiltinModule: (id: string): unknown => {
+      const found = own.getBuiltinModule(id);
+      if (id !== "node:http2") return found;
+      const { connect } = found as { readonly connect: typeof Connect };
+      return {
+        connect: (...to: Parameters<typeof Connect>) => {
+          const connection = connect(...to);
+          seen(connection);
+          return connection;
+        },
+      };
+    },
   };
 }
 
@@ -340,6 +367,130 @@ describe("one connection an origin", () => {
     expect(origin.sessions).toHaveLength(2);
   });
 
+  // Contract: a connection closes once it has had no stream for 4 s, so a
+  // client that is no longer used holds none. A stream that is silent for
+  // longer keeps it, and the 4 s start again when that stream ends. Node.js
+  // measures the time; the test shortens it and waits for Node.js's report.
+  it("closes a connection idle for 4 s, and none in use", async () => {
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.path !== "/silent") answerPath(received);
+      },
+    });
+    const made: ClientHttp2Session[] = [];
+    const plain = sharedConnectionFetch(runtime().fetch, {
+      host: watched((connection) => made.push(connection)),
+      tls: { ca: certificates.ca },
+    });
+    const send = async (path: string, init?: RequestInit): Promise<string> => {
+      const asked = { redirect: "manual" as const, ...init };
+      return await (await plain(`${origin.url}${path}`, asked)).text();
+    };
+    await send("/first");
+    const [connection] = made;
+    if (connection === undefined) throw new Error("no connection was made");
+    const givenUp = new AbortController();
+    const silent = send("/silent", { signal: givenUp.signal });
+    connection.setTimeout(1);
+    await once(connection, "timeout");
+    await send("/beside");
+    expect(origin.sessions).toHaveLength(1);
+
+    const time = vi.spyOn(connection, "setTimeout");
+    givenUp.abort();
+    await expect(silent).rejects.toThrow();
+    await until(() => time.mock.calls.length > 0, "time set again");
+    expect(time.mock.calls).toEqual([[4_000]]);
+    connection.setTimeout(1);
+    await until(
+      () => origin.sessions[0]?.destroyed === true,
+      "closed connection",
+    );
+    await send("/next");
+    expect(origin.streams.map(({ path, session }) => [path, session])).toEqual([
+      ["/first", 0],
+      ["/silent", 0],
+      ["/beside", 0],
+      ["/next", 1],
+    ]);
+  });
+
+  // Contract: an idle connection's socket closes at once, without waiting for
+  // the far end to close its half, which one that is gone never does.
+  it("holds no socket for a far end that never closes", async () => {
+    const origin = await http2Origin();
+    const { port } = new URL(origin.url);
+    const sockets: Socket[] = [];
+    const relay = createNetServer({ allowHalfOpen: true }, (near) => {
+      const far = connectNet(Number(port), "127.0.0.1");
+      near.pipe(far, { end: false });
+      far.pipe(near, { end: false });
+      for (const socket of [near, far]) {
+        socket.on("error", () => undefined);
+        sockets.push(socket);
+      }
+    });
+    relay.listen(0, "127.0.0.1");
+    await once(relay, "listening");
+    closing.push({
+      close: async () => {
+        for (const socket of sockets) socket.destroy();
+        relay.close();
+        await once(relay, "close");
+      },
+    });
+    const made: ClientHttp2Session[] = [];
+    let closed = false;
+    const send = sharedConnectionFetch(runtime().fetch, {
+      host: watched((connection) => {
+        made.push(connection);
+        connection.socket.on("close", () => {
+          closed = true;
+        });
+      }),
+      tls: { ca: certificates.ca },
+    });
+    const through = (relay.address() as AddressInfo).port;
+    const url = `https://127.0.0.1:${String(through)}/only`;
+    const response = await send(url, { redirect: "manual" });
+    expect(await response.text()).toBe("/only");
+    await settled();
+    expect(closed).toBe(false);
+    made[0]?.setTimeout(1);
+    await until(() => closed, "closed socket");
+  });
+
+  // Contract: a request that waits while its connection's peer takes no more
+  // streams is sent on a new connection once that one closes as idle.
+  it("serves what waits on a connection that closes idle", async () => {
+    const origin = await http2Origin();
+    const made: ClientHttp2Session[] = [];
+    const plain = sharedConnectionFetch(runtime().fetch, {
+      host: watched((connection) => made.push(connection)),
+      tls: { ca: certificates.ca },
+    });
+    const send = async (path: string): Promise<string> =>
+      await (
+        await plain(`${origin.url}${path}`, { redirect: "manual" })
+      ).text();
+    await send("/first");
+    await settled();
+    const [connection] = made;
+    if (connection === undefined) throw new Error("no connection was made");
+    origin.sessions[0]?.settings({ maxConcurrentStreams: 0 });
+    await until(
+      () => connection.remoteSettings.maxConcurrentStreams === 0,
+      "limit of no streams",
+    );
+    const waiting = send("/waiting");
+    connection.setTimeout(1);
+    expect(await waiting).toBe("/waiting");
+    expect(origin.streams.map(({ path, session }) => [path, session])).toEqual([
+      ["/first", 0],
+      ["/waiting", 1],
+    ]);
+  });
+
   // Contract: when every request waiting for a connection being made is
   // withdrawn, that connect is closed, and the next request starts a
   // connect of its own rather than waiting on one that may hang.
@@ -427,6 +578,166 @@ describe("one connection an origin", () => {
     expect(origin.sessions).toHaveLength(1);
   });
 
+  // Contract: a request its caller gave up says nothing of its connection,
+  // which carries the next one.
+  it("keeps a connection whose request was given up", async () => {
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.path !== "/given-up") answerPath(received);
+      },
+    });
+    const send = shared();
+    const controller = new AbortController();
+    const givenUp = send(`${origin.url}/given-up`, {
+      signal: controller.signal,
+    }).catch(() => undefined);
+    await arrived(origin, 1);
+    controller.abort(new Error("caller stopped"));
+    await givenUp;
+    expect((await send(`${origin.url}/next`)).status).toBe(200);
+    expect(origin.sessions).toHaveLength(1);
+  });
+
+  // Contract: a connection that lost an answer takes no request any more.
+  // What is under way on it goes on, and the next request makes a connection
+  // of its own, a request sent again after its answer was lost among them.
+  it.each<[string, (stream: ServerHttp2Stream) => void]>([
+    [
+      "before its response",
+      (stream) => {
+        stream.close(constants.NGHTTP2_INTERNAL_ERROR);
+      },
+    ],
+    [
+      "in the middle of its body",
+      (stream) => {
+        // The stream ends before the length its response states.
+        stream.respond({ ":status": 200, "content-length": "9" });
+        stream.end("part");
+      },
+    ],
+  ])("leaves a connection that lost an answer %s", async (_when, lose) => {
+    const held: ReceivedStream[] = [];
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.path === "/lost") lose(received.stream);
+        else if (received.path === "/under-way") held.push(received);
+        else answerPath(received);
+      },
+    });
+    const send = shared();
+    const underWay = send(`${origin.url}/under-way`);
+    await arrived(origin, 1);
+    await expect(
+      send(`${origin.url}/lost`).then((response) => response.text()),
+    ).rejects.toThrow(TypeError);
+    expect(await (await send(`${origin.url}/next`)).text()).toBe("/next");
+    expect(origin.streams.map(({ path, session }) => [path, session])).toEqual([
+      ["/under-way", 0],
+      ["/lost", 0],
+      ["/next", 1],
+    ]);
+    const [first] = held;
+    if (first === undefined) throw new Error("the request never arrived");
+    answerPath(first);
+    expect(await (await underWay).text()).toBe("/under-way");
+    await until(() => origin.sessions[0]?.destroyed === true, "end of it");
+  });
+
+  // Contract: a body cut off by the end of its connection is a lost answer,
+  // whether its length was stated or not, and is never read as a whole one.
+  it.each([
+    ["its length stated", { "content-length": "9" }],
+    ["no length stated", {}],
+  ])("reports a body its connection cut off, %s", async (_what, stated) => {
+    const origin = await http2Origin({
+      handler: ({ stream }) => {
+        stream.respond({ ":status": 200, ...stated });
+        stream.write("part", () => {
+          origin.sockets[0]?.end();
+        });
+      },
+    });
+    const response = await shared()(`${origin.url}/cut`);
+    await expect(response.text()).rejects.toThrow(TypeError);
+  });
+
+  // Contract: requests that waited go to the next connection within the
+  // limit the peer stated on the last one, so none is refused for being one
+  // too many.
+  it("keeps to the peer's limit as its next connection begins", async () => {
+    const origin = await http2Origin({
+      maxConcurrentStreams: 2,
+      handler: (received) => {
+        setTimeout(() => {
+          if (received.path !== "/0") answerPath(received);
+          else received.stream.close(constants.NGHTTP2_INTERNAL_ERROR);
+        }, 20);
+      },
+    });
+    const send = shared();
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 8 }, async (_, n) => {
+        const response = await send(`${origin.url}/${String(n)}`);
+        return await response.text();
+      }),
+    );
+    expect(outcomes.map(({ status }) => status)).toEqual([
+      "rejected",
+      ...Array.from({ length: 7 }, () => "fulfilled"),
+    ]);
+    expect(origin.sessions).toHaveLength(2);
+    expect(origin.maxOpen).toBeLessThanOrEqual(4);
+  });
+
+  // Contract: a request the peer refuses each time was never processed, so
+  // no answer was lost: it is sent twice, and its connection stays in use.
+  it("keeps a connection whose peer refused a request", async () => {
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.path !== "/refused") answerPath(received);
+        else received.stream.close(constants.NGHTTP2_REFUSED_STREAM);
+      },
+    });
+    const send = shared();
+    await expect(send(`${origin.url}/refused`)).rejects.toThrow(TypeError);
+    expect((await send(`${origin.url}/next`)).status).toBe(200);
+    expect(origin.streams.map(({ path, session }) => [path, session])).toEqual([
+      ["/refused", 0],
+      ["/refused", 0],
+      ["/next", 0],
+    ]);
+  });
+
+  // Contract: a body the caller could not finish says nothing of the
+  // connection, which carries the next request.
+  it("keeps a connection whose caller's body failed", async () => {
+    const origin = await http2Origin({
+      handler: (received) => {
+        if (received.path !== "/upload") answerPath(received);
+      },
+    });
+    const send = shared();
+    const reason = new Error("the caller's file could not be read");
+    let read = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull: (controller) => {
+        read += 1;
+        if (read === 1) controller.enqueue(new Uint8Array([1, 2, 3]));
+        else controller.error(reason);
+      },
+    });
+    await expect(
+      send(`${origin.url}/upload`, {
+        method: "POST",
+        body,
+        duplex: "half",
+      } as RequestInit),
+    ).rejects.toMatchObject({ cause: reason });
+    expect((await send(`${origin.url}/next`)).status).toBe(200);
+    expect(origin.sessions).toHaveLength(1);
+  });
+
   // Contract: a body still being read is ended by an abort with the
   // signal's reason, as a body from fetch is.
   it("ends a body being read on abort", async () => {
@@ -494,6 +805,35 @@ describe("the request and response, as fetch has them", () => {
     expect(response.headers.get("x-request-id")).toBe("request-1");
     expect(response.headers.get("x-listed")).toBe("first, second");
     expect(await response.text()).toBe("{}");
+  });
+
+  // Contract: an answer is whole whatever Node.js reports first. Some
+  // versions report the first bytes of a body before the response they
+  // belong to, when both arrive together.
+  it("keeps the bytes that Node.js reports before their response", async () => {
+    const origin = await http2Origin();
+    const late = (connection: ClientHttp2Session): void => {
+      const request = connection.request.bind(connection);
+      connection.request = (...asked) => {
+        const stream = request(...asked);
+        const emit = stream.emit.bind(stream) as (
+          event: string,
+          ...values: unknown[]
+        ) => boolean;
+        stream.emit = (event: string, ...values: unknown[]) => {
+          if (event !== "response") return emit(event, ...values);
+          setTimeout(() => emit(event, ...values), 20);
+          return true;
+        };
+        return stream;
+      };
+    };
+    const send = sharedConnectionFetch(runtime().fetch, {
+      host: watched(late),
+      tls: { ca: certificates.ca },
+    });
+    const response = await send(`${origin.url}/whole`, { redirect: "manual" });
+    expect(await response.text()).toBe("/whole");
   });
 
   // Contract: a redirect is handed back as it is and never followed; the
@@ -616,47 +956,110 @@ describe("what keeps the runtime's fetch", () => {
     ).toBe(true);
   });
 
-  // Contract: any dispatcher the application installed for Node.js's
-  // fetch keeps every request on the runtime's fetch, whatever its class;
-  // none, or an instance of Node.js's default class, does not.
-  it("leaves every request to the runtime's fetch under an installed dispatcher", async () => {
-    const key = Symbol.for("undici.globalDispatcher.1");
-    class EnvHttpProxyAgent {
-      readonly role = "proxy";
-    }
-    class MockAgent {
-      readonly role = "mock";
-    }
-    class RetryingDispatcher {
-      readonly role = "retry";
-    }
-    // A class with the name of Node.js's default dispatcher class.
-    const Default = Object.defineProperty(
-      class {
-        readonly role = "default";
-      },
-      "name",
-      { value: "Agent" },
-    );
-    expect(installedDispatcher({})).toBe(false);
-    expect(installedDispatcher({ [key]: new Default() })).toBe(false);
-    expect(installedDispatcher({ [key]: new EnvHttpProxyAgent() })).toBe(true);
-    expect(installedDispatcher({ [key]: new MockAgent() })).toBe(true);
-    expect(installedDispatcher({ [key]: new RetryingDispatcher() })).toBe(true);
-    const origin = await http2Origin();
-    const fallback = runtime();
-    const send = shared(fallback.fetch);
-    const scope = globalThis as unknown as Record<symbol, unknown>;
-    const before = scope[key];
-    scope[key] = new RetryingDispatcher();
-    try {
-      await send(`${origin.url}/one`);
-    } finally {
-      scope[key] = before;
-    }
-    expect(fallback.calls).toEqual([`${origin.url}/one`]);
-    expect(origin.sessions).toHaveLength(0);
+  // Contract: Node.js's own dispatcher is none the application installed,
+  // however a Node.js version keeps it: under the first key, under both, or
+  // under the second with a wrapper of it under the first. Anything else
+  // under either key is the application's, a wrapper with nothing of
+  // Node.js's own behind it too.
+  it.each([
+    ["nothing used yet", undefined, undefined, false],
+    ["Node.js 22's own", "Agent", undefined, false],
+    ["Node.js 24's own", "Agent", "Agent", false],
+    ["Node.js 26's own", "Dispatcher1Wrapper", "Agent", false],
+    ["a proxy under the first key", "ProxyAgent", undefined, true],
+    ["a proxy beside Node.js's own", "ProxyAgent", "Agent", true],
+    ["a proxy under both", "ProxyAgent", "ProxyAgent", true],
+    ["a wrapped proxy", "Dispatcher1Wrapper", "ProxyAgent", true],
+    ["a wrapper alone", "Dispatcher1Wrapper", undefined, true],
+    ["a mock", "MockAgent", undefined, true],
+    ["a retry wrapper", "RetryAgent", "RetryAgent", true],
+    ["a class without a name", "", undefined, true],
+  ])("reads %s", (_what, first, second, installed) => {
+    const made = (name: string | undefined): object | undefined => {
+      if (name === undefined) return undefined;
+      const type = class {
+        readonly role = "dispatcher";
+      };
+      Object.defineProperty(type, "name", { value: name });
+      return new type();
+    };
+    expect(
+      installedDispatcher({
+        [Symbol.for("undici.globalDispatcher.1")]: made(first),
+        [Symbol.for("undici.globalDispatcher.2")]: made(second),
+      }),
+    ).toBe(installed);
   });
+
+  // Contract: a dispatcher composed with interceptors is the application's.
+  // It answers to the name of the class it was made from, and dispatches by
+  // a function of its own.
+  it("reads a composed dispatcher as the application's", () => {
+    class Own {
+      dispatch(): string {
+        return "Node.js's own";
+      }
+    }
+    class Wrapper extends Own {}
+    Object.defineProperty(Own, "name", { value: "Agent" });
+    Object.defineProperty(Wrapper, "name", { value: "Dispatcher1Wrapper" });
+    const composed = new Proxy(new Own(), {
+      get: (target, key, receiver): unknown =>
+        key === "dispatch"
+          ? () => "with a retry"
+          : Reflect.get(target, key, receiver),
+    });
+    const first = Symbol.for("undici.globalDispatcher.1");
+    const second = Symbol.for("undici.globalDispatcher.2");
+    expect(installedDispatcher({ [first]: new Own() })).toBe(false);
+    expect(installedDispatcher({ [first]: composed })).toBe(true);
+    const wrapper = new Wrapper();
+    expect(installedDispatcher({ [first]: wrapper, [second]: new Own() })).toBe(
+      false,
+    );
+    expect(installedDispatcher({ [first]: wrapper, [second]: composed })).toBe(
+      true,
+    );
+  });
+
+  // Contract: a value under a key that is no object is no dispatcher of
+  // Node.js's own.
+  it("reads a value that is no object as the application's", () => {
+    for (const held of [null, 1, "Agent"]) {
+      expect(
+        installedDispatcher({
+          [Symbol.for("undici.globalDispatcher.1")]: held,
+        }),
+      ).toBe(true);
+    }
+  });
+
+  // Contract: while a dispatcher of the application's is installed, every
+  // request goes to the runtime's fetch, whichever key holds it.
+  it.each([
+    Symbol.for("undici.globalDispatcher.1"),
+    Symbol.for("undici.globalDispatcher.2"),
+  ])(
+    "leaves every request to the runtime's fetch under an installed dispatcher",
+    async (key) => {
+      class RetryingDispatcher {
+        readonly role = "retry";
+      }
+      const origin = await http2Origin();
+      const fallback = runtime();
+      const send = shared(fallback.fetch);
+      const scope = globalThis as unknown as Record<symbol, unknown>;
+      const before = scope[key];
+      scope[key] = new RetryingDispatcher();
+      try {
+        await send(`${origin.url}/one`);
+      } finally {
+        scope[key] = before;
+      }
+      expect(fallback.calls).toEqual([`${origin.url}/one`]);
+      expect(origin.sessions).toHaveLength(0);
+    },
+  );
 
   // Contract: a request whose init holds a member this path does not act
   // on, with a value that changes what Node.js's fetch sends or returns,
@@ -751,6 +1154,32 @@ describe("what keeps the runtime's fetch", () => {
       .json("GET", origin.url, "/v1/secret", { bypassCache: true })
       .catch(() => undefined);
     expect(fallback.calls).toEqual([`${origin.url}/v1/secret`]);
+  });
+
+  // Contract: a request the transport sends again after its answer was lost
+  // travels on another connection than the one that lost it.
+  it("carries a request sent again on a new connection", async () => {
+    let asked = 0;
+    const origin = await http2Origin({
+      handler: ({ stream }) => {
+        asked += 1;
+        if (asked === 1) {
+          stream.close(constants.NGHTTP2_INTERNAL_ERROR);
+          return;
+        }
+        stream.respond({ ":status": 200, "content-type": "application/json" });
+        stream.end("{}");
+      },
+    });
+    const transport = new Transport({
+      credential: testCredential,
+      fetch: sharedConnectionFetch(runtime().fetch, {
+        host: host(),
+        tls: { ca: certificates.ca },
+      }),
+    });
+    await transport.json("GET", origin.url, "/v1/read");
+    expect(origin.streams.map(({ session }) => session)).toEqual([0, 1]);
   });
 
   // Contract: an http: origin and a body a stream cannot carry as fetch

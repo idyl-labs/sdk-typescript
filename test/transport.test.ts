@@ -543,9 +543,10 @@ describe("transport responses", () => {
     });
   });
 
-  // Contract: the SDK issues no automatic retry of a refused request; the
-  // one retry it makes is of a refused proof, covered with the proofs.
-  it("does not retry a failed request", async () => {
+  // Contract: the SDK issues no automatic retry of a refused request but one
+  // whose proof was refused, covered with the proofs. A request whose answer
+  // was lost is another matter, covered in lost-answer.test.ts.
+  it("does not retry a refused request", async () => {
     const queue = new FetchQueue();
     queue.respondJson({ error: "busy" }, 503);
     await expect(
@@ -683,9 +684,9 @@ describe("transport responses", () => {
     const cause = new TypeError("connection refused");
     queue.respond(() => Promise.reject(cause));
     const error = await failure(
-      transport(queue).json("GET", apiEndpoint, "/v1"),
+      transport(queue).json("POST", apiEndpoint, "/v1"),
     );
-    expect((error as Error).message).toBe("GET request failed");
+    expect((error as Error).message).toBe("POST request failed");
     expect((error as TransportError).code).toBe("network_error");
     expect((error as Error).cause).toBe(cause);
   });
@@ -871,7 +872,7 @@ function carriedText(error: unknown): string {
 
 describe("transport body failures", () => {
   // Contract: a connection lost while a body is read is a TransportError
-  // with code network_error, retried as a failed fetch is.
+  // with code network_error, as a failed fetch is.
   it("reports a body that broke off in transit", async () => {
     const queue = new FetchQueue();
     queue.respond(
@@ -887,10 +888,10 @@ describe("transport body failures", () => {
         ),
     );
     const error = await failure(
-      transport(queue).json("GET", apiEndpoint, "/v1"),
+      transport(queue).json("POST", apiEndpoint, "/v1"),
     );
     expect(error).toBeInstanceOf(TransportError);
     expect((error as TransportError).code).toBe("network_error");
-    expect((error as Error).message).toBe("GET response body failed");
+    expect((error as Error).message).toBe("POST response body failed");
   });
 });

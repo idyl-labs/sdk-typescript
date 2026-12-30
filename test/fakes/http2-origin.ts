@@ -15,7 +15,7 @@ import {
   type ServerHttp2Stream,
 } from "node:http2";
 import { createServer as createHttpsServer, type Server } from "node:https";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import type { TestCertificates } from "./certificate.js";
 
 /** One stream the HTTP/2 origin received. */
@@ -45,6 +45,8 @@ export class Http2Origin {
   readonly sessions: ServerHttp2Session[];
   /** Every stream, in the order it arrived. */
   readonly streams: ReceivedStream[];
+  /** The socket under each connection, index for index with `sessions`. */
+  readonly sockets: Socket[] = [];
   readonly #server: ReturnType<typeof createSecureServer>;
   #open = 0;
   /** The most streams open at once. */
@@ -101,6 +103,9 @@ export class Http2Origin {
         if (request.httpVersionMajor === 1) response.end("http/1.1");
       });
     }
+    server.on("secureConnection", (socket: Socket) => {
+      origin.sockets.push(socket);
+    });
     server.on("session", (session) => {
       sessions.push(session);
       session.on("error", () => undefined);
