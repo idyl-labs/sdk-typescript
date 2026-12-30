@@ -24,9 +24,10 @@ import {
 export const ERROR_CODE_EXECUTION_NOT_ENABLED = "EXECUTION_NOT_ENABLED";
 
 /**
- * A `files` session asked of a Computer that is not awake (HTTP 409). The
- * Computer is neither woken nor kept awake; its saved files are listed
- * instead. It is always a `ComputerNotAwakeError`.
+ * A `files` session or a view of a desktop asked of a Computer that is not
+ * awake (HTTP 409). The Computer is neither woken nor kept awake. In place
+ * of a `files` session its saved files are listed. It is always a
+ * `ComputerNotAwakeError`.
  */
 export const ERROR_CODE_COMPUTER_NOT_AWAKE = "COMPUTER_NOT_AWAKE";
 
@@ -34,9 +35,10 @@ export const ERROR_CODE_COMPUTER_NOT_AWAKE = "COMPUTER_NOT_AWAKE";
 export const ERROR_CODE_COMPUTER_TERMINATING = "COMPUTER_TERMINATING";
 
 /**
- * A System Console session or a rescue wake asked of a Computer that is not
- * a Full VM (HTTP 409): only a Full VM Computer offers either. The
- * Computer's other sessions and its ordinary wakes are unaffected.
+ * A System Console session, a desktop, a view of one or a rescue wake asked
+ * of a Computer that is not a Full VM (HTTP 409): only a Full VM Computer
+ * offers them. The Computer's other sessions and its ordinary wakes are
+ * unaffected.
  */
 export const ERROR_CODE_FULL_VM_REQUIRED = "FULL_VM_REQUIRED";
 
@@ -80,8 +82,9 @@ export const ERROR_CODE_START_FAILED = "START_FAILED";
 export const ERROR_CODE_COMPUTER_UNREACHABLE = "COMPUTER_UNREACHABLE";
 
 /**
- * A limit on concurrent commands and terminals is reached (HTTP 429).
- * Another can start once one of them ends.
+ * A limit on concurrent commands and terminals, or on the views of one
+ * Computer's desktop, is reached (HTTP 429). Another can start once one of
+ * them ends.
  */
 export const ERROR_CODE_SESSION_BUDGET_EXCEEDED = "SESSION_BUDGET_EXCEEDED";
 

@@ -36,11 +36,12 @@ import {
  * What a hold on an awake Computer is.
  *
  * - `session`: one or more open sessions: terminals, commands, notebook
- *   cells, SSH connections and System Consoles. An open session holds the Computer while it
- *   stays open, whether or not anything is typed or running in it; an SSH
- *   connection holds it as a terminal does, for as long as the connection
- *   is open, even with no channel open. A stream that only reads the
- *   Computer's files or a notebook's records is not a session here.
+ *   cells, SSH connections, System Consoles and desktops. An open session
+ *   holds the Computer while it stays open, whether or not anything is typed
+ *   or running in it; an SSH connection holds it as a terminal does, for as
+ *   long as the connection is open, even with no channel open. A stream that
+ *   only reads the Computer's files or a notebook's records, or that only
+ *   looks at its desktop, is not a session here.
  * - `keep-awake`: an idle timeout of never: the Computer sleeps only when it
  *   is asked to.
  * - `starting-session`: one or more sessions accepted and not yet started.

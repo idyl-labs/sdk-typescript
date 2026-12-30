@@ -21,7 +21,8 @@
  *   {@link ComputerSessionEndedError}, an open whose Computer started but
  *   whose endpoint never answered a {@link ComputerEndpointUnavailableError},
  *   an open of a desktop on a Computer that has none a
- *   {@link ComputerNoDesktopError}, a session trust bundle the client
+ *   {@link ComputerNoDesktopError}, a look at a desktop that does not run a
+ *   {@link ComputerDesktopNotRunningError}, a session trust bundle the client
  *   refuses is a {@link SessionTrustError}, and a session frame that cannot
  *   be read is a {@link FrameError}.
  *
@@ -157,10 +158,10 @@ function describeApiError(options: ApiErrorOptions): string {
 }
 
 /**
- * The platform's refusal of a `files` session on a Computer that is not
- * awake, carrying `COMPUTER_NOT_AWAKE` with HTTP 409. The refusal neither
- * wakes the Computer nor keeps it awake; a caller lists the Computer's
- * saved files instead.
+ * The platform's refusal of a `files` session, or of a view of a desktop, on
+ * a Computer that is not awake, carrying `COMPUTER_NOT_AWAKE` with HTTP 409.
+ * The refusal neither wakes the Computer nor keeps it awake; a caller lists
+ * the Computer's saved files instead, and shows no desktop.
  */
 export class ComputerNotAwakeError extends ApiError {
   /** Builds the error from what the refusal carried. */

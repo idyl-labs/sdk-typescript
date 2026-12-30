@@ -296,7 +296,12 @@ export interface SessionOpenOptions {
 
 /** What any session stream the connector opens runs. */
 type StreamOpen = Omit<SessionOpen, "mode"> & {
-  readonly mode: SessionOpen["mode"] | "files" | "system-console" | "desktop";
+  readonly mode:
+    | SessionOpen["mode"]
+    | "files"
+    | "system-console"
+    | "desktop"
+    | "desktop-view";
   /** A System Console's quiet start, stated on its create alone. */
   readonly quietBoot?: boolean;
 };
@@ -342,10 +347,10 @@ const MAX_TERMINAL_DIMENSION = 10_000;
  * does; a shell runs on a terminal, names no command, and names its shell,
  * when it does, by a clean absolute path; and an exec names its command
  * alone, 1 to 1024 arguments of at most 32 KiB together, the first naming
- * its program. A `system-console` stream and a `desktop` stream name nothing
- * else. An `ssh` stream is refused: it carries raw bytes after `opened` and opens with
- * OpenSSH. Only an exec or a shell takes `waitUntilReady`, and only an exec
- * `saveResult`. Throws a `TypeError`.
+ * its program. A `system-console`, a `desktop` and a `desktop-view` stream
+ * name nothing else. An `ssh` stream is refused: it carries raw bytes after
+ * `opened` and opens with OpenSSH. Only an exec or a shell takes
+ * `waitUntilReady`, and only an exec `saveResult`. Throws a `TypeError`.
  */
 export function validateSessionOpen(open: StreamOpen): void {
   const mode: string = open.mode;
@@ -423,8 +428,9 @@ export function validateSessionOpen(open: StreamOpen): void {
       }
       break;
     case "desktop":
+    case "desktop-view":
       if (tty || shell !== "" || command.length > 0) {
-        throw new TypeError("a desktop stream names nothing else");
+        throw new TypeError(`a ${mode} stream names nothing else`);
       }
       break;
     default:
@@ -488,8 +494,9 @@ function endsWithSave(open: StreamOpen): boolean {
 /**
  * The features an open asks for, by mode: a shell and an exec ask for a
  * session that survives the loss of its stream, and an exec also for its
- * save result after exit unless it wants none; a System Console and a
- * desktop each ask for raw bytes after `opened`, the one feature they take.
+ * save result after exit unless it wants none; a System Console, a desktop
+ * and a view of one each ask for raw bytes after `opened`, the one feature
+ * they take.
  * The endpoint refuses a feature its mode does not take: a shell takes no
  * save result, and a files stream takes no feature.
  */
@@ -501,6 +508,7 @@ function featuresFor(open: StreamOpen): readonly SessionFeature[] {
       return endsWithSave(open) ? ["reattach", "save-result"] : ["reattach"];
     case "system-console":
     case "desktop":
+    case "desktop-view":
       return ["raw-after-opened"];
     default:
       return [];
@@ -729,8 +737,9 @@ export interface ComputerConnector {
    * Activation alone, and admits one stream, a command never runs twice. An open of mode `ssh` or `reattach` rejects with a `TypeError`
    * before anything is sent, so it neither wakes nor reaches the Computer,
    * and so do an open of mode `system-console`, which
-   * {@link ComputerConnector.openSystemConsole} opens, and one of mode
-   * `desktop`, which {@link ComputerConnector.openDesktop} opens.
+   * {@link ComputerConnector.openSystemConsole} opens, one of mode
+   * `desktop`, which {@link ComputerConnector.openDesktop} opens, and one of
+   * mode `desktop-view`, which {@link ComputerConnector.viewDesktop} opens.
    *
    * A shell or exec refused with `not_granted` while its session is
    * pending without an endpoint may open one more stream, on the same
@@ -892,6 +901,47 @@ export interface ComputerConnector {
    *   IDYL, ends before the session opens
    */
   openDesktop(computer: string): Promise<ComputerDesktopStream>;
+  /**
+   * Looks at the graphical desktop that the Full VM Computer `computer` (its
+   * ID) already runs, as a page that shows many Computers does. The stream
+   * is that of {@link ComputerConnector.openDesktop} and shows the same
+   * desktop.
+   *
+   * A view never starts the desktop, never wakes the Computer and never
+   * keeps it awake, and causes no save. It ends when it is closed or when
+   * the Computer sleeps, which an open view does not delay.
+   *
+   * What is written to a view reaches the desktop, as on every desktop
+   * stream. A caller that only looks writes the protocol's handshake and its
+   * requests for updates, and must send no key or pointer event: the SDK
+   * does not filter them. Work in the desktop belongs in a session of
+   * `openDesktop`, which keeps the Computer awake.
+   *
+   * @param computer the Computer's ID
+   * @throws {@link ComputerDesktopNotRunningError} the Computer's desktop
+   *   does not run: nobody has opened it since the Computer started, or the
+   *   Computer has none
+   * @throws {@link ComputerNotAwakeError} the Computer is not awake
+   * @throws {@link ApiError} IDYL refuses the session, with
+   *   `ERROR_CODE_FULL_VM_REQUIRED` for a Computer that is not a Full VM, or
+   *   `ERROR_CODE_SESSION_BUDGET_EXCEEDED` when too many views of the
+   *   Computer are open
+   * @throws {@link ComputerSessionEndedError} the session ended before it
+   *   opened
+   * @throws {@link ComputerEndpointUnavailableError} the Computer is awake
+   *   but its endpoint never answered
+   * @throws {@link FrameError} the endpoint's first frame cannot be read, or
+   *   its `opened` carries more than the session
+   * @throws {@link TransportError} a request to IDYL does not complete
+   * @throws {@link SessionTrustError} the connector cannot get ready, as
+   *   {@link ComputerConnector.ready} rejects
+   * @throws DOMException a `TimeoutError` when the endpoint does not answer
+   *   in time, or an `AbortError` when `close` is called first
+   * @throws Error the endpoint refuses the session, as one that does not
+   *   offer views does, or the connection to the Computer, or between the
+   *   client and IDYL, ends before the session opens
+   */
+  viewDesktop(computer: string): Promise<ComputerDesktopStream>;
   /**
    * The connector's {@link ListeningState}, as its listeners were last
    * told it; `undefined` while its first attempt to listen is in flight.
@@ -1163,6 +1213,11 @@ class Connector implements ComputerConnector {
         new TypeError("a desktop session opens with openDesktop"),
       );
     }
+    if (mode === "desktop-view") {
+      return Promise.reject(
+        new TypeError("a desktop-view session opens with viewDesktop"),
+      );
+    }
     const { signal } = options;
     if (signal !== undefined) return this.#openWithin(computer, open, signal);
     return open.waitUntilReady === true
@@ -1275,6 +1330,14 @@ class Connector implements ComputerConnector {
   }
 
   /**
+   * Looks at the desktop `computer` already runs, as `openDesktop` opens
+   * one.
+   */
+  async viewDesktop(computer: string): Promise<ComputerDesktopStream> {
+    return await desktop(await this.#open(computer, { mode: "desktop-view" }));
+  }
+
+  /**
    * Opens a `files` session on `computer`. Resolves once its stream is
    * open; its listings arrive on `handlers`.
    */
@@ -1317,11 +1380,12 @@ class Connector implements ComputerConnector {
     this.#opening++;
     let held = this.#reserve();
     try {
-      // A desktop's stream opens only once its session is created, so a
-      // desktop that IDYL refuses never reaches the endpoint. It waits for the
-      // create as an open with no remembered placement does.
+      // The stream of a desktop, or of a view of one, opens only once its
+      // session is created, so one that IDYL refuses never reaches the
+      // endpoint. It waits for the create as an open with no remembered
+      // placement does.
       const remembered =
-        open.mode === "desktop"
+        open.mode === "desktop" || open.mode === "desktop-view"
           ? undefined
           : (this.#known.get(computer) ?? this.#recall(computer));
       const created = this.#o.api.createSession(
@@ -3334,6 +3398,21 @@ export class ComputerNoDesktopError extends Error {
 }
 
 /**
+ * A look at the desktop of a Computer whose desktop does not run: nobody has
+ * opened it since the Computer started, or the Computer has none. Nothing
+ * was started. {@link ComputerConnector.openDesktop} starts a desktop that is
+ * there. It is a class of its own so that a client can tell it from every
+ * other refusal without reading a message.
+ */
+export class ComputerDesktopNotRunningError extends Error {
+  /** Builds the error; its message is a fixed sentence. */
+  constructor() {
+    super("the Computer's desktop does not run");
+    this.name = "ComputerDesktopNotRunningError";
+  }
+}
+
+/**
  * An open that asked to wait until the Computer's machine is ready
  * ({@link SessionOpen.waitUntilReady}) on a Computer whose session agent
  * is older than that option: the agent refused the open as `unsupported`,
@@ -3589,7 +3668,9 @@ class SessionStream implements ComputerSessionStream {
     this.#mode = mode;
     this.#endsWithSave = endsWithSave;
     this.#reader = new FrameReader(
-      mode === "system-console" || mode === "desktop",
+      mode === "system-console" ||
+        mode === "desktop" ||
+        mode === "desktop-view",
     );
     this.#path = path;
     this.#forget = forget;
@@ -4581,14 +4662,22 @@ async function systemConsole(
 }
 
 /**
- * The desktop `session` opens. The endpoint's `no_desktop` rejects with a
- * {@link ComputerNoDesktopError}.
+ * The desktop `session` opens or looks at. The endpoint's `no_desktop`
+ * rejects with a {@link ComputerNoDesktopError}, and its
+ * `desktop_not_running` with a {@link ComputerDesktopNotRunningError}.
  */
 async function desktop(
   session: ComputerSessionStream,
 ): Promise<ComputerDesktopStream> {
-  const { stream } = await rawSession(session, "the desktop", (code) =>
-    code === "no_desktop" ? new ComputerNoDesktopError() : undefined,
-  );
+  const { stream } = await rawSession(session, "the desktop", (code) => {
+    switch (code) {
+      case "no_desktop":
+        return new ComputerNoDesktopError();
+      case "desktop_not_running":
+        return new ComputerDesktopNotRunningError();
+      default:
+        return undefined;
+    }
+  });
   return Object.freeze(stream);
 }

@@ -643,25 +643,53 @@ describe("desktop frames", () => {
     });
   });
 
-  // Contract: a desktop stream's opened carries its session and nothing
-  // else, not even a replay length of zero.
+  // Contract: the open of a view of a desktop is a desktop's but for its
+  // mode; and a Computer whose desktop does not run answers an error of its
+  // own.
+  it("are a desktop's but for the mode in a view", () => {
+    expect(
+      frameJson({
+        type: "open",
+        requestID: "req-11",
+        mode: "desktop-view",
+        tty: false,
+        features: ["raw-after-opened"],
+      }),
+    ).toBe(
+      '{"type":"open","profile":"workload-session/json-v2","requestID":"req-11","mode":"desktop-view","tty":false,"features":["raw-after-opened"]}',
+    );
+    expect(
+      readFrame(
+        '{"type":"error","code":"desktop_not_running","message":"desktop-not-running"}',
+      ),
+    ).toEqual({
+      type: "error",
+      code: "desktop_not_running",
+      message: "desktop-not-running",
+    });
+  });
+
+  // Contract: the opened of a desktop, and of a view of one, carries its
+  // session and nothing else, not even a replay length of zero.
   it("carry the session alone in opened", () => {
-    const judged = (name: string) => () => {
-      const opened = readFrame(g(name));
-      if (opened.type !== "opened") throw new Error(`${name} is not opened`);
-      validateOpenedFor(opened, "desktop");
-    };
-    expect(judged("opened")).not.toThrow();
-    for (const name of [
-      "opened-shell",
-      "opened-reattach",
-      "opened-ssh",
-      "opened-system-console",
-      "opened-system-console-empty",
-    ]) {
-      expect(judged(name)).toThrow(
-        new TypeError("a desktop stream's opened carries its session alone"),
-      );
+    for (const mode of ["desktop", "desktop-view"] as const) {
+      const judged = (name: string) => () => {
+        const opened = readFrame(g(name));
+        if (opened.type !== "opened") throw new Error(`${name} is not opened`);
+        validateOpenedFor(opened, mode);
+      };
+      expect(judged("opened")).not.toThrow();
+      for (const name of [
+        "opened-shell",
+        "opened-reattach",
+        "opened-ssh",
+        "opened-system-console",
+        "opened-system-console-empty",
+      ]) {
+        expect(judged(name)).toThrow(
+          new TypeError(`a ${mode} stream's opened carries its session alone`),
+        );
+      }
     }
   });
 });
